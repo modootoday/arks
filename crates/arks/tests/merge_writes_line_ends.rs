@@ -48,8 +48,8 @@ fn text(first: &str, last: &str) -> String {
 
 /// `side` changes the first line of `f`, `g` and `h` and has the new file `n`. `main` changes
 /// the last line of `f`, the first one of `g` and takes `h` away.
-/// `last` changes only the last line of `f`; `new` changes `k` and has `n`. The commit of `side`
-/// is a mail too.
+/// `last` changes only the last line of `f`, `topic` that of `h`; `new` changes `k` and has `n`.
+/// The commit of `side` is a mail too.
 fn repository(setting: &str) -> TempDir {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
@@ -73,11 +73,17 @@ fn repository(setting: &str) -> TempDir {
     git(dir, &["add", "."]);
     git(dir, &["commit", "-q", "-m", "side"]);
     git(dir, &["format-patch", "-q", "-1", "-o", ".git/mails"]);
-    for (branch, names) in [("new", &["k", "n"][..]), ("last", &["f"])] {
+    let branches = [
+        ("new", &["k", "n"][..]),
+        ("last", &["f"]),
+        ("topic", &["h"]),
+    ];
+    for (branch, names) in branches {
         git(dir, &["checkout", "-q", "-b", branch, "main"]);
         for name in names {
             match branch {
                 "new" => write(name, "side", "9"),
+                "topic" => write(name, "1", "topic"),
                 _ => write(name, "1", "main"),
             }
         }
@@ -98,11 +104,16 @@ fn as_git(args: &[&str], written: &str) {
 }
 
 fn as_git_on(branch: &str, args: &[&str], written: &str) {
+    as_git_with(|_| {}, branch, args, written);
+}
+
+fn as_git_with(edit: fn(&Path), branch: &str, args: &[&str], written: &str) {
     for setting in ["core.autocrlf", "* text eol=crlf\n"] {
         let [ours, theirs] = [env!("CARGO_BIN_EXE_arks"), "git"].map(|program| {
             let tmp = repository(setting);
             let dir = tmp.path();
             git(dir, &["checkout", "-q", branch]);
+            edit(dir);
             let (code, _) = run(program, dir, args);
             let (_, state) = run("git", dir, &["status", "--porcelain"]);
             let files =
@@ -133,6 +144,25 @@ fn a_merge_without_conflict() {
 fn a_merge_with_the_strategy_resolve() {
     let merge = ["merge", "-q", "--no-edit", "-s", "resolve", "side"];
     as_git_on("last", &merge, "side\n");
+}
+
+/// Contents that were merged stay as they are stored, a file of one side does not.
+#[test]
+fn a_merge_of_several_branches() {
+    as_git_on("last", &["merge", "-q", "side", "topic"], "side\n");
+    as_git_on("last", &["merge", "-q", "topic", "side"], "side\n");
+}
+
+/// The branch before the one that is refused has changed `h`, which goes back.
+#[test]
+fn a_merge_of_several_branches_that_is_refused() {
+    let edited = |dir: &Path| fs::write(dir.join("f"), text("1", "edit")).unwrap();
+    as_git_with(
+        edited,
+        "last",
+        &["merge", "-q", "topic", "side"],
+        "edit\r\n",
+    );
 }
 
 #[test]
