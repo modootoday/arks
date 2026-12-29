@@ -258,6 +258,55 @@ fn a_staged_file_goes_only_when_the_work_tree_still_has_what_was_staged() {
     }
 }
 
+/// `up` has a new file or submodule where a file is staged below that is not in the work tree.
+/// The staged one stays, but not with `reset --keep`.
+#[test]
+fn a_file_staged_below_a_new_one_stays() {
+    let link = "160000,1111111111111111111111111111111111111111,n/new";
+    let commands: [&[&str]; 4] = [
+        &["checkout", "-q", "up"],
+        &["switch", "-q", "up"],
+        &["merge", "-q", "up"],
+        &["reset", "-q", "--keep", "up"],
+    ];
+    for command in commands {
+        for (is_link, is_old) in [(false, false), (true, false), (false, true)] {
+            let [theirs, ours] = ["git", ARKS].map(|program| {
+                let tmp = tempfile::tempdir().unwrap();
+                let dir = tmp.path();
+                history(dir);
+                if is_link {
+                    git(dir, &["checkout", "-q", "up"]);
+                    let entry = ["update-index", "--add", "--cacheinfo", link];
+                    git(dir, &entry);
+                    git(dir, &["commit", "-qm", "link"]);
+                }
+                let start = if is_old { "up" } else { "main~1" };
+                git(dir, &["checkout", "-q", "-f", "-b", "old", start]);
+                if is_old {
+                    git(dir, &["checkout", "-q", "up"]);
+                    write(dir, "keep", "later\n");
+                    git(dir, &["commit", "-qam", "later"]);
+                    git(dir, &["checkout", "-q", "old"]);
+                    git(dir, &["rm", "-q", "n/new"]);
+                }
+                // The file in the place of the submodule stays.
+                let _ = fs::remove_file(dir.join("n/new"));
+                write(dir, "n/new/y", "staged\n");
+                git(dir, &["add", "n/new/y"]);
+                fs::remove_dir_all(dir.join("n")).unwrap();
+                let (code, _) = run(program, dir, command);
+                (code, state(dir))
+            });
+            let row = format!("{command:?}, submodule {is_link}, in both commits {is_old}");
+            assert_eq!(theirs.0, Some(0), "{row}");
+            assert_eq!(ours, theirs, "{row}");
+            let is_staged = theirs.1.contains("n/new/y");
+            assert_eq!(is_staged, command[0] != "reset", "{row}");
+        }
+    }
+}
+
 /// A file in the index stands in the place of a new directory, in several forms.
 #[test]
 fn a_staged_file_above_a_new_one_is_not_left_beside_it() {

@@ -198,7 +198,13 @@ pub(crate) fn prepare_keep(repo: &Repository, work: &Path, target: &Oid) -> CliR
             return Ok(());
         }
     }
-    for p in ignored_in_the_way(repo, work, written.into_iter())? {
+    // As with a switch, a path stays free for what is staged below it.
+    let stays = |p: &&str| {
+        crate::cmd::switch_tree::has_entries_below(&index.entries, p, |_| true)
+            && !fs::symlink_metadata(work.join(p)).is_ok_and(|m| m.is_dir())
+    };
+    let written = written.into_iter().filter(|p| !stays(p));
+    for p in ignored_in_the_way(repo, work, written)? {
         fs::remove_file(work.join(p))?;
     }
     let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
