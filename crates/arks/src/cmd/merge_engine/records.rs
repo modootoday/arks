@@ -3,8 +3,10 @@
 use super::WorkOp;
 use crate::cmd::attr::EolConfig;
 use crate::cmd::file_record::FileRecords;
+use crate::cmd::marked::{is_in_place, is_marked};
+use crate::cmd::merge_helpers::executable_bit_changed;
 use crate::cmd::shared::read_link_git_bytes;
-use crate::error::CliResult;
+use crate::cmd::written_file::entry_without_times;
 use arks_index::{Index, IndexEntry};
 use arks_object::{ObjectKind, RawObject};
 use arks_repo::Repository;
@@ -65,17 +67,54 @@ impl Records {
     }
 }
 
-/// Give the new `entries` the records of the files that the index file knows as unedited, for a
-/// command that writes no file.
-pub(in crate::cmd) fn keep_unedited(
+/// Give the new `entries` of a `reset` that writes no file their records. One that is the same in
+/// `prior` keeps its record, also when its file was edited. With `refresh`, a file that holds the
+/// content of its entry gives the record. All others have none, and marked ones are passed over
+/// (measured, git 2.43.0 and 2.56.1). `files` were asked for before `prior` was read.
+pub(in crate::cmd) fn keep_and_refresh(
     repo: &Repository,
     work: &Path,
+    prior: &[IndexEntry],
+    files: FileRecords,
+    refresh: bool,
     entries: &mut [IndexEntry],
-) -> CliResult<()> {
-    let files = FileRecords::load(repo)?;
-    let index = crate::util::read_index(repo)?;
-    Records::new(repo, work, &index, files, &HashSet::new()).keep(entries);
-    Ok(())
+) {
+    let eol = EolConfig::load(repo.git_dir());
+    let prior = prior.iter().filter(|e| e.stage() == 0);
+    let prior: HashMap<&str, &IndexEntry> = prior.map(|e| (e.path.as_str(), e)).collect();
+    let is_plain = |e: &&mut IndexEntry| {
+        e.stage() == 0 && !is_marked(e) && e.flags_extended.is_none_or(|marks| marks == 0)
+    };
+    for entry in entries.iter_mut().filter(is_plain) {
+        let old = prior.get(entry.path.as_str());
+        let old = old.filter(|old| (old.oid, old.mode) == (entry.oid, entry.mode));
+        let known = match old {
+            Some(old) => IndexEntry {
+                flags: entry.flags,
+                flags_extended: entry.flags_extended,
+                ..(*old).clone()
+            },
+            None => entry_without_times(&entry.path, entry.oid, entry.mode, 0),
+        };
+        *entry = match fs::symlink_metadata(work.join(&known.path)) {
+            Ok(file) if known.mode != 0o160_000 && !files.hold(&known, &file) => {
+                let is_unedited = || {
+                    is_in_place(work, &known.path)
+                        && !executable_bit_changed(repo, &known, &file)
+                        && has_content(repo, work, &known, &file, &eol)
+                };
+                match files.fit(&known, &file) {
+                    // Beside the new index file an edit of this second would look unedited.
+                    true if !is_unedited() => {
+                        entry_without_times(&known.path, known.oid, known.mode, 0)
+                    }
+                    false if refresh && is_unedited() => FileRecords::renew(known, &file),
+                    _ => known,
+                }
+            }
+            _ => known,
+        };
+    }
 }
 
 /// Whether the work-tree file has the content of `entry`, compared as it would be stored.

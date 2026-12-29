@@ -103,6 +103,11 @@ fn own_file(work: &Path, path: &str) -> Option<OwnFile> {
     Some(OwnFile { meta, in_place })
 }
 
+/// Whether a file is there, and every directory above it is a directory of this work tree.
+pub(crate) fn is_in_place(work: &Path, path: &str) -> bool {
+    own_file(work, path).is_some_and(|file| file.in_place)
+}
+
 /// `reset` without a work tree part: an entry of the new index keeps its skip-worktree bit, and
 /// its assume-unchanged bit when nothing else of it changes (measured, git 2.43.0 and 2.56.1).
 pub(crate) fn keep_marks(prior: &[IndexEntry], entries: &mut [IndexEntry]) {

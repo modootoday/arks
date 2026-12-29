@@ -165,6 +165,75 @@ fn a_mixed_reset_keeps_the_records() {
     assert_eq!(got, "c\nd/k\n");
 }
 
+/// The entries of the index with the size and whether there is a time, and what `diff-files` names.
+fn records(dir: &Path) -> String {
+    let listed = git(dir, &["ls-files", "--debug"]);
+    let mut out = String::new();
+    for line in listed.lines() {
+        let field = |name: &str| line.trim_start().strip_prefix(name).map(str::trim_start);
+        if let Some(time) = field("mtime:") {
+            out.push_str(if time == "0:0" { " no time" } else { " time" });
+        } else if let Some(rest) = field("size:") {
+            out.push_str(&format!(" {}", rest.split_whitespace().next().unwrap()));
+        } else if !line.starts_with(' ') {
+            out.push_str(&format!("\n{line}"));
+        }
+    }
+    out + "\n" + &git(dir, &["diff-files", "--name-only"])
+}
+
+/// A `reset` that writes no file keeps the record of each entry that stays, and records the other
+/// files that have the content of their entry. All others have no record.
+#[test]
+fn a_reset_records_the_files_that_fit() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let outer = TempDir::new().unwrap();
+    let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    let text = |first: &str| format!("{first}\n2\n3\n4\n5\n6\n7\n8\n9\n");
+    // The content of `c`, whether it is staged, and the command. `main` is the content of `HEAD`,
+    // `1` the one of the commit before.
+    let rows: [(&str, bool, &[&str]); 15] = [
+        ("main", false, &["reset", "-q"]),
+        ("main", false, &["reset", "-q", "--", "c"]),
+        ("main", false, &["reset", "-q", "HEAD^", "--", "."]),
+        ("main", false, &["reset", "-q", "--no-refresh"]),
+        ("edit", false, &["reset", "-q", "--", "c"]),
+        ("edit", true, &["reset", "-q", "--", "c"]),
+        ("edit", true, &["reset", "-q"]),
+        ("1", false, &["reset", "-q", "HEAD^"]),
+        ("1", false, &["reset", "-q", "HEAD^", "--", "c"]),
+        ("1", false, &["reset", "-q", "--no-refresh", "HEAD^"]),
+        ("1", true, &["reset", "-q", "-N", "HEAD^"]),
+        ("edit", true, &["restore", "--staged", "c"]),
+        ("edit", true, &["restore", "--staged", "."]),
+        ("1", false, &["restore", "--staged", "-s", "HEAD^", "c"]),
+        ("main", false, &["restore", "--staged", "c"]),
+    ];
+    for (i, (content, is_staged, args)) in rows.iter().enumerate() {
+        let [expected, got] = [("git", "g"), (ARKS, "a")].map(|(program, name)| {
+            let dir = repo(&outer.path().join(format!("{name}{i}")));
+            fs::write(dir.join("new"), "new\n").unwrap();
+            git(&dir, &["add", "new"]);
+            fs::write(dir.join("c"), text(content)).unwrap();
+            if *is_staged {
+                git(&dir, &["add", "c"]);
+            }
+            // `same` is touched, so its record does not fit.
+            for path in ["c", "same"] {
+                let path = dir.join(path);
+                let file = fs::File::options().append(true).open(path).unwrap();
+                file.set_modified(old).unwrap();
+            }
+            let out = output(program, &dir, args);
+            assert!(out.status.success(), "{program} {args:?}: {out:?}");
+            records(&dir)
+        });
+        assert_eq!(got, expected, "{content}, {args:?}");
+    }
+}
+
 /// `reset --hard` and what goes back to a commit like it write no file that has the content
 /// already: a build would start from the beginning. An edit and another executable bit are taken
 /// back.

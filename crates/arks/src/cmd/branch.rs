@@ -824,10 +824,7 @@ pub(crate) fn restore_paths_mode(
                     written.push(entry_of_written(&work, &rel, *oid, *mode)?);
                 }
                 if staged && !super::restore_paths::has_entry(&index, &rel, oid, *mode) {
-                    // The size is a hint; a submodule has no object here.
-                    let size = repo.get_object(oid).map_or(0, |o| o.payload.len());
-                    let size = size.min(u32::MAX as usize) as u32;
-                    let entry = entry_without_times(&rel, *oid, *mode, size);
+                    let entry = entry_without_times(&rel, *oid, *mode, 0);
                     super::restore_paths::put_entry(&mut index, entry);
                 }
             }
