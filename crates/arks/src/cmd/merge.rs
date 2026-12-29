@@ -823,7 +823,7 @@ fn touched_paths(
     a: &arks_oid::Oid,
     b: &arks_oid::Oid,
 ) -> CliResult<std::collections::HashSet<String>> {
-    use crate::cmd::{merge_engine, switch_tree::moves_submodule};
+    use crate::cmd::{merge_engine, switch_tree::keeps_submodule};
     let base = match o.subtree_shift {
         Some(_) => None,
         None => merge_engine::merge_base_tree(repo, a, b)?,
@@ -845,7 +845,7 @@ fn touched_paths(
     Ok(x.keys()
         .chain(y.keys())
         .filter(|k| x.get(*k) != y.get(*k) && !stays(k))
-        .filter(|k| !moves_submodule(base.get(*k), x.get(*k), y.get(*k)))
+        .filter(|k| !keeps_submodule(base.get(*k), x.get(*k)))
         .cloned()
         .collect())
 }

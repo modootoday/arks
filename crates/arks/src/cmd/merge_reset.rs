@@ -112,6 +112,8 @@ pub(crate) fn keep_or_merge_check(
         if let Some(e) = idx.get(p) {
             let clean = match meta {
                 _ if above.is_some() => false,
+                // A file takes the place of a submodule, whatever is there.
+                Ok(_) if e.mode == 0o160000 && t.is_some_and(|t| t.1 != 0o160000) => true,
                 // The directory of a submodule stays as it is.
                 Ok(m) if !keep && e.mode == 0o160000 => m.is_dir(),
                 Ok(m) if e.mode == 0o160000 && t.is_none_or(|t| t.1 == 0o160000) => {
@@ -376,12 +378,9 @@ pub(crate) fn merge_reset_tree(
     }
     let known = idx.keys().chain(&unmerged).map(String::as_str);
     let outside = new_outside(repo, work, known, &tgt)?;
-    // What is in the directory of a submodule outside of the sparse patterns stays (measured, git
-    // 2.43.0 and 2.56.1).
-    let is_full = |p: &str| fs::read_dir(work.join(p)).is_ok_and(|mut d| d.next().is_some());
-    let full = idx.values().filter(|e| e.mode == 0o160000);
-    let full = full.map(|e| e.path.as_str()).filter(|p| is_full(p));
-    let full = crate::cmd::marked::names_outside(repo, work, full);
+    let submodules = idx.values().filter(|e| e.mode == 0o160000);
+    let submodules: HashSet<&str> = submodules.map(|e| e.path.as_str()).collect();
+    let left = crate::cmd::marked::names_outside(repo, work, submodules.iter().copied());
     // The check has found nothing of the user in a directory where a file goes.
     let mut room = Room::new(work, |path| {
         idx.contains_key(path) || unmerged.iter().any(|p| p == path)
@@ -406,8 +405,11 @@ pub(crate) fn merge_reset_tree(
         match idx.get(p) {
             Some(e) if e.oid == f.oid && e.mode == f.mode => entries.push(e.clone()),
             None if outside.contains_key(p) => entries.push(outside[p].clone()),
-            _ if f.mode != 0o160000 && full.contains(p.as_str()) => {
-                entries.push(index_entry_for(repo, p, f.oid, f.mode)?);
+            _ if f.mode != 0o160000 && left.contains(p.as_str()) => {
+                let mut entry = index_entry_for(repo, p, f.oid, f.mode)?;
+                let is_left = crate::cmd::submodule_state::leave_place_to_file(work, p);
+                crate::cmd::sparse_checkout::set_skip_worktree(&mut entry, is_left);
+                entries.push(entry);
             }
             // A submodule: only its index entry goes back, as in a checkout.
             prior if f.mode == 0o160000 => {
@@ -423,6 +425,9 @@ pub(crate) fn merge_reset_tree(
                 entries.push(gitlink_entry(p, f.oid));
             }
             _ => {
+                if submodules.contains(p.as_str()) {
+                    crate::cmd::submodule_state::give_place_to_file(work, p)?;
+                }
                 room.make(p, false);
                 entries.push(write_file(repo, work, &eol_cfg, p, f)?);
             }

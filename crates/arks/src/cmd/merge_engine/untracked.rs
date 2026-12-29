@@ -2,6 +2,7 @@
 
 use super::WorkOp;
 use crate::cmd::in_the_way::InTheWay;
+use crate::cmd::submodule_state::gitlink_paths;
 use crate::error::{CliError, CliResult};
 use arks_repo::Repository;
 use std::collections::{BTreeSet, HashSet};
@@ -110,6 +111,16 @@ pub(super) fn files_written(ops: &[WorkOp], keep: bool) -> impl Iterator<Item = 
     })
 }
 
+/// The submodules that `ops` write.
+fn gitlinks_written(ops: &[WorkOp], keep: bool) -> impl Iterator<Item = &str> {
+    ops.iter().filter_map(move |op| match op {
+        WorkOp::Write { path, side, ours } if side.mode == 0o160000 && !(keep && *ours) => {
+            Some(path.as_str())
+        }
+        _ => None,
+    })
+}
+
 /// Take the files and submodules out of `ops` that are new and outside of the sparse patterns:
 /// they are not written, whatever stands there. A conflict is. Gives their names, and the texts
 /// that a merge has made of them.
@@ -123,7 +134,11 @@ pub(super) fn leave_outside(
         return Ok(Default::default());
     }
     let index = crate::util::read_index(repo)?;
-    let known: HashSet<&str> = index.entries.iter().map(|e| e.path.as_str()).collect();
+    // A file that takes the place of a submodule is new there.
+    let links: HashSet<&str> = gitlinks_written(ops, keep).collect();
+    let known = index.entries.iter().map(|e| (e.path.as_str(), e.mode));
+    let known = known.filter(|(path, mode)| *mode != 0o160000 || links.contains(path));
+    let known: HashSet<&str> = known.map(|(path, _)| path).collect();
     let left = new_outside(repo, work, ops, keep, &known);
     let left: HashSet<String> = left.into_iter().map(str::to_owned).collect();
     let mut texts = Vec::new();
@@ -156,14 +171,13 @@ fn new_outside<'a>(
 }
 
 /// Refuse, before anything is changed, to write over what the user has outside of the sparse
-/// patterns, ignored or not: in the directory of a submodule that becomes a file, and with
-/// `writes_new` in the place of a new file.
+/// patterns, ignored or not: in the directory of a submodule that becomes a file, and in the
+/// place of a new file.
 pub(super) fn refuse_outside(
     repo: &Repository,
     work: &Path,
     ops: &[WorkOp],
     keep: bool,
-    writes_new: bool,
 ) -> CliResult<()> {
     if !crate::cmd::sparse_checkout::is_sparse(repo) {
         return Ok(());
@@ -176,9 +190,7 @@ pub(super) fn refuse_outside(
     let mut new: Vec<&str> = crate::cmd::marked::names_outside(repo, work, files)
         .into_iter()
         .collect();
-    if writes_new {
-        new.extend(new_outside(repo, work, ops, keep, &known));
-    }
+    new.extend(new_outside(repo, work, ops, keep, &known));
     new.sort_unstable();
     let known = |_: Option<&str>, path: &str| known.contains(path);
     let in_the_way = InTheWay::of(work, new.into_iter(), true, known);
@@ -199,7 +211,12 @@ pub(super) fn refuse_untracked(
 ) -> CliResult<()> {
     let written: Vec<&str> = files_written(ops, keep).collect();
     refuse_file_above(repo, work, ops, &written)?;
-    let files = untracked_in_the_way(repo, work, written.iter().copied())?;
+    let submodules = gitlink_paths(&crate::util::read_index(repo)?.entries);
+    let new = gitlinks_written(ops, keep).filter(|path| !submodules.contains(*path));
+    let files = untracked_in_the_way(repo, work, written.iter().copied().chain(new))?;
+    // The directory of a submodule makes way for a file, whatever is in it.
+    let mut written = written;
+    written.retain(|path| !submodules.contains(*path));
     let mut in_the_way = directories_in_the_way(repo, work, ops, &written)?;
     in_the_way.files = files.into_iter().map(str::to_owned).collect();
     let text = if in_the_way.is_empty() {

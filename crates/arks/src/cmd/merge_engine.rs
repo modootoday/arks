@@ -210,9 +210,11 @@ pub(crate) fn merge_trees_worktree(
     let eol = EolConfig::load(repo.git_dir());
     let merged_eol = (!labels.merged_as_stored).then_some(&eol);
     let mut plan = plan_trees(repo, base_tree, ours_tree, theirs_tree, labels)?;
-    untracked::refuse_outside(repo, work, &plan.ops, keep, labels.writes_outside)?;
-    let (outside, texts) = match labels.writes_outside {
-        true => Default::default(),
+    let (mut outside, texts) = match labels.writes_outside {
+        true => {
+            untracked::refuse_outside(repo, work, &plan.ops, keep)?;
+            Default::default()
+        }
         false => untracked::leave_outside(repo, work, &mut plan.ops, keep)?,
     };
     let mut entries = plan.entries;
@@ -233,22 +235,7 @@ pub(crate) fn merge_trees_worktree(
     let written = records::paths_written(&plan.ops, keep);
     let records = records::Records::new(repo, work, &before, files, &written);
     let deferred = removed::remove(work, plan.ops, &before);
-    let mut room = crate::cmd::replay_room::Room::new(work, |_: &str| false);
-    for op in &deferred {
-        match op {
-            WorkOp::Merged { path, .. }
-            | WorkOp::ConflictText { path, .. }
-            | WorkOp::Conflict { path, .. } => {
-                room.make(path, false);
-                crate::cmd::switch_tree::verify_no_symlink_ancestors(work, path)?;
-            }
-            WorkOp::Write { path, side, ours } if !(keep && *ours) => {
-                room.make(path, side.mode == 0o160000);
-                crate::cmd::switch_tree::verify_no_symlink_ancestors(work, path)?;
-            }
-            _ => {}
-        }
-    }
+    removed::make_places(work, &deferred, keep, &before, &mut outside)?;
     let mut fresh = Vec::new();
     for op in deferred {
         match op {
