@@ -11,12 +11,15 @@ use std::process::{Command, Stdio};
 const ARKS: &str = env!("CARGO_BIN_EXE_arks");
 
 /// `f` and `g` are staged, `k` has an edit that is not.
-const SETUP: &str = "set -e; G() { $P -c core.hooksPath=/dev/null \"$@\"; }
+/// The commits have one fixed time, because `git log` lists them by it.
+const SETUP: &str = "set -e; export GIT_COMMITTER_DATE='1700000000 +0000'
+G() { $P -c core.hooksPath=/dev/null \"$@\"; }
 G init -q -b main .; echo 0 > f; echo k > k; echo g > g; G add f k g; G commit -qm 0
 echo 1 > f; G commit -qam 1; echo bad > f; G add f; echo gg > g; G add g; echo work > k";
 
 /// The same, in a merge that was resolved.
-const MERGE: &str = "set -e; G() { $P -c core.hooksPath=/dev/null \"$@\"; }
+const MERGE: &str = "set -e; export GIT_COMMITTER_DATE='1700000000 +0000'
+G() { $P -c core.hooksPath=/dev/null \"$@\"; }
 G init -q -b main .; echo 0 > f; echo k > k; echo g > g; G add f k g; G commit -qm 0
 G checkout -q -b s; echo s > s; echo s > f; G add .; G commit -qm s
 G checkout -q main; echo t > t; echo m > f; G add .; G commit -qm t

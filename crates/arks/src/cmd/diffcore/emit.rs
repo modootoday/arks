@@ -12,10 +12,12 @@
 
 use super::exit_status::{BAD_WHITESPACE, FOUND, note};
 use super::ignored::{hunk_options, left_over, run_ignorable, shown_counts};
-use super::options::{DiffOptions, DirstatMode, MAX_SCORE, WordDiff};
+use super::options::{DiffOptions, DirstatMode, MAX_SCORE};
 use super::quote::ended;
+use super::word_diff::word_hunk;
 use super::xdiff::{self, Op};
 use super::{Content, MODE_GITLINK, Pair, Side};
+use crate::cmd::file_kind::run_textconv;
 use crate::error::CliResult;
 use std::io::Write;
 
@@ -174,25 +176,103 @@ pub(super) fn pair_lines(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResul
         Some(s) if !s.is_tree() => c.bytes(s)?,
         _ => empty(),
     };
-    let binary = !o.text && c.is_binary(p.path(), &[&a, &b]);
+    let binary = !o.text && c.pair_is_binary(p, &a, &b);
     Ok((a, b, binary))
+}
+
+/// The two sides as the patch body shows them, plus whether one is binary: with `--textconv` in
+/// effect, the driver of a file's own path converts it (`diff.<name>.textconv`). What it converts
+/// is text. A symbolic link stays as it is.
+fn pair_patch_text(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<PairBytes> {
+    let (a, b, binary) = pair_lines(c, o, p)?;
+    let program = |side: &Option<Side>| {
+        let is_file = |side: &&Side| side.mode & 0o170000 == 0o100000;
+        let side = side.as_ref().filter(is_file).filter(|_| o.textconv)?;
+        Some((c.textconv_of(&side.path)?, side.path.clone()))
+    };
+    let (old, new) = (program(&p.old), program(&p.new));
+    if old.is_none() && new.is_none() {
+        return Ok((a, b, binary));
+    }
+    let is_binary = |side: &Option<Side>, content: &[u8]| {
+        let side = side.as_ref().filter(|side| !o.text && !side.is_tree());
+        side.is_some_and(|side| c.is_binary(&side.path, &[content]))
+    };
+    if old.is_none() && is_binary(&p.old, &a) || new.is_none() && is_binary(&p.new, &b) {
+        return Ok((a, b, true));
+    }
+    let text = |program: Option<(String, String)>, content: std::rc::Rc<Vec<u8>>| match program {
+        Some((command, path)) => {
+            run_textconv(c.repo.git_dir(), &command, &path, &content).map(std::rc::Rc::new)
+        }
+        None => Ok(content),
+    };
+    Ok((text(old, a)?, text(new, b)?, false))
+}
+
+#[inline]
+fn count_lines_bytes(bytes: &[u8]) -> usize {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+    if bytes.last() == Some(&b'\n') {
+        newlines
+    } else {
+        newlines + 1
+    }
 }
 
 fn pair_stat(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<Stat> {
     if p.unmerged {
         return Ok(Stat::Unmerged);
     }
-    let (a, b, _) = pair_lines(c, o, p)?;
-    // `-a` does not count here.
-    if c.is_binary(p.path(), &[&a, &b]) {
-        let (a, b) = if a == b { (0, 0) } else { (a.len(), b.len()) };
-        return Ok(Stat::Binary(a, b));
+    let old_side = p.old.as_ref().filter(|s| !s.is_tree());
+    let new_side = p.new.as_ref().filter(|s| !s.is_tree());
+    match (old_side, new_side) {
+        // Git does not count a submodule at the same commit, whatever is changed in it.
+        (Some(os), Some(ns)) if (os.mode, os.oid) == (MODE_GITLINK, ns.oid) => {
+            Ok(Stat::Lines(0, 0))
+        }
+        (None, None) => Ok(Stat::Lines(0, 0)),
+        (None, Some(ns)) => {
+            let b = c.bytes(ns)?;
+            if c.pair_is_binary(p, &[], &b) {
+                return Ok(Stat::Binary(0, b.len()));
+            }
+            if o.line.is_plain_raw() {
+                return Ok(Stat::Lines(count_lines_bytes(&b), 0));
+            }
+            let (i, d) = shown_counts(o, &[], &b);
+            Ok(Stat::Lines(i, d))
+        }
+        (Some(os), None) => {
+            let a = c.bytes(os)?;
+            if c.pair_is_binary(p, &a, &[]) {
+                return Ok(Stat::Binary(a.len(), 0));
+            }
+            if o.irreversible_delete || o.line.is_plain_raw() {
+                return Ok(Stat::Lines(0, count_lines_bytes(&a)));
+            }
+            let (i, d) = shown_counts(o, &a, &[]);
+            Ok(Stat::Lines(i, d))
+        }
+        (Some(os), Some(ns)) => {
+            let a = c.bytes(os)?;
+            let b = c.bytes(ns)?;
+            // Diffstat decides binary-ness from the attribute and the
+            // content (`-a` is ignored).
+            if c.pair_is_binary(p, &a, &b) {
+                let (a, b) = if a == b { (0, 0) } else { (a.len(), b.len()) };
+                return Ok(Stat::Binary(a, b));
+            }
+            if a.as_slice() == b.as_slice() {
+                return Ok(Stat::Lines(0, 0));
+            }
+            let (i, d) = shown_counts(o, &a, &b);
+            Ok(Stat::Lines(i, d))
+        }
     }
-    if o.irreversible_delete && p.new.is_none() {
-        return Ok(Stat::Lines(0, xdiff::count_lines_bytes(&a)));
-    }
-    let (i, d) = shown_counts(o, &a, &b);
-    Ok(Stat::Lines(i, d))
 }
 
 /// Display name for stat / numstat rows (a pair whose two paths differ,
@@ -1083,7 +1163,7 @@ fn write_patch<W: Write>(
     }
     let is_bin = {
         let (a, b, _) = pair_lines(c, o, p)?;
-        c.is_binary(p.path(), &[&a, &b])
+        c.pair_is_binary(p, &a, &b)
     };
     if p.new.as_ref().is_some_and(|s| s.mode == MODE_GITLINK)
         || p.old.as_ref().is_some_and(|s| s.mode == MODE_GITLINK)
@@ -1160,7 +1240,7 @@ fn write_patch<W: Write>(
     } else {
         "/dev/null".into()
     };
-    let (a, b, binary) = pair_lines(c, o, p)?;
+    let (a, b, binary) = pair_patch_text(c, o, p)?;
     if o.irreversible_delete && p.new.is_none() {
         return Ok(());
     }
@@ -1316,233 +1396,6 @@ pub(super) fn write_body_line<W: Write>(
     out.raw(body)?;
     out.raw(RESET.as_bytes())?;
     out.raw(b"\n")
-}
-
-/// Words of a text: maximal runs of non-whitespace (default word regex)
-/// as byte ranges.
-fn words(t: &[u8], re: Option<&crate::cmd::bre::Bre>) -> Vec<(usize, usize)> {
-    let mut v = Vec::new();
-    match re {
-        Some(r) => {
-            let mut from = 0;
-            while from < t.len() {
-                match r.find_from(t, from) {
-                    Some((s, e)) if e > s => {
-                        // Words never span a newline.
-                        let e = t[s..e]
-                            .iter()
-                            .position(|c| *c == b'\n')
-                            .map_or(e, |k| s + k);
-                        if e > s {
-                            v.push((s, e));
-                        }
-                        from = e.max(s + 1);
-                    }
-                    Some((s, _)) => from = s + 1,
-                    None => break,
-                }
-            }
-        }
-        None => {
-            let mut i = 0;
-            while i < t.len() {
-                if xdiff::is_space(&t[i]) {
-                    i += 1;
-                    continue;
-                }
-                let s = i;
-                while i < t.len() && !xdiff::is_space(&t[i]) {
-                    i += 1;
-                }
-                v.push((s, i));
-            }
-        }
-    }
-    v
-}
-
-/// Word-diff rendering of one hunk (`--word-diff`, `--color-words`).
-pub(super) fn word_hunk<W: Write>(
-    out: &mut Out<'_, W>,
-    o: &DiffOptions,
-    mode: &WordDiff,
-    ops: &[Op],
-    pos: &[(usize, usize)],
-    al: &[&[u8]],
-    bl: &[&[u8]],
-) -> CliResult<()> {
-    let re = o
-        .word_regex
-        .as_ref()
-        .map(|r| crate::cmd::bre::Bre::with_mode(r, false, true));
-    let mut i = 0;
-    while i < ops.len() {
-        if ops[i] == Op::Eq {
-            let line = bl[pos[i].1];
-            match mode {
-                // The line prefix starts each logical line only (not `~`).
-                WordDiff::Porcelain => {
-                    out.raw(out.prefix.as_bytes())?;
-                    out.raw(b" ")?;
-                    out.raw(line.strip_suffix(b"\n").unwrap_or(line))?;
-                    out.raw(b"\n~\n")?;
-                }
-                _ => {
-                    let body = line.strip_suffix(b"\n").unwrap_or(line);
-                    out.raw(out.prefix.as_bytes())?;
-                    out.raw(body)?;
-                    if out.color && !body.is_empty() {
-                        out.raw(RESET.as_bytes())?;
-                    }
-                    out.raw(b"\n")?;
-                }
-            }
-            i += 1;
-            continue;
-        }
-        let mut minus = Vec::new();
-        let mut plus = Vec::new();
-        while i < ops.len() && ops[i] != Op::Eq {
-            match ops[i] {
-                Op::Del => minus.extend_from_slice(al[pos[i].0]),
-                Op::Ins => plus.extend_from_slice(bl[pos[i].1]),
-                Op::Eq => {}
-            }
-            i += 1;
-        }
-        word_block(out, mode, &minus, &plus, re.as_ref())?;
-    }
-    Ok(())
-}
-
-fn word_block<W: Write>(
-    out: &mut Out<'_, W>,
-    mode: &WordDiff,
-    minus: &[u8],
-    plus: &[u8],
-    re: Option<&crate::cmd::bre::Bre>,
-) -> CliResult<()> {
-    let mw = words(minus, re);
-    let pw = words(plus, re);
-    let mlines: Vec<&[u8]> = mw.iter().map(|(s, e)| &minus[*s..*e]).collect();
-    let plines: Vec<&[u8]> = pw.iter().map(|(s, e)| &plus[*s..*e]).collect();
-    let ops = xdiff::diff_lines(&mlines, &plines, &Default::default());
-    let mut text: Vec<u8> = Vec::new();
-    let color = out.color || *mode == WordDiff::Color;
-    let porcelain = *mode == WordDiff::Porcelain;
-    let emit_seg = |text: &mut Vec<u8>, kind: char, seg: &[u8]| {
-        if seg.is_empty() {
-            return;
-        }
-        for (k, part) in seg.split(|c| *c == b'\n').enumerate() {
-            if k > 0 {
-                text.extend_from_slice(if porcelain { b"~\n" } else { b"\n" });
-            }
-            if part.is_empty() {
-                continue;
-            }
-            match (kind, porcelain, color) {
-                (_, true, _) => {
-                    text.push(kind as u8);
-                    text.extend_from_slice(part);
-                    text.push(b'\n');
-                }
-                (' ', false, _) => text.extend_from_slice(part),
-                ('-', false, true) => {
-                    text.extend_from_slice(OLD.as_bytes());
-                    text.extend_from_slice(part);
-                    text.extend_from_slice(RESET.as_bytes());
-                }
-                ('+', false, true) => {
-                    text.extend_from_slice(NEW.as_bytes());
-                    text.extend_from_slice(part);
-                    text.extend_from_slice(RESET.as_bytes());
-                }
-                ('-', false, false) => {
-                    text.extend_from_slice(b"[-");
-                    text.extend_from_slice(part);
-                    text.extend_from_slice(b"-]");
-                }
-                (_, false, false) => {
-                    text.extend_from_slice(b"{+");
-                    text.extend_from_slice(part);
-                    text.extend_from_slice(b"+}");
-                }
-                _ => {}
-            }
-        }
-    };
-    // Walk the word script: common text is taken from the plus side.
-    let (mut mi, mut pi) = (0usize, 0usize);
-    let mut plus_at = 0usize;
-    let mut k = 0;
-    while k < ops.len() {
-        if ops[k] == Op::Eq {
-            mi += 1;
-            pi += 1;
-            k += 1;
-            continue;
-        }
-        let (ms, ps) = (mi, pi);
-        while k < ops.len() && ops[k] != Op::Eq {
-            match ops[k] {
-                Op::Del => mi += 1,
-                Op::Ins => pi += 1,
-                Op::Eq => {}
-            }
-            k += 1;
-        }
-        // Common text up to the change.
-        let upto = if ps < pw.len() {
-            pw[ps].0
-        } else if ps > 0 {
-            pw[ps - 1].1
-        } else {
-            0
-        };
-        emit_seg(&mut text, ' ', &plus[plus_at..upto.max(plus_at)]);
-        plus_at = upto.max(plus_at);
-        if mi > ms {
-            emit_seg(&mut text, '-', &minus[mw[ms].0..mw[mi - 1].1]);
-        }
-        if pi > ps {
-            emit_seg(&mut text, '+', &plus[pw[ps].0..pw[pi - 1].1]);
-            plus_at = pw[pi - 1].1;
-        }
-    }
-    let tail = &plus[plus_at.min(plus.len())..];
-    if porcelain {
-        if !tail.is_empty() {
-            emit_seg(&mut text, ' ', tail);
-        }
-        if !text.ends_with(b"~\n") {
-            text.extend_from_slice(b"~\n");
-        }
-        // The line prefix starts each logical line (after a `~`) only.
-        let mut line_start = true;
-        for line in text.split_inclusive(|c| *c == b'\n') {
-            if line == b"~\n" {
-                line_start = true;
-            } else if line_start {
-                out.raw(out.prefix.as_bytes())?;
-                line_start = false;
-            }
-            out.raw(line)?;
-        }
-        return Ok(());
-    }
-    emit_seg(&mut text, ' ', tail);
-    if plus.is_empty() && !text.ends_with(b"\n") {
-        text.push(b'\n');
-    }
-    for line in text.split_inclusive(|c| *c == b'\n') {
-        out.raw(out.prefix.as_bytes())?;
-        out.raw(line)?;
-    }
-    if !text.ends_with(b"\n") {
-        out.raw(b"\n")?;
-    }
-    Ok(())
 }
 
 /// git base85 alphabet (binary patches).

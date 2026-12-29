@@ -19,7 +19,7 @@ use arks_index::{Index, IndexEntry, sort_entries};
 use arks_object::{Commit, ObjectKind, RawObject, Tree, TreeMode};
 use arks_oid::{Oid, OidKind};
 use arks_repo::Repository;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -153,8 +153,16 @@ pub(crate) fn moves_submodule(
 }
 
 /// A submodule that moves gets its directory back: a file in its place goes, as in git, which
-/// keeps it when the index has the submodule of the target already or the target has none.
-pub(crate) fn clear_moved(work: &Path, path: &str, to: &Oid, index: &Index) -> std::io::Result<()> {
+/// keeps it when the index has the submodule of the target already or the target has none. It
+/// also stays outside of the sparse patterns (measured, git 2.43.0 and 2.56.1). Whether the place
+/// is free, or a directory, now.
+pub(crate) fn clear_moved(
+    repo: &Repository,
+    work: &Path,
+    path: &str,
+    to: &Oid,
+    index: &Index,
+) -> std::io::Result<bool> {
     let place = work.join(path);
     let at = index.entries.partition_point(|e| *e.path < *path);
     let entry = index.entries.get(at).filter(|e| e.path == path);
@@ -162,13 +170,18 @@ pub(crate) fn clear_moved(work: &Path, path: &str, to: &Oid, index: &Index) -> s
         && fs::symlink_metadata(&place).is_ok_and(|m| m.is_file())
         && crate::cmd::submodule_state::in_directories(work, path)
     {
+        let outside = crate::cmd::marked::names_outside(repo, work, std::iter::once(path));
+        if !outside.is_empty() {
+            return Ok(false);
+        }
         fs::remove_file(&place)?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Move the index entries of submodules, and make the directory of one that comes.
 fn move_gitlinks(
+    repo: &Repository,
     work: &Path,
     gitlinks: &[(String, Option<TreeFile>)],
     index: &mut Index,
@@ -176,7 +189,7 @@ fn move_gitlinks(
 ) -> CliResult<()> {
     for (p, tv) in gitlinks {
         let Some(f) = tv else { continue };
-        clear_moved(work, p, &f.oid, index)?;
+        clear_moved(repo, work, p, &f.oid, index)?;
         let abs = work.join(p);
         if fs::symlink_metadata(&abs).is_err() {
             ensure_safe_parent_dir(work, p)?;
@@ -356,14 +369,22 @@ pub(crate) fn two_way_switch(
             continue;
         }
         if !index_matches(hv) {
-            if index_matches(tv) && worktree_clean(repo, work, &eol_cfg, records, p, iv)? {
-                continue; // index already holds the target content
+            // The index holds the target already: nothing is written, and an edit made
+            // after that stays, as in git.
+            let edited = || iv.is_some() && fs::symlink_metadata(work.join(p)).is_ok();
+            if index_matches(tv)
+                && (edited() || worktree_clean(repo, work, &eol_cfg, records, p, iv)?)
+            {
+                continue;
             }
             index_matches_to = false;
             conflicts.push(p.to_owned());
             continue;
         }
-        if iv.is_some() && !worktree_clean(repo, work, &eol_cfg, records, p, iv)? {
+        let touched = |e| crate::cmd::marked::is_assumed_and_touched(repo, work, e);
+        if iv.is_some_and(touched)
+            || iv.is_some() && !worktree_clean(repo, work, &eol_cfg, records, p, iv)?
+        {
             index_matches_to = false;
             conflicts.push(p.to_owned());
             continue;
@@ -375,6 +396,9 @@ pub(crate) fn two_way_switch(
         let at = |e: &IndexEntry| e.path.as_bytes().cmp(path.as_bytes());
         index.entries.binary_search_by(at).is_ok()
     };
+    // Nothing is written outside of the sparse patterns, whatever stands there.
+    let mut inserts = enter_outside(repo, work, [&mut updates, &mut gitlinks], &index.entries)?;
+    let entered: Vec<String> = inserts.iter().map(|e| format!("M\t{}", e.path)).collect();
     let gone: std::collections::HashSet<&str> = updates
         .iter()
         .filter(|(_, to)| to.is_none())
@@ -382,10 +406,17 @@ pub(crate) fn two_way_switch(
         .collect();
     let new = updates.iter().filter_map(|(p, to)| {
         let same = from.is_none() && is_as_wanted(repo, work, &eol_cfg, p, to.as_ref()?);
-        let wanted = to.is_some() && !same && !staged(p) && !makes_room(work, &leaving, p);
-        wanted.then_some(p.as_str())
+        (to.is_some() && !same).then_some(p)
     });
-    let new: Vec<&str> = new.collect();
+    let is_dir = |p: &str| {
+        crate::cmd::submodule_state::in_directories(work, p)
+            && fs::symlink_metadata(work.join(p)).is_ok_and(|m| m.is_dir())
+    };
+    let new_links = gitlinks.iter().filter(|(p, to)| to.is_some() && !is_dir(p));
+    let new = new.chain(new_links.map(|(p, _)| p)).map(String::as_str);
+    let new = new.filter(|p| !staged(p) && !makes_room(work, &leaving, p));
+    let mut new: Vec<&str> = new.collect();
+    new.sort_unstable();
     let edited = edited_below(repo, work, &index, &new, |path| gone.contains(path))?;
     if !edited.is_empty() {
         conflicts.extend(edited);
@@ -399,7 +430,10 @@ pub(crate) fn two_way_switch(
             || crate::cmd::merge_engine::is_tracked_by_other_case(work, path, &gone)
     });
     refuse(work, &conflicts, &in_the_way, &new)?;
+    index_matches_to &= !leave_to_staged(work, [&mut updates, &mut gitlinks], &index.entries);
     look_above(work, &updates, staged)?;
+    let is_made = |p: &str| staged(p) && fs::symlink_metadata(work.join(p)).is_err();
+    look_above(work, &gitlinks, is_made)?;
     let mut removals: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut writes: Vec<(String, TreeFile)> = Vec::new();
     remove_submodules(work, &gitlinks, &updates, &mut removals);
@@ -411,6 +445,11 @@ pub(crate) fn two_way_switch(
                 removals.insert(p);
                 crate::cmd::start_directory::remove_empty_parents(work, &abs);
             }
+            // A file becomes a submodule, which is a directory here.
+            Some(f) if f.mode == 0o160000 => {
+                let _ = fs::remove_file(work.join(&p));
+                gitlinks.push((p, tv));
+            }
             Some(f) => writes.push((p, f)),
         }
     }
@@ -419,6 +458,13 @@ pub(crate) fn two_way_switch(
     for (p, _) in writes.iter().filter(|(p, _)| !staged(p)) {
         room.make(p, false);
     }
+    for (p, _) in gitlinks.iter().filter(|(p, to)| to.is_some() && !staged(p)) {
+        room.make(p, true);
+        // Only an ignored file is left there.
+        if fs::symlink_metadata(work.join(p)).is_ok_and(|m| !m.is_dir()) {
+            fs::remove_file(work.join(p))?;
+        }
+    }
 
     // Fail closed BEFORE writing if any target path would traverse an existing symlink ancestor.
     for (p, _) in &writes {
@@ -426,8 +472,6 @@ pub(crate) fn two_way_switch(
     }
 
     let sparse = crate::cmd::sparse_checkout::is_sparse(repo);
-    let mut inserts: Vec<IndexEntry> = Vec::new();
-    let mut replaced_existing = false;
     for (p, f) in writes {
         let abs = work.join(&p);
         ensure_safe_parent_dir(work, &p)?;
@@ -463,13 +507,11 @@ pub(crate) fn two_way_switch(
                 crate::cmd::sparse_checkout::set_skip_worktree(&mut new_entry, true);
             }
             index.entries[pos] = new_entry;
-            replaced_existing = true;
         } else {
             inserts.push(new_entry);
         }
     }
-    move_gitlinks(work, &gitlinks, &mut index, &mut inserts)?;
-    let _ = replaced_existing;
+    move_gitlinks(repo, work, &gitlinks, &mut index, &mut inserts)?;
     if !removals.is_empty() {
         index.entries.retain(|e| !removals.contains(&e.path));
     }
@@ -483,14 +525,16 @@ pub(crate) fn two_way_switch(
             new.iter().flat_map(|path| above(path)).collect();
         // No name can be a file and a directory.
         index.entries.retain(|e| {
-            !dirs.contains(e.path.as_str()) && !above(&e.path).any(|dir| new.contains(dir))
+            !dirs.contains(e.path.as_str())
+                && !new.contains(e.path.as_str())
+                && !above(&e.path).any(|dir| new.contains(dir))
         });
         index.entries.extend(inserts);
         sort_entries(&mut index.entries);
     }
 
     let cwd_is_work = crate::util::cwd().ok().as_deref() == Some(work);
-    let (carried, write_cache_tree) = if index_matches_to {
+    let (mut carried, write_cache_tree) = if index_matches_to {
         // Index entries are guaranteed to equal `to_tree`. When `-q` is active,
         // carried-change summary lines are suppressed (matches stock git checkout -q).
         let carried = if crate::util::quiet() {
@@ -523,6 +567,8 @@ pub(crate) fn two_way_switch(
         (carried, ct)
     };
 
+    // What stands in the place of a new file outside is not a change of it, as in git.
+    carried.retain(|line| !entered.contains(line));
     let out_index = Index {
         version: index.version,
         entries: index.entries,
@@ -536,28 +582,128 @@ pub(crate) fn two_way_switch(
     Ok(carried)
 }
 
-/// Refuse to write below a symbolic link before anything is changed. One above a new file gives
-/// way or is in the way as an untracked file; one above a known file does not give way.
+/// Take the new files and submodules outside of the sparse patterns out of `changes`, and give
+/// their entries. One with entries of the index below it that `changes` do not take away gets
+/// none: they stay (measured, git 2.43.0 and 2.56.1; not with [`enter_over_staged`]).
+fn enter_outside(
+    repo: &Repository,
+    work: &Path,
+    mut changes: [&mut Vec<(String, Option<TreeFile>)>; 2],
+    index: &[IndexEntry],
+) -> CliResult<Vec<IndexEntry>> {
+    if !crate::cmd::sparse_checkout::is_sparse(repo) {
+        return Ok(Vec::new());
+    }
+    // A submodule also takes the place of a file that the index has.
+    let is_new = |path: &str, to: &TreeFile| {
+        let at = index.partition_point(|e| e.path.as_str() < path);
+        let known = index.get(at).filter(|e| e.path == path);
+        known.is_none_or(|e| to.mode == 0o160000 && e.mode != 0o160000)
+    };
+    let all = || changes.iter().flat_map(|list| list.iter());
+    let new = all()
+        .filter_map(|(p, to)| Some((p, (*to)?)))
+        .filter(|(p, to)| is_new(p, to))
+        .map(|(p, to)| (p.clone(), to))
+        .collect();
+    let mut outside = crate::cmd::marked::new_outside(repo, work, std::iter::empty(), &new)?;
+    let gone = all().filter(|(_, to)| to.is_none());
+    let gone: HashSet<String> = gone.map(|(p, _)| p.clone()).collect();
+    for list in &mut changes {
+        list.retain(|(p, _)| !outside.contains_key(p));
+    }
+    outside.retain(|path, _| !has_entries_below(index, path, |p| !gone.contains(p)));
+    Ok(outside.into_values().collect())
+}
+
+/// Take the new submodules out of `changes`, and the new files where nothing stands, that have
+/// staged files below them: these stay, and the new ones get no entry (measured, git 2.43.0 and
+/// 2.56.1; not with [`enter_over_staged`]). Whether there were any.
+fn leave_to_staged(
+    work: &Path,
+    mut changes: [&mut Vec<(String, Option<TreeFile>)>; 2],
+    index: &[IndexEntry],
+) -> bool {
+    let gone = changes.iter().flat_map(|list| list.iter());
+    let gone = gone.filter(|(_, to)| to.is_none());
+    let gone: HashSet<String> = gone.map(|(p, _)| p.clone()).collect();
+    let mut any = false;
+    for list in &mut changes {
+        list.retain(|(p, to)| {
+            let is_staged_below = to.is_some_and(|f| {
+                let is_free = || fs::symlink_metadata(work.join(p)).is_err();
+                has_entries_below(index, p, |q| !gone.contains(q))
+                    && (f.mode == 0o160000 || is_free())
+            });
+            any |= is_staged_below;
+            !is_staged_below
+        });
+    }
+    any
+}
+
+/// Whether the index has an entry below `path` that `stays`.
+pub(crate) fn has_entries_below(
+    index: &[IndexEntry],
+    path: &str,
+    stays: impl Fn(&str) -> bool,
+) -> bool {
+    let dir = format!("{path}/");
+    let next = index.partition_point(|e| e.path < dir);
+    let mut below = index[next..]
+        .iter()
+        .take_while(|e| e.path.starts_with(&dir));
+    below.any(|e| stays(&e.path))
+}
+
+/// After `reset --keep` to `to`: a file or submodule gets its entry also where others were staged
+/// below it, and those go. Nothing is written (measured, git 2.43.0 and 2.56.1).
+pub(crate) fn enter_over_staged(repo: &Repository, work: &Path, to: &Oid) -> CliResult<()> {
+    let mut index = read_index(repo)?;
+    let mut over = commit_files(repo, to)?;
+    over.retain(|path, _| has_entries_below(&index.entries, path, |_| true));
+    if over.is_empty() {
+        return Ok(());
+    }
+    let mut entries = crate::cmd::marked::new_outside(repo, work, std::iter::empty(), &over)?;
+    over.retain(|path, _| !entries.contains_key(path));
+    for (path, file) in over {
+        let entry = crate::cmd::working_tree::index_entry_for(repo, &path, file.oid, file.mode)?;
+        entries.insert(path, entry);
+    }
+    let is_below = |path: &str| {
+        path.match_indices('/')
+            .any(|(end, _)| entries.contains_key(&path[..end]))
+    };
+    index.entries.retain(|e| !is_below(&e.path));
+    index.entries.extend(entries.into_values());
+    sort_entries(&mut index.entries);
+    write_index(repo, &index)
+}
+
+/// Refuse a name that is none in the work tree, and to write below a symbolic link, before
+/// anything is changed. A link above a new file gives way or is in the way as an untracked file;
+/// one above a known file does not give way.
 fn look_above(
     work: &Path,
     updates: &[(String, Option<TreeFile>)],
     known: impl Fn(&str) -> bool,
 ) -> CliResult<()> {
-    for (path, _) in updates.iter().filter(|(_, to)| to.is_some()) {
-        if known(path) {
+    for (path, to) in updates {
+        if to.is_some() && known(path) {
             verify_no_symlink_ancestors(work, path)?;
         } else {
-            refuse_unsafe_name(path)?;
+            refuse_unsafe_name(path, to.is_some())?;
         }
     }
     Ok(())
 }
 
 /// Refuse a path with a part that is no name of a file in the work tree.
-fn refuse_unsafe_name(rel: &str) -> CliResult<()> {
+fn refuse_unsafe_name(rel: &str, is_written: bool) -> CliResult<()> {
     let unsafe_part = |part: &str| {
         matches!(part, "" | "." | "..")
-            || part.contains(['\\', '\0'])
+            || ((is_written || cfg!(windows)) && part.contains(['\\', '\0']))
             || part.eq_ignore_ascii_case(".git")
     };
     match rel.split('/').any(unsafe_part) {
@@ -568,7 +714,7 @@ fn refuse_unsafe_name(rel: &str) -> CliResult<()> {
 
 /// Refuse to write a worktree path whose ancestor directory inside `work` is a symlink.
 pub(crate) fn verify_no_symlink_ancestors(work: &Path, rel: &str) -> CliResult<()> {
-    refuse_unsafe_name(rel)?;
+    refuse_unsafe_name(rel, true)?;
     let mut cur = work.to_path_buf();
     let mut parts = rel.split('/').peekable();
     while let Some(part) = parts.next() {
@@ -651,8 +797,10 @@ fn worktree_clean_at(
     } else {
         fs::symlink_metadata(work.join(p))
     };
-    let Ok(meta) = meta else {
-        return Ok(false);
+    let meta = match meta {
+        Ok(meta) => meta,
+        // Outside a sparse checkout no file is there: no local change to protect.
+        Err(err) => return Ok(e.is_skip_worktree() && crate::cmd::marked::is_absent(Err(err))),
     };
     let is_link = meta.file_type().is_symlink();
     if is_link && e.mode != 0o120000 {

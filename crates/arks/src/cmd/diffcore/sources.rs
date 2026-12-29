@@ -10,7 +10,7 @@
 
 use super::{MODE_GITLINK, MODE_LINK, Side};
 use crate::cmd::file_record::FileRecords;
-use crate::error::CliResult;
+use crate::error::{CliError, CliResult};
 use crate::util::read_index;
 use arks_index::IndexEntry;
 use arks_object::{ObjectKind, RawObject};
@@ -27,6 +27,8 @@ pub struct WorktreeSourceCtx {
     pub check_filemode: bool,
     pub check_symlinks: bool,
     pub(crate) records: FileRecords,
+    /// A file that is there counts although its entry has the skip-worktree bit.
+    pub present: bool,
 }
 
 impl WorktreeSourceCtx {
@@ -42,6 +44,7 @@ impl WorktreeSourceCtx {
             check_filemode,
             check_symlinks,
             records: FileRecords::load(repo)?,
+            present: crate::cmd::marked::are_present_files_looked_at(repo),
         })
     }
 }
@@ -102,12 +105,19 @@ pub fn worktree_side_if_changed_at_with_ctx(
     e: &IndexEntry,
     refresh: bool,
 ) -> CliResult<Option<Option<Side>>> {
+    if crate::cmd::marked::is_passed_over(e, ctx.present) {
+        return Ok(None);
+    }
     let meta = if cwd_is_work {
         fs::symlink_metadata(Path::new(&e.path))
     } else {
         fs::symlink_metadata(ctx.work.join(&e.path))
     };
     let Ok(meta) = meta else {
+        // Outside a sparse checkout no file is there: that is no deletion.
+        if e.is_skip_worktree() {
+            return Ok(None);
+        }
         return Ok(Some(None));
     };
     if e.mode == MODE_GITLINK {
@@ -252,6 +262,21 @@ pub fn tree_sides(repo: &Repository, tree: &arks_oid::Oid) -> CliResult<BTreeMap
         .collect())
 }
 
+/// The content of the work-tree file at `file`. A file that is gone since has none. One that
+/// cannot be read ends the command: an empty side would be a patch that deletes its lines.
+pub(super) fn read_side(file: &Path, name: &str) -> CliResult<Vec<u8>> {
+    fs::read(file).or_else(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound || file.is_dir() {
+            return Ok(Vec::new());
+        }
+        eprintln!(
+            "error: open(\"{name}\"): {}",
+            crate::cmd::mail::plain_io(&e)
+        );
+        Err(CliError::fatal(format!("cannot hash {name}")))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,6 +376,7 @@ mod tests {
             check_filemode: false,
             check_symlinks: true,
             records: FileRecords::load(&repo).unwrap(),
+            present: false,
         };
 
         let res = worktree_side_if_changed_at_with_ctx(&repo, &ctx, false, &entry, true).unwrap();

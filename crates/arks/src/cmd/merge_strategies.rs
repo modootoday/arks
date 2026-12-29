@@ -196,6 +196,8 @@ pub(crate) struct OctopusOutcome {
     pub code: u8,
     /// `HEAD` was fast-forwarded (it is not a parent of the merge).
     pub head_fast_forwarded: bool,
+    /// A head was not merged, and the index and the work tree have what those before it brought.
+    pub left_in_between: bool,
 }
 
 /// Octopus strategy body. Stock git compares the merge base with the
@@ -210,6 +212,7 @@ pub(crate) fn octopus(
     let done = |code: u8, ff: bool| OctopusOutcome {
         code,
         head_fast_forwarded: ff,
+        left_in_between: false,
     };
     let current = repo.head_oid()?;
     let staged = staged_changes(repo, &current)?;
@@ -231,12 +234,16 @@ pub(crate) fn octopus(
         if failed {
             println!("Automated merge did not work.");
             println!("Should not be doing an octopus.");
-            return Ok(done(2, ff(&mrc)));
+            return Ok(OctopusOutcome {
+                left_in_between: true,
+                ..done(2, ff(&mrc))
+            });
         }
         let tips: Vec<Oid> = mrc.iter().map(|m| m.1).collect();
         let Some(common) = octopus_base(repo, &r.oid, &tips)? else {
+            // As git: a merge that waits for the user, not a strategy that has failed.
             eprintln!("Unable to find common commit with {}", r.name);
-            return Ok(done(2, ff(&mrc)));
+            return Ok(done(1, ff(&mrc)));
         };
         let common_hex = common.to_hex();
         if common_hex == r.arg {
@@ -245,9 +252,15 @@ pub(crate) fn octopus(
         }
         if !non_ff && mrc.len() == 1 && mrc[0].0 == common_hex {
             println!("Fast-forwarding to: {}", r.name);
-            crate::cmd::switch_tree::two_way_switch(repo, &work, Some(&mrc[0].1), &r.oid)
-                .map_err(crate::cmd::switch_tree::of_a_merge)
-                .map_err(|e| CliError::Exit(2, format!("error: {e}")))?;
+            let moved =
+                crate::cmd::switch_tree::two_way_switch(repo, &work, Some(&mrc[0].1), &r.oid);
+            if let Err(e) = moved {
+                eprintln!("error: {}", crate::cmd::switch_tree::of_a_merge(e));
+                return Ok(OctopusOutcome {
+                    left_in_between: true,
+                    ..done(2, ff(&mrc))
+                });
+            }
             mrc = vec![(r.arg.clone(), r.oid)];
             mrt = tree_of(repo, &r.oid)?;
             continue;
@@ -260,7 +273,10 @@ pub(crate) fn octopus(
             Ok(t) => t,
             Err(CliError::Exit(2, m)) => {
                 eprintln!("{m}");
-                return Ok(done(2, ff(&mrc)));
+                return Ok(OctopusOutcome {
+                    left_in_between: true,
+                    ..done(2, ff(&mrc))
+                });
             }
             Err(e) => return Err(e),
         };

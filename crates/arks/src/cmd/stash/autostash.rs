@@ -5,14 +5,16 @@ use super::apply::stash_apply;
 use super::cannot_save::NO_INDEX_TREE;
 use super::entry::Says;
 use super::{PushOpts, create_stash, entry, list, stash_drop};
+use crate::cmd::in_the_way::InTheWay;
 use crate::cmd::marked::Refusal;
 use crate::cmd::person::log_identity;
 use crate::cmd::shared::abbrev_hex;
 use crate::error::{CliError, CliResult};
 use crate::index_lock::{as_error, keep};
-use crate::util::{open_repo, work_tree};
+use crate::util::{open_repo, read_index, work_tree};
 use arks_oid::Oid;
 use arks_repo::Repository;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 /// `--autostash` of rebase, merge and pull: record the local changes in a commit that the file
@@ -39,6 +41,12 @@ pub(crate) fn autostash_set_aside(
     crate::cmd::working_tree::may_reset_hard(&repo, &work, &c.head, Refusal::Autostash)?;
     // From here on the file names the edits, also when this process is killed.
     arks_refs::write_ref_locked(note, format!("{}\n", c.commit.to_hex()).as_bytes())?;
+    if let Some(refusal) = files_in_the_way(&repo, &work, &c.head)? {
+        // As git, which has written the file by then: whatever ends the command that did not
+        // start makes an entry of the stash.
+        println!("Created autostash: {}", abbrev_hex(&repo, &c.commit, 7));
+        return Err(refusal);
+    }
     let reset =
         crate::cmd::working_tree::hard_reset_tree(&repo, &work, &c.head, Refusal::Autostash);
     if let Err(e) = reset {
@@ -49,6 +57,30 @@ pub(crate) fn autostash_set_aside(
     }
     println!("Created autostash: {}", abbrev_hex(&repo, &c.commit, 7));
     Ok(true)
+}
+
+/// The refusal over files that the reset would write over: they are where `head` has a file, and
+/// were taken out of the index before. An ignored file gives way, as in git; it is in the commit.
+fn files_in_the_way(repo: &Repository, work: &Path, head: &Oid) -> CliResult<Option<CliError>> {
+    let index = read_index(repo)?;
+    let tracked: HashSet<&str> = index.entries.iter().map(|e| e.path.as_str()).collect();
+    let target = crate::cmd::switch_tree::commit_files(repo, head)?;
+    let taken_out: BTreeSet<&str> = target
+        .iter()
+        .filter(|(path, file)| file.mode != 0o160000 && !tracked.contains(path.as_str()))
+        .map(|(path, _)| path.as_str())
+        .collect();
+    let in_the_way = InTheWay::of(work, taken_out.into_iter(), false, |_, path| {
+        tracked.contains(path)
+    });
+    if in_the_way.is_empty() {
+        return Ok(None);
+    }
+    let text = in_the_way.text(&[], "reset", "reset");
+    Ok(Some(CliError::Exit(
+        128,
+        format!("error: {text}\nfatal: could not reset --hard"),
+    )))
 }
 
 /// The command says that it stops there when the work tree cannot be recorded.

@@ -8,14 +8,17 @@
 //! <https://git-scm.com/docs/git-read-tree>,
 //! <https://git-scm.com/docs/git-checkout-index>.
 
+mod outside;
 mod refresh;
 mod unread;
 mod written;
 
 use crate::cmd::file_record::FileRecords;
+use crate::cmd::merge_engine::edited;
 use crate::cmd::opt_parse::{self, Item, OptDef, Takes::*, o};
+use crate::cmd::read_tree_merge::Merge;
+use crate::cmd::read_tree_room::make_room;
 use crate::cmd::shared::{TrustedModes, effective_file_mode, resolve_rev};
-use crate::cmd::switch_tree::worktree_clean;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree};
 use arks_index::{CE_EXTENDED, CE_VALID, Index, IndexEntry, IndexLockGuard, sort_entries};
@@ -37,7 +40,7 @@ fn stage_flags(path: &str, stage: u16) -> u16 {
     (path.len().min(0x0fff) as u16) | (stage << 12)
 }
 
-fn zero_entry(path: &str, oid: Oid, mode: u32, stage: u16) -> IndexEntry {
+pub(super) fn zero_entry(path: &str, oid: Oid, mode: u32, stage: u16) -> IndexEntry {
     IndexEntry {
         ctime_sec: 0,
         ctime_nsec: 0,
@@ -825,9 +828,9 @@ const READ_TREE_SPEC: &[OptDef] = &[
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Blob {
-    oid: Oid,
-    mode: u32,
+pub(super) struct Blob {
+    pub(super) oid: Oid,
+    pub(super) mode: u32,
 }
 
 fn tree_files(repo: &Repository, rev: &str) -> CliResult<BTreeMap<String, Blob>> {
@@ -908,21 +911,15 @@ pub(crate) fn write_worktree_file(
 /// Whether a file can be written over: it is missing, or it is the unchanged file of its entry. A
 /// file that only looks changed counts as changed; an entry that was made without a look at the
 /// file, and one of the second in which the index was written, are compared by content.
-fn stat_uptodate(
-    repo: &Repository,
-    work: &Path,
-    eol_cfg: &crate::cmd::attr::EolConfig,
-    records: FileRecords,
-    e: &IndexEntry,
-) -> bool {
+fn stat_uptodate(repo: &Repository, work: &Path, records: FileRecords, e: &IndexEntry) -> bool {
     let Ok(meta) = fs::symlink_metadata(work.join(&e.path)) else {
         return true;
     };
     let is_recorded = (e.dev, e.ino, e.uid, e.gid) != (0, 0, 0, 0);
-    if is_recorded && !records.fit(e, &meta) {
+    if is_recorded && !(Known { records }).has_stat_of(repo, e, &meta) {
         return false;
     }
-    worktree_clean(repo, work, eol_cfg, records, &e.path, Some(e)).unwrap_or(false)
+    is_recorded && records.is_older(e) || !edited(repo, work, e).unwrap_or(true)
 }
 
 pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
@@ -981,8 +978,7 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
         Index::count_as_empty(&repo.index_path());
     }
     let records = FileRecords::load(&repo)?;
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
-    let old = match reset {
+    let mut old = match reset {
         true => crate::util::read_index_to_replace(&repo)?,
         false => read_index(&repo)?,
     };
@@ -999,42 +995,48 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
     if merging && trees.is_empty() {
         return Err(CliError::Exit(129, "usage: git read-tree [(-m [--trivial] [--aggressive] | --reset | --prefix=<prefix>) [-u | -i]] [--index-output=<file>] [--no-sparse-checkout] (--empty | <tree-ish1> [<tree-ish2> [<tree-ish3>]])".into()));
     }
-    let mut tset = Vec::new();
-    for t in &trees {
-        tset.push(tree_files(&repo, t)?);
-    }
+    let tset = trees.iter().map(|t| tree_files(&repo, t));
+    let tset = tset.collect::<CliResult<Vec<_>>>()?;
+    let how = outside::How {
+        update,
+        reset,
+        one_tree: trees.len() == 1,
+    };
+    let look = work.as_deref().filter(|_| merging);
+    let sparse = outside::Outside::of(&repo, look, how, &mut old.entries);
     let cur: BTreeMap<String, IndexEntry> = old
         .entries
         .iter()
         .filter(|e| e.stage() == 0)
         .map(|e| (e.path.clone(), e.clone()))
         .collect();
-    let same = |e: &IndexEntry, b: &Blob| e.oid == b.oid && e.mode == b.mode;
     let mut result: Vec<IndexEntry> = Vec::new();
     // Paths whose work-tree file must be (re)written or removed with -u.
     let mut writes: Vec<(String, Option<Blob>)> = Vec::new();
-    // unpack-trees `verify_uptodate` / `verify_absent` for a changed path.
+    // `make_room` looks at what is not tracked.
     let check_clean = |p: &str, repo: &Repository| -> CliResult<()> {
-        if index_only {
+        let is_marked = |e: &IndexEntry| e.is_assume_unchanged() || e.is_skip_worktree();
+        if index_only || sparse.leaves(p) || reset && !cur.get(p).is_some_and(is_marked) {
             return Ok(());
         }
         let Some(w) = work.as_ref() else {
             return Ok(());
         };
-        if let Some(e) = cur.get(p) {
-            if !stat_uptodate(repo, w, &eol_cfg, records, e) {
-                return Err(CliError::Exit(
-                    128,
-                    format!("error: Entry '{p}' not uptodate. Cannot merge."),
-                ));
-            }
-        } else if update && w.join(p).is_file() {
+        if let Some(e) = cur.get(p)
+            && (sparse.has_come_back(e) || !stat_uptodate(repo, w, records, e))
+        {
             return Err(CliError::Exit(
                 128,
-                format!("error: Untracked working tree file '{p}' would be overwritten by merge."),
+                format!("error: Entry '{p}' not uptodate. Cannot merge."),
             ));
         }
         Ok(())
+    };
+    let is_edited = |e: &IndexEntry| {
+        let work = work.as_ref().filter(|_| update);
+        work.is_some_and(|w| {
+            fs::symlink_metadata(w.join(&e.path)).is_err() || !stat_uptodate(&repo, w, records, e)
+        })
     };
     if empty || (trees.is_empty() && !merging) {
         // Empty index.
@@ -1076,155 +1078,28 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
         for (p, b) in map {
             result.push(zero_entry(&p, b.oid, b.mode, 0));
         }
-    } else if tset.len() == 1 || reset {
-        // One-way merge (`--reset` discards unmerged entries and local changes).
-        let t = &tset[tset.len() - 1];
-        for (p, b) in t {
-            match cur.get(p) {
-                Some(e) if same(e, b) => {
-                    let mut keep = e.clone();
-                    if reset
-                        && update
-                        && let Some(w) = work.as_ref()
-                        && (fs::symlink_metadata(w.join(p)).is_err()
-                            || !stat_uptodate(&repo, w, &eol_cfg, records, e))
-                    {
-                        writes.push((p.clone(), Some(*b)));
-                        keep = zero_entry(p, b.oid, b.mode, 0);
-                    }
-                    result.push(keep);
-                }
-                _ => {
-                    if !reset {
-                        check_clean(p, &repo)?;
-                    }
-                    result.push(zero_entry(p, b.oid, b.mode, 0));
-                    writes.push((p.clone(), Some(*b)));
-                }
-            }
-        }
-        for p in cur.keys() {
-            if !t.contains_key(p) {
-                if !reset {
-                    check_clean(p, &repo)?;
-                }
-                writes.push((p.clone(), None));
-            }
-        }
-    } else if tset.len() == 2 {
-        let (h, m) = (&tset[0], &tset[1]);
-        let paths: BTreeSet<&String> = h.keys().chain(m.keys()).chain(cur.keys()).collect();
-        for p in paths {
-            let (hv, mv, iv) = (h.get(p), m.get(p), cur.get(p));
-            let i_is = |b: Option<&Blob>| match (iv, b) {
-                (None, None) => true,
-                (Some(e), Some(b)) => same(e, b),
-                _ => false,
-            };
-            if hv == mv {
-                if let Some(e) = iv {
-                    result.push(e.clone());
-                }
-                continue;
-            }
-            if i_is(mv) {
-                if let Some(e) = iv {
-                    result.push(e.clone());
-                }
-                continue;
-            }
-            if !i_is(hv) {
-                return Err(CliError::Exit(
-                    128,
-                    format!("error: Entry '{p}' would be overwritten by merge. Cannot merge."),
-                ));
-            }
-            check_clean(p, &repo)?;
-            match mv {
-                Some(b) => {
-                    result.push(zero_entry(p, b.oid, b.mode, 0));
-                    writes.push((p.clone(), Some(*b)));
-                }
-                None => writes.push((p.clone(), None)),
-            }
-        }
     } else {
-        let n = tset.len();
-        let (o, a, b) = (&tset[n - 3], &tset[n - 2], &tset[n - 1]);
-        let paths: BTreeSet<&String> = o
-            .keys()
-            .chain(a.keys())
-            .chain(b.keys())
-            .chain(cur.keys())
-            .collect();
-        for p in paths {
-            let (ov, av, bv) = (o.get(p), a.get(p), b.get(p));
-            let iv = cur.get(p);
-            // The index must match HEAD (stage 2) for every path it holds.
-            let index_ok = match (iv, av) {
-                (None, _) => true,
-                (Some(e), Some(x)) => same(e, x),
-                (Some(_), None) => false,
-            };
-            let merged: Option<Option<Blob>> = match (ov, av, bv) {
-                (_, Some(x), Some(y)) if x == y => Some(Some(*x)),
-                (Some(oo), Some(x), Some(y)) if oo == x => Some(Some(*y)),
-                (Some(oo), Some(x), Some(y)) if oo == y => Some(Some(*x)),
-                (None, Some(x), None) => Some(Some(*x)),
-                (None, None, Some(y)) => Some(Some(*y)),
-                (None, None, None) => Some(None),
-                (Some(_), None, None) if aggressive => Some(None),
-                (Some(oo), None, Some(y)) if aggressive && oo == y => Some(None),
-                (Some(oo), Some(x), None) if aggressive && oo == x => Some(None),
-                _ => None,
-            };
-            if !index_ok {
-                // A path the merge leaves exactly as the index has it is fine.
-                let keeps = matches!((merged, iv), (Some(Some(m)), Some(e)) if same(e, &m));
-                if !keeps {
-                    return Err(CliError::Exit(
-                        128,
-                        format!("error: Entry '{p}' would be overwritten by merge. Cannot merge."),
-                    ));
-                }
-            }
-            let changes_index = match (merged, iv) {
-                (Some(Some(m)), Some(e)) => !same(e, &m),
-                (Some(None), Some(_)) => true,
-                (None, Some(_)) => true,
-                (Some(Some(_)), None) => true,
-                _ => false,
-            };
-            if changes_index {
-                check_clean(p, &repo)?;
-            }
-            match merged {
-                Some(Some(m)) => match iv {
-                    Some(e) if same(e, &m) => result.push(e.clone()),
-                    _ => {
-                        result.push(zero_entry(p, m.oid, m.mode, 0));
-                        if av != Some(&m) {
-                            writes.push((p.clone(), Some(m)));
-                        }
-                    }
-                },
-                Some(None) => {
-                    if av.is_some() || iv.is_some() {
-                        writes.push((p.clone(), None));
-                    }
-                }
-                None => {
-                    for (stage, v) in [(1u16, ov), (2, av), (3, bv)] {
-                        if let Some(x) = v {
-                            result.push(zero_entry(p, x.oid, x.mode, stage));
-                        }
-                    }
-                }
-            }
-        }
+        let mut merge = Merge {
+            cur: &cur,
+            old: &old,
+            aggressive,
+            reset,
+            update,
+            check_clean: &|p| check_clean(p, &repo),
+            is_edited: &is_edited,
+            result,
+            writes,
+        };
+        merge.merge(&tset)?;
+        (result, writes) = (merge.result, merge.writes);
     }
     sort_entries(&mut result);
     result.dedup_by(|a, b| a.path == b.path && a.stage() == b.stage());
+    if update && let Some(w) = work.as_ref() {
+        sparse.take_out(w, &is_edited, &mut result, &mut writes);
+        let unedited = |e: &IndexEntry| check_clean(&e.path, &repo);
+        make_room(&repo, w, &old, &mut result, &mut writes, reset, &unedited)?;
+    }
     if dry_run {
         return Ok(());
     }
@@ -1246,6 +1121,8 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
                     {
                         let mut fresh = entry_from_stat(p, b.oid, &meta);
                         fresh.mode = b.mode;
+                        fresh.flags |= e.flags & CE_VALID;
+                        fresh.flags_extended = e.flags_extended;
                         *e = fresh;
                     }
                 }
@@ -1258,6 +1135,7 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
                 }
             }
         }
+        sparse.leave_out(w, &is_edited, &old.entries, &mut result);
     }
     let _ = &mut repo;
     write_read_tree(&repo, merging, old.version, result, index_output)
@@ -1361,7 +1239,6 @@ pub(crate) fn checkout_index(args: &[String]) -> CliResult<()> {
         false => None,
     };
     let records = FileRecords::load(&repo)?;
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     let mut index = read_index(&repo)?;
     let start = std::env::current_dir()
         .ok()
@@ -1502,10 +1379,7 @@ pub(crate) fn checkout_index(args: &[String]) -> CliResult<()> {
         }
         let exists = fs::symlink_metadata(&abs).is_ok();
         if exists {
-            if prefix.is_empty()
-                && e.stage() == 0
-                && stat_uptodate(&repo, &work, &eol_cfg, records, &e)
-            {
+            if prefix.is_empty() && e.stage() == 0 && stat_uptodate(&repo, &work, records, &e) {
                 continue;
             }
             if !force {

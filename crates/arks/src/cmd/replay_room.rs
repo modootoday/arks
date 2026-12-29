@@ -82,7 +82,8 @@ impl<'a, F: Fn(&str) -> bool> Room<'a, F> {
         (!same).then(|| path.to_owned())
     }
 
-    fn untracked_below(&mut self, dir: &str) -> Option<String> {
+    /// Something in the directory `dir` that gives no way.
+    pub(crate) fn untracked_below(&mut self, dir: &str) -> Option<String> {
         let Ok(entries) = fs::read_dir(self.work.join(dir)) else {
             return Some(dir.to_owned());
         };

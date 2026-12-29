@@ -1,5 +1,6 @@
 //! Index staging (`git add`) and pathspec helpers.
 
+use super::add_outside::{Outside, named};
 use super::apply_clean_filter;
 use crate::cmd::entry_mode::mode_before;
 use crate::cmd::shared::{TrustedModes, effective_file_mode, file_times};
@@ -55,6 +56,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     let verbose = p.on("verbose") || dry_run;
     let force = p.on("force");
     let intent = p.on("intent-to-add");
+    let sparse = p.on("sparse");
     let ignore_missing = p.on("ignore-missing");
     if ignore_missing && !dry_run {
         return Err(CliError::fatal(
@@ -64,13 +66,15 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     let renormalize = p.on("renormalize");
     // `--no-all` / `--ignore-removal`: stage additions and modifications only.
     let no_removal = p.flag("all") == Some(false) || p.on("ignore-removal");
-    let all = p.on("all");
-    let update = p.on("update") || renormalize;
-    if all && update {
+    if p.on("all") && p.on("update") {
         return Err(CliError::fatal(
             "options '-A' and '-u' cannot be used together",
         ));
     }
+    // `--renormalize` takes the files that are tracked, and none in conflict.
+    let is_whole = p.on("all") || p.on("update");
+    let all = p.on("all") && !renormalize;
+    let update = p.on("update") || renormalize;
     if p.on("refresh") {
         // Refresh only rewrites cached stat data; the staged content is unchanged.
         if pathspecs.is_empty() {
@@ -88,7 +92,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
             )));
         }
     };
-    if pathspecs.is_empty() && !all && !update {
+    if pathspecs.is_empty() && !is_whole {
         open_repo()?;
         eprintln!("Nothing specified, nothing added.\nhint: Maybe you wanted to say 'git add .'?");
         return Ok(());
@@ -97,43 +101,34 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         refuse_empty_pathspec(p)?;
     }
     let positional: Vec<&String> = pathspecs.iter().collect();
-    {
-        let repo = open_repo()?;
-        // FS-007 opt-in refuse when .git under sync root (ARKS_HOST_ENV_REFUSE_SYNC=1).
-        // IDX-004 (M20 Cx-5): split-index sharedindex.lock race refuse.
-        let shared = repo.git_dir().join("sharedindex.lock");
-        if shared.is_file() {
-            return Err(CliError::Msg(format!(
-                "{} (IDX-004 — split-index / sharedindex.lock contention refuse; no parallel shared-index dialect)",
-                shared.display()
-            )));
-        }
-        // MISC-008 (M20 Cx-7): sparse cone rewrite vs concurrent materialize.
-        let sparse_lock = repo.git_dir().join("info/sparse-checkout.lock");
-        if sparse_lock.is_file() {
-            return Err(CliError::Msg(format!(
-                "{} (MISC-008 — parallel sparse-checkout cone vs materialize refuse; lease ≠ skip)",
-                sparse_lock.display()
-            )));
-        }
-        // MISC-019 (M20 Cx-5): concurrent gitattributes install.
-        if let Ok(wt) = work_tree(&repo) {
-            let attr_lock = wt.join(".gitattributes.lock");
-            if attr_lock.is_file() {
-                return Err(CliError::Msg(format!(
-                    "{} (MISC-019 — concurrent .gitattributes install refuse; lease ≠ skip)",
-                    attr_lock.display()
-                )));
-            }
-        }
-    }
     let repo = open_repo()?;
+    refuse_held_locks(&repo)?;
     let work = work_tree(&repo)?;
     let trusted = TrustedModes::of(&repo);
     let cwd_is_work = cwd().ok().as_deref() == Some(work.as_path());
     let _lock = crate::index_lock::hold(&repo)?;
     let records = crate::cmd::file_record::FileRecords::load(&repo)?;
     let mut index = read_index(&repo)?;
+
+    // Globs and pathspec magic are resolved to the literal paths they select
+    // (#1014, #1017); everything below works on literal paths.
+    let resolved =
+        super::add_pathspec::resolve(&work, &index.entries, &positional, !force, ignore_missing)?;
+    let mut specs = Vec::with_capacity(positional.len());
+    let positional: Vec<&String> = match &resolved {
+        Some(resolved) if resolved.paths.is_empty() => return Ok(()),
+        Some(resolved) => {
+            specs.extend(resolved.named(&positional));
+            resolved.paths.iter().collect()
+        }
+        None => {
+            for spec in &positional {
+                specs.push(named(spec, pathspec_rel(&work, spec)?));
+            }
+            positional
+        }
+    };
+    let mut outside = Outside::of(&repo, sparse);
     let mut tracked_idxs: Vec<usize> = Vec::new();
     let mut new_paths: Vec<String> = Vec::new();
     let mut select_all_tracked = false;
@@ -179,14 +174,8 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
             select_all_tracked = true;
             // Unmerged paths have no stage-0 entry; `-u` resolves them from the
             // working tree like `-A` does (git-add(1) `-u`; #1003).
-            let mut prev_unmerged = "";
-            for e in &index.entries {
-                if e.stage() != 0 && e.path != prev_unmerged {
-                    prev_unmerged = &e.path;
-                    if stage0_exact(&index.entries, &e.path).is_none() {
-                        new_paths.push(e.path.clone());
-                    }
-                }
+            if !renormalize {
+                new_paths.extend(only_unmerged(&index.entries));
             }
         } else {
             for (idx, e) in index.entries.iter().enumerate() {
@@ -195,7 +184,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
                 }
                 if e.stage() == 0 {
                     tracked_idxs.push(idx);
-                } else if stage0_exact(&index.entries, &e.path).is_none() {
+                } else if !renormalize && stage0_exact(&index.entries, &e.path).is_none() {
                     new_paths.push(e.path.clone());
                 }
             }
@@ -218,20 +207,13 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
             work.join(&rel)
         };
         let mut matched_tracked = false;
+        let mut matched_unmerged = false;
         let mut has_exact_stage0 = false;
         if rel.is_empty() {
             select_all_tracked = true;
             matched_tracked = index.entries.iter().any(|e| e.stage() == 0);
             if !update {
-                let mut prev_unmerged = "";
-                for e in &index.entries {
-                    if e.stage() != 0 && e.path != prev_unmerged {
-                        prev_unmerged = &e.path;
-                        if stage0_exact(&index.entries, &e.path).is_none() {
-                            new_paths.push(e.path.clone());
-                        }
-                    }
-                }
+                new_paths.extend(only_unmerged(&index.entries));
             }
         } else {
             let prefix = format!("{rel}/");
@@ -239,6 +221,8 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
                 .entries
                 .partition_point(|e| e.path.as_str() < rel.as_str());
             for (idx, e) in index.entries.iter().enumerate().skip(start) {
+                matched_unmerged |=
+                    e.stage() != 0 && (e.path == rel || e.path.starts_with(&prefix));
                 if e.path == rel {
                     if e.stage() == 0 {
                         matched_tracked = true;
@@ -289,7 +273,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
                 )?;
             }
         } else if fs::symlink_metadata(&abs).is_err() && !matched_tracked {
-            if ignore_missing {
+            if ignore_missing || update && matched_unmerged {
                 continue;
             }
             return Err(CliError::fatal(format!(
@@ -298,7 +282,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         } else if !has_exact_stage0 {
             if !force && ignore.is_ignored(&rel, false) {
                 ignored_named.push(rel.clone());
-            } else if !update {
+            } else if !update && fs::symlink_metadata(&abs).is_ok() {
                 new_paths.push(rel.clone());
             }
         }
@@ -306,17 +290,18 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     ignore.check()?;
     crate::cmd::other_names::refuse(&work, &new_paths)?;
     if select_all_tracked {
-        tracked_idxs.clear();
-        tracked_idxs.reserve(index.entries.len());
-        for (idx, e) in index.entries.iter().enumerate() {
-            if e.stage() == 0 {
-                tracked_idxs.push(idx);
-            }
-        }
+        let all = index.entries.iter().enumerate();
+        let stage0 = all.filter(|(_, e)| e.stage() == 0);
+        tracked_idxs = stage0.map(|(idx, _)| idx).collect();
     } else {
         tracked_idxs.sort_unstable();
         tracked_idxs.dedup();
     }
+    let mut commits = Vec::new();
+    let unable = match renormalize {
+        true => super::add_renormalize::take_out(&work, &index, &mut tracked_idxs, &mut commits)?,
+        false => Ok(()),
+    };
     new_paths.sort();
     new_paths.dedup();
     if !new_paths.is_empty() && !index.entries.is_empty() {
@@ -324,16 +309,10 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     }
 
     if !ignored_named.is_empty() {
-        let mut msg =
-            String::from("The following paths are ignored by one of your .gitignore files:\n");
-        for r in &ignored_named {
-            msg.push_str(r);
-            msg.push('\n');
-        }
-        msg.push_str("hint: Use -f if you really want to add them.");
-        return Err(CliError::Exit(1, msg));
+        return Err(ignored(&ignored_named));
     }
 
+    outside.leave_out(&index.entries, &specs, &mut tracked_idxs, &mut new_paths);
     let mut repositories = {
         let warn = p.flag("warn-embedded-repo") != Some(false);
         super::add_repository::entries(&repo, &work, &mut new_paths, warn, intent)?
@@ -357,18 +336,24 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     if !tracked_idxs.is_empty() {
         let entries = &index.entries;
         let workers = parallel_workers(tracked_idxs.len());
+        let present = sparse || crate::cmd::marked::are_present_files_looked_at(&repo);
         let classify_slice = |slice: &[usize]| -> (Vec<String>, Vec<String>) {
             let mut local_dirty = Vec::new();
             let mut local_removals = Vec::new();
             for &idx in slice {
                 let existing = &entries[idx];
+                // Neither staged nor removed.
+                if crate::cmd::marked::is_passed_over(existing, present) {
+                    continue;
+                }
                 let meta_res = if cwd_is_work {
                     fs::symlink_metadata(Path::new(&existing.path))
                 } else {
                     fs::symlink_metadata(work.join(&existing.path))
                 };
                 let Ok(meta) = meta_res else {
-                    if !no_removal {
+                    // Outside a sparse checkout no file is there: that is no deletion.
+                    if !no_removal && !existing.is_skip_worktree() {
                         local_removals.push(existing.path.clone());
                     }
                     continue;
@@ -473,13 +458,15 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         }
     }
 
-    let named_repositories: Vec<String> = repositories.shown();
+    let mut named_repositories: Vec<String> = repositories.shown();
+    named_repositories.extend(commits.iter().map(|e| e.path.clone()));
     let without_commit = repositories.without_commit;
     let stops = without_commit.as_deref().filter(|_| !p.on("ignore-errors"));
     updates.extend(
         repositories
             .entries
             .into_iter()
+            .chain(commits)
             .map(|e| (e.path.clone(), e)),
     );
 
@@ -492,7 +479,9 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         return super::add_repository::refuse(without_commit.as_deref(), true);
     }
     if dry_run {
-        return super::add_repository::refuse(without_commit.as_deref(), false);
+        unable?;
+        super::add_repository::refuse(without_commit.as_deref(), false)?;
+        return outside.refuse();
     }
     if intent {
         // The content and the mode of a tracked file are not staged with `-N`.
@@ -502,7 +491,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     if !dirty.is_empty() {
         let objects_dir = repo.store().objects_dir().to_path_buf();
         let common_dir = repo.common_dir().to_path_buf();
-        let eol_cfg = crate::cmd::attr::EolConfig::load(&common_dir);
+        let eol_cfg = crate::cmd::attr::EolConfig::load_for_add(&common_dir, renormalize);
         let format = repo.object_format();
         let entry_meta_of = |rel: &str| -> (Option<arks_oid::Oid>, Option<u32>) {
             let idx = stage0_exact(&index.entries, rel);
@@ -592,15 +581,9 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         }
     }
     if !updates.is_empty() || !removals.is_empty() {
-        index.entries.retain(|e| {
-            if updates.contains_key(&e.path) {
-                return false;
-            }
-            if removals.contains(&e.path) {
-                return false;
-            }
-            true
-        });
+        index
+            .entries
+            .retain(|e| !updates.contains_key(&e.path) && !removals.contains(&e.path));
         index.entries.extend(updates.into_values());
         sort_entries(&mut index.entries);
         if index.entries.iter().any(|e| e.flags_extended.is_some()) && index.version < 3 {
@@ -608,7 +591,52 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         }
         write_index(&repo, &index)?;
     }
-    super::add_repository::refuse(without_commit.as_deref(), false)
+    unable?;
+    super::add_repository::refuse(without_commit.as_deref(), false)?;
+    outside.refuse()
+}
+
+fn ignored(names: &[String]) -> CliError {
+    let names = names.join("\n");
+    CliError::Exit(
+        1,
+        format!(
+            "The following paths are ignored by one of your .gitignore files:\n{names}\n\
+             hint: Use -f if you really want to add them."
+        ),
+    )
+}
+
+/// Refuses to begin while another command holds the lock of a file that `add` reads.
+fn refuse_held_locks(repo: &arks_repo::Repository) -> CliResult<()> {
+    // FS-007 opt-in refuse when .git under sync root (ARKS_HOST_ENV_REFUSE_SYNC=1).
+    // IDX-004 (M20 Cx-5): split-index sharedindex.lock race refuse.
+    let shared = repo.git_dir().join("sharedindex.lock");
+    if shared.is_file() {
+        return Err(CliError::Msg(format!(
+            "{} (IDX-004 — split-index / sharedindex.lock contention refuse; no parallel shared-index dialect)",
+            shared.display()
+        )));
+    }
+    // MISC-008 (M20 Cx-7): sparse cone rewrite vs concurrent materialize.
+    let sparse_lock = repo.git_dir().join("info/sparse-checkout.lock");
+    if sparse_lock.is_file() {
+        return Err(CliError::Msg(format!(
+            "{} (MISC-008 — parallel sparse-checkout cone vs materialize refuse; lease ≠ skip)",
+            sparse_lock.display()
+        )));
+    }
+    // MISC-019 (M20 Cx-5): concurrent gitattributes install.
+    if let Ok(wt) = work_tree(repo) {
+        let attr_lock = wt.join(".gitattributes.lock");
+        if attr_lock.is_file() {
+            return Err(CliError::Msg(format!(
+                "{} (MISC-019 — concurrent .gitattributes install refuse; lease ≠ skip)",
+                attr_lock.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// On-disk extended flag of an intent-to-add entry (gitformat-index).
@@ -623,6 +651,13 @@ pub(crate) fn refuse_empty_pathspec(p: &str) -> CliResult<()> {
         ));
     }
     Ok(())
+}
+
+/// The paths that have only the entries of a conflict.
+fn only_unmerged(entries: &[IndexEntry]) -> impl Iterator<Item = String> + '_ {
+    let paths = entries.chunk_by(|a, b| a.path == b.path);
+    let unmerged = paths.filter(|of| of.iter().all(|e| e.stage() != 0));
+    unmerged.map(|of| of[0].path.clone())
 }
 
 /// The path below the top of the work tree that a pathspec names (`.` at the top gives
@@ -686,9 +721,21 @@ fn stage_blob_entry(
         }
         // Apply gitattributes(5) checkin EOL normalization (CRLF -> LF for text files),
         // honoring has_cr_in_index unless `--renormalize` cleared `existing_oid`.
-        if let std::borrow::Cow::Owned(norm) =
-            eol_cfg.normalize_checkin_for_entry(repo, work, rel, existing_oid, &payload)
+        let norm = eol_cfg.normalize_checkin_for_entry(repo, work, rel, existing_oid, &payload);
+        // `core.safecrlf=true`: an irreversible conversion is refused.
+        if let Some((mode, from, to)) =
+            eol_cfg.safecrlf_violation(work, repo.common_dir(), rel, &payload, norm.as_ref())
         {
+            if mode == crate::cmd::attr::SafeCrlf::Fail {
+                return Err(CliError::fatal(format!(
+                    "{from} would be replaced by {to} in {rel}"
+                )));
+            }
+            eprintln!(
+                "warning: in the working copy of '{rel}', {from} will be replaced by {to} the next time Git touches it"
+            );
+        }
+        if let std::borrow::Cow::Owned(norm) = norm {
             payload = norm;
         }
         (

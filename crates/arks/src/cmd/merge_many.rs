@@ -8,19 +8,29 @@
 //! The `resolve`, `recursive`, `ort` and `subtree` strategies refuse more
 //! than one head (`Merge with strategy <s> failed.`, exit 2).
 
+use crate::cmd::attr::EolConfig;
+use crate::cmd::commit_cleanup;
 use crate::cmd::hook_points;
+use crate::cmd::merge_helpers::{checkout_side, entry_for, tree_sides};
 use crate::cmd::merge_message::{MessageRules, leave_open, message_of_merge};
-use crate::cmd::merge_options::{Ff, cannot_fast_forward, not_mergeable};
-use crate::cmd::merge_strategies::{OctopusRemote, commit_of, index_tree, octopus, tree_of};
+use crate::cmd::merge_options::{Ff, cannot_fast_forward};
+use crate::cmd::merge_strategies::{OctopusRemote, index_tree, octopus, tree_of};
+use crate::cmd::merge_tree::commit_to_merge;
 use crate::cmd::shared::is_ancestor;
+use crate::cmd::squash_message;
+use crate::cmd::start_directory::remove_empty_parents;
+use crate::cmd::switch_tree::verify_no_symlink_ancestors;
+use crate::cmd::trailers::Cleanup;
+use crate::cmd::written_file::entry_of_written;
 use crate::error::{CliError, CliResult};
-use crate::util::open_repo;
+use crate::util::{open_repo, read_index, work_tree, write_index};
+use arks_index::{IndexEntry, sort_entries};
 use arks_object::{Commit, ObjectKind, RawObject};
 use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
-use std::collections::VecDeque;
+use std::path::PathBuf;
 
 /// The `git merge` options a several-head merge honours.
 #[derive(Clone)]
@@ -36,6 +46,7 @@ pub(crate) struct ManyOpts {
     pub log: Option<usize>,
     pub autostash: bool,
     pub rules: MessageRules,
+    pub allow_unrelated: bool,
 }
 
 /// Whether a single-head merge is "really trivial" (no path changed on both
@@ -75,43 +86,75 @@ fn label_line(repo: &Repository, name: &str, oid: &Oid) -> String {
     format!("{}\t\t{desc} of .\n", oid.to_hex())
 }
 
-/// The heads in `names` that are not contained in `HEAD` or in another head.
-fn heads_to_merge(
+/// The heads that no other of them contains, each once.
+pub(super) fn without_contained(
     repo: &Repository,
-    names: &[String],
-    head: Option<&Oid>,
+    heads: &[(String, Oid)],
 ) -> CliResult<Vec<(String, Oid)>> {
-    let mut heads: Vec<(String, Oid)> = Vec::new();
-    for n in names {
-        let oid = commit_of(repo, n).map_err(|_| not_mergeable(n))?;
-        heads.push((n.clone(), oid));
-    }
     let mut kept: Vec<(String, Oid)> = Vec::new();
-    for (i, (n, oid)) in heads.iter().enumerate() {
-        if let Some(head) = head
-            && (oid == head || is_ancestor(repo, oid, head)?)
-        {
-            continue;
+    for (name, oid) in heads {
+        let mut covered = kept.iter().any(|(_, k)| k == oid);
+        for (_, other) in heads {
+            covered = covered || other != oid && is_ancestor(repo, oid, other)?;
         }
-        let mut covered = false;
-        for (j, (_, other)) in heads.iter().enumerate() {
-            if i != j && other != oid && is_ancestor(repo, oid, other)? {
-                covered = true;
-                break;
-            }
-        }
-        if !covered && !kept.iter().any(|(_, k)| k == oid) {
-            kept.push((n.clone(), *oid));
+        if !covered {
+            kept.push((name.clone(), *oid));
         }
     }
     Ok(kept)
 }
 
+/// Whether some commit is in the history of each of `heads` and of `head`.
+fn have_a_common_commit(repo: &Repository, head: &Oid, heads: &[(String, Oid)]) -> CliResult<bool> {
+    let mut base = Some(*head);
+    for (_, oid) in heads {
+        base = match base {
+            Some(base) => arks_repo::merge_base_oid(repo, &base, oid)?,
+            None => None,
+        };
+    }
+    if base.is_some() {
+        return Ok(true);
+    }
+    // Two commits can have several bases, and only one of them was looked at.
+    let mut common = arks_repo::ancestor_set(repo, *head)?;
+    for (_, oid) in heads {
+        let theirs = arks_repo::ancestor_set(repo, *oid)?;
+        common.retain(|commit| theirs.contains(commit));
+    }
+    Ok(!common.is_empty())
+}
+
+/// Point the branch, or a detached `HEAD`, at the merge.
+fn move_head(repo: &mut Repository, head: &Oid, coid: &Oid, reflog: &str) -> CliResult<()> {
+    match repo.head_target()? {
+        RefTarget::Symbolic(branch) => {
+            repo.refs_mut().update(&branch, coid, Some(head))?;
+            let _ = crate::reflog::append_head_and_branch(repo, &branch, Some(head), coid, reflog);
+        }
+        RefTarget::Direct(_) => {
+            repo.refs_mut().update("HEAD", coid, Some(head))?;
+            let _ = crate::reflog::append_reflog(repo, "HEAD", Some(head), coid, reflog);
+        }
+    }
+    Ok(())
+}
+
 /// Merge every head in `names` into `HEAD`.
 pub(crate) fn merge_heads(names: &[String], o: &ManyOpts) -> CliResult<ManyOutcome> {
     let mut repo = open_repo()?;
-    let head = crate::cmd::pull::head_if_born(&repo)?;
-    let kept = heads_to_merge(&repo, names, head.as_ref())?;
+    let head = repo.head_oid()?;
+    let mut heads: Vec<(String, Oid)> = Vec::new();
+    for n in names {
+        let oid = commit_to_merge(&repo, n, "merge")?;
+        heads.push((n.clone(), oid));
+    }
+    let mut kept = Vec::new();
+    for (n, oid) in without_contained(&repo, &heads)? {
+        if oid != head && !is_ancestor(&repo, &oid, &head)? {
+            kept.push((n, oid));
+        }
+    }
     match kept.len() {
         0 => {
             if !o.quiet {
@@ -123,11 +166,10 @@ pub(crate) fn merge_heads(names: &[String], o: &ManyOpts) -> CliResult<ManyOutco
         1 => return Ok(ManyOutcome::Single(kept[0].0.clone())),
         _ => {}
     }
-    let Some(head) = head else {
-        return Err(CliError::fatal(
-            "Can merge only exactly one commit into empty head",
-        ));
-    };
+    if !o.allow_unrelated && !have_a_common_commit(&repo, &head, &kept)? {
+        let _ = repo.refs_mut().update("ORIG_HEAD", &head, None);
+        return Err(CliError::fatal("refusing to merge unrelated histories"));
+    }
     let strategy = o.strategy.clone().unwrap_or_else(|| "octopus".to_string());
     if o.ff == Ff::Only {
         let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
@@ -147,13 +189,13 @@ pub(crate) fn merge_heads(names: &[String], o: &ManyOpts) -> CliResult<ManyOutco
     }
     let (tree, head_ff) = merged_tree(&mut repo, &strategy, &head, &kept, o)?;
     let msg = message_for(&repo, &kept, o)?;
+    let heads: Vec<Oid> = kept.iter().map(|(_, oid)| *oid).collect();
     if o.squash {
-        write_squash(&repo, &head, &kept)?;
+        squash_message::write(&repo, &head, &heads)?;
         hook_points::end_of_squash(&repo);
         eprintln!("Automatic merge went well; stopped before committing as requested");
         return Ok(ManyOutcome::Done);
     }
-    let heads: Vec<Oid> = kept.iter().map(|(_, oid)| *oid).collect();
     if !o.commit {
         leave_open(&repo, &msg, &heads, o.rules.no_ff)?;
         eprintln!("Automatic merge went well; stopped before committing as requested");
@@ -187,17 +229,7 @@ pub(crate) fn merge_heads(names: &[String], o: &ManyOpts) -> CliResult<ManyOutco
     )?;
     let made = format!("Merge made by the '{strategy}' strategy.");
     let reflog = format!("merge {}: {made}", names.join(" "));
-    match repo.head_target()? {
-        RefTarget::Symbolic(branch) => {
-            repo.refs_mut().update(&branch, &coid, Some(&head))?;
-            let _ =
-                crate::reflog::append_head_and_branch(&repo, &branch, Some(&head), &coid, &reflog);
-        }
-        RefTarget::Direct(_) => {
-            repo.refs_mut().update("HEAD", &coid, Some(&head))?;
-            let _ = crate::reflog::append_reflog(&repo, "HEAD", Some(&head), &coid, &reflog);
-        }
-    }
+    move_head(&mut repo, &head, &coid, &reflog)?;
     if !o.quiet {
         println!("{made}");
         if o.stat {
@@ -229,25 +261,32 @@ fn merged_tree(
                     oid: *oid,
                 })
                 .collect();
+            let deleted = deleted_files(repo)?;
             let outcome = octopus(repo, head, &remotes)?;
             match outcome.code {
                 0 => {}
                 1 => {
+                    let heads: Vec<Oid> = kept.iter().map(|(_, oid)| *oid).collect();
                     if o.squash {
-                        write_squash(repo, head, kept)?;
-                        let conflicts = conflicts_text(repo)?;
+                        squash_message::write(repo, head, &heads)?;
+                        let conflicts = conflicts_text(repo, o)?;
                         std::fs::write(repo.git_dir().join("MERGE_MSG"), conflicts)?;
                         drop(lock);
                         hook_points::end_of_squash(repo);
                     } else {
-                        let msg = message_for(repo, kept, o)? + &conflicts_text(repo)?;
-                        let heads: Vec<Oid> = kept.iter().map(|(_, oid)| *oid).collect();
+                        let msg = message_for(repo, kept, o)? + &conflicts_text(repo, o)?;
                         leave_open(repo, &msg, &heads, o.rules.no_ff)?;
                     }
                     println!("Automatic merge failed; fix conflicts and then commit the result.");
                     return Err(CliError::silent(1));
                 }
                 _ => {
+                    if outcome.left_in_between {
+                        back_to_head(repo, head)?;
+                        for file in deleted {
+                            let _ = std::fs::remove_file(file);
+                        }
+                    }
                     return Err(CliError::Exit(
                         2,
                         "Merge with strategy octopus failed.".into(),
@@ -272,13 +311,51 @@ fn merged_tree(
     }
 }
 
+/// Put back what the heads have changed so far, in the index and in the work tree. An entry that is
+/// as in `head` stays, and so does its file with an edit.
+fn back_to_head(repo: &Repository, head: &Oid) -> CliResult<()> {
+    let mut before = tree_sides(repo, &tree_of(repo, head)?)?;
+    let work = work_tree(repo)?;
+    let line_ends = EolConfig::load(repo.common_dir());
+    let _lock = crate::index_lock::hold(repo)?;
+    let mut index = read_index(repo)?;
+    let unchanged = |entry: &IndexEntry| {
+        let side = before.get(&entry.path);
+        entry.stage() == 0 && side.is_some_and(|s| (s.mode, s.oid) == (entry.mode, entry.oid))
+    };
+    let is_below = |path: &str| verify_no_symlink_ancestors(&work, path).is_ok();
+    let (kept, changed): (Vec<_>, Vec<_>) = index.entries.into_iter().partition(unchanged);
+    for entry in changed.iter().filter(|e| !before.contains_key(&e.path)) {
+        let file = work.join(&entry.path);
+        if is_below(&entry.path) && std::fs::remove_file(&file).is_ok() {
+            remove_empty_parents(&work, &file);
+        }
+    }
+    before.retain(|path, _| kept.binary_search_by(|e| e.path.cmp(path)).is_err());
+    index.entries = kept;
+    for (path, side) in &before {
+        index.entries.push(if is_below(path) {
+            checkout_side(repo, &work, &line_ends, path, side)?;
+            entry_of_written(&work, path, side.oid, side.mode)?
+        } else {
+            entry_for(path, side, 0)
+        });
+    }
+    sort_entries(&mut index.entries);
+    write_index(repo, &index)
+}
+
+/// The files of the index that are not in the work tree.
+fn deleted_files(repo: &Repository) -> CliResult<Vec<PathBuf>> {
+    let work = work_tree(repo)?;
+    let entries = read_index(repo)?.entries;
+    let files = entries.iter().map(|entry| work.join(&entry.path));
+    Ok(files.filter(|f| f.symlink_metadata().is_err()).collect())
+}
+
 fn message_for(repo: &Repository, kept: &[(String, Oid)], o: &ManyOpts) -> CliResult<String> {
     if let Some(m) = &o.message {
-        let mut m = m.clone();
-        if !m.ends_with('\n') {
-            m.push('\n');
-        }
-        return Ok(m);
+        return Ok(format!("{m}\n"));
     }
     let input: String = kept
         .iter()
@@ -288,47 +365,11 @@ fn message_for(repo: &Repository, kept: &[(String, Oid)], o: &ManyOpts) -> CliRe
 }
 
 /// What `MERGE_MSG` says of the files with a conflict.
-fn conflicts_text(repo: &Repository) -> CliResult<String> {
-    let index = crate::util::read_index(repo)?;
+fn conflicts_text(repo: &Repository, o: &ManyOpts) -> CliResult<String> {
+    let index = read_index(repo)?;
     let unmerged = index.entries.iter().filter(|e| e.stage() > 0);
     let mut paths: Vec<&str> = unmerged.map(|e| e.path.as_str()).collect();
     paths.dedup();
-    let lines = paths.iter().map(|path| format!("#\t{path}\n"));
-    Ok("\n# Conflicts:\n".to_string() + &lines.collect::<String>())
-}
-
-/// `SQUASH_MSG` listing the commits the squash brings in, newest first.
-fn write_squash(repo: &Repository, head: &Oid, kept: &[(String, Oid)]) -> CliResult<()> {
-    let ours = arks_repo::ancestor_set(repo, *head)?;
-    let mut queue: VecDeque<Oid> = kept.iter().map(|(_, o)| *o).collect();
-    let mut seen = std::collections::HashSet::new();
-    let mut picked = Vec::new();
-    while let Some(c) = queue.pop_front() {
-        if ours.contains(&c) || !seen.insert(c) {
-            continue;
-        }
-        let commit = crate::cmd::log_format::read_commit(repo, &c)?;
-        queue.extend(commit.parents.iter().copied());
-        picked.push((c, commit));
-    }
-    picked.sort_by_key(|x| std::cmp::Reverse(x.1.committer.timestamp));
-    let mut text = String::from("Squashed commit of the following:\n");
-    for (oid, c) in picked {
-        text.push_str(&format!(
-            "\ncommit {}\nAuthor: {} <{}>\nDate:   {}\n\n",
-            oid.to_hex(),
-            c.author.name,
-            c.author.email,
-            crate::cmd::log_format::default_date(&c.author)
-        ));
-        for l in c.message.lines() {
-            if l.is_empty() {
-                text.push('\n');
-            } else {
-                text.push_str(&format!("    {l}\n"));
-            }
-        }
-    }
-    std::fs::write(repo.git_dir().join("SQUASH_MSG"), text)?;
-    Ok(())
+    let is_cut = o.rules.cleanup == Cleanup::Scissors;
+    Ok(commit_cleanup::conflicts(paths, is_cut))
 }

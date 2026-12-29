@@ -124,7 +124,10 @@ fn paths_limit_what_is_tested() {
     out(&root, &["bisect", "good"]);
     assert_eq!(subject(&root, "HEAD"), "c6");
     let last = out(&root, &["bisect", "bad"]);
-    assert!(last.contains("is the first bad commit"), "{last}");
+    assert!(
+        last.replace('\'', "").contains("is the first bad commit"),
+        "{last}"
+    );
     assert_eq!(subject(&root, "refs/bisect/bad"), "c6");
 }
 
@@ -150,11 +153,14 @@ fn a_bad_commit_on_a_merged_branch_is_found() {
             "good"
         };
         last = out(&root, &["bisect", mark]);
-        if last.contains("is the first bad commit") {
+        if last.replace('\'', "").contains("is the first bad commit") {
             break;
         }
     }
-    assert!(last.contains("is the first bad commit"), "{last}");
+    assert!(
+        last.replace('\'', "").contains("is the first bad commit"),
+        "{last}"
+    );
     assert_eq!(subject(&root, "refs/bisect/bad"), "s1");
 }
 
@@ -170,7 +176,10 @@ fn first_parent_stays_on_the_main_line() {
     out(&root, &["bisect", "good"]);
     assert_eq!(subject(&root, "HEAD"), "M");
     let last = out(&root, &["bisect", "bad"]);
-    assert!(last.contains("is the first bad commit"), "{last}");
+    assert!(
+        last.replace('\'', "").contains("is the first bad commit"),
+        "{last}"
+    );
     assert_eq!(subject(&root, "refs/bisect/bad"), "M");
 }
 
@@ -217,6 +226,8 @@ fn the_two_terms_must_differ() {
             &[&["bisect", "start"][..], terms, &["HEAD", "HEAD~7"]].concat(),
         );
         assert_eq!(start.status.code(), Some(1), "{terms:?}");
+        // As in git, what was recorded until then stays for `reset`.
+        out(&root, &["bisect", "reset"]);
         assert_eq!(bisect_refs(&root), Vec::<String>::new());
     }
 }
@@ -228,7 +239,8 @@ fn good_and_bad_the_wrong_way_round() {
     assert_eq!(start.status.code(), Some(1));
     let text = String::from_utf8_lossy(&start.stderr).into_owned();
     assert!(
-        text.contains("Maybe you mistook good and bad revs?"),
+        text.replace('\'', "")
+            .contains("Maybe you mistook good and bad revs?"),
         "{text}"
     );
 }
@@ -289,7 +301,11 @@ mod run {
             &["bisect", "start", "HEAD", "HEAD~7", "--", "c3", "c6", "c7"],
         );
         let text = out(&root, &["bisect", "run", "sh", "-c", "! test -f c6"]);
-        assert!(text.ends_with("bisect found first bad commit\n"), "{text}");
+        assert!(
+            text.replace('\'', "")
+                .ends_with("bisect found first bad commit\n"),
+            "{text}"
+        );
         assert_eq!(subject(&root, "refs/bisect/bad"), "c6");
         out(&root, &["bisect", "reset"]);
 
@@ -319,5 +335,12 @@ mod run {
         }
         let skips = arks(&root, &["bisect", "run", "sh", "-c", "exit 125"]);
         assert_eq!(skips.status.code(), Some(2));
+        // Each of the six commits between the marks was tried once.
+        assert_eq!(
+            bisect_refs(&root).iter().filter(|r| *r == "skip").count(),
+            6
+        );
+        let text = String::from_utf8_lossy(&skips.stdout).into_owned();
+        assert_eq!(text.matches("running 'sh'").count(), 6);
     }
 }

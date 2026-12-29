@@ -155,7 +155,7 @@ fn conflicted_paths(repo: &Repository) -> CliResult<Vec<String>> {
 }
 
 fn stage_path(path: &str) -> CliResult<()> {
-    crate::cmd::core::cmd_add(&["--".to_string(), path.to_string()])
+    crate::cmd::core::cmd_add(&["--sparse".into(), "--".into(), path.to_string()])
 }
 
 /// The plain `git rerere` step: record preimages of new conflicts, reuse

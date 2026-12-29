@@ -18,6 +18,7 @@ use super::git_dispatch;
 use super::global_opts::{GlobalOptions, GlobalParseAction, parse_global_options};
 use super::help_render;
 use super::layers;
+use super::overlap;
 use super::personality::{Personality, resolve_personality};
 use super::work_tree_check;
 use crate::error::CliResult;
@@ -392,9 +393,13 @@ impl CommandRegistry {
                         .iter()
                         .find(|a| !a.starts_with('-'))
                         .is_some_and(|sub| !matches!(sub.as_str(), "info" | "structure")));
+            let options = match meta.name {
+                "config" if personality != Personality::Gh => overlap::config_options(args),
+                _ => args,
+            };
             if meta.help_mode == HelpMode::CatalogSummary
                 && !delegate_repo_forge_help
-                && wants_help_flag(args, meta.preserve_short_h)
+                && wants_help_flag(options, meta.preserve_short_h)
             {
                 help_render::print_subcommand_help(personality, meta);
                 return ExitCode::SUCCESS;
