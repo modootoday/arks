@@ -5,7 +5,7 @@
 use super::commit::remove_commit_files;
 use super::{autostash, changes, refs};
 use crate::cmd::shared::resolve_rev;
-use crate::error::CliResult;
+use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
 use std::fs;
 use std::path::Path;
@@ -13,6 +13,10 @@ use std::path::Path;
 /// Put the files and the branch back, and bring back the edits that were set aside.
 pub(super) fn abort(dir: &Path) -> CliResult<()> {
     let mut repo = open_repo()?;
+    if let Err(e) = fs::read(dir.join("head-name")) {
+        autostash::warn_of_unreadable(&repo, &dir.join("head-name"), &e);
+        return Err(CliError::silent(1));
+    }
     let head_name = fs::read_to_string(dir.join("head-name"))?
         .trim()
         .to_string();

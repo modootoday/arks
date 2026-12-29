@@ -310,11 +310,13 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
             continue;
         }
         let found = work_tree_entry(repo, &work, e, staged_change, &eol_cfg, records, flags)?;
-        if found.changed {
+        // Git records a new file that is gone as it was staged.
+        let is_new = !head_map.contains_key(&e.path);
+        if found.changed || (staged_change && is_new) {
             beside += usize::from(found.beside);
             tracked.push(e.path.clone());
         }
-        w_entries.extend(found.entry);
+        w_entries.extend(found.entry.or_else(|| is_new.then(|| e.clone())));
     }
     // Paths staged for deletion inside the pathspec. Their files can be there still
     // (`rm --cached`), with content that is nowhere else.
