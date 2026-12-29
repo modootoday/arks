@@ -8,10 +8,11 @@ use crate::entry::IndexEntry;
 use crate::error::IndexError;
 use crate::form::IndexForm;
 use crate::index::Index;
-use crate::lock::update_index_locked;
+use crate::lock::replace_index;
 use crate::seen::wrote;
 use arks_oid::OidKind;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -48,8 +49,9 @@ impl Index {
     /// Write the index if the file at `path` is still the one it was read
     /// from; `self` holds the same entries with newer stat data. The lock is
     /// tried once and held only for the comparison and the write. `Ok(false)`:
-    /// another writer was faster, or the file has an extension that would be
-    /// lost. `unchanged` as in [`Index::write_path_checked`].
+    /// another writer was faster, the file has an extension that would be
+    /// lost, or `path` is a symbolic link. `unchanged` as in
+    /// [`Index::write_path_checked`].
     pub fn write_back(
         &self,
         path: &Path,
@@ -58,25 +60,39 @@ impl Index {
         read_from: &IndexStamp,
         unchanged: &dyn Fn(&IndexEntry) -> bool,
     ) -> Result<bool, IndexError> {
-        if self
-            .extensions
-            .iter()
-            .any(|e| NOT_REBUILT.contains(&&e.signature))
-        {
+        let is_link = fs::symlink_metadata(path).is_ok_and(|file| file.is_symlink());
+        let mut signatures = self.extensions.iter().map(|e| &e.signature);
+        if is_link || signatures.any(|signature| NOT_REBUILT.contains(&signature)) {
             return Ok(false);
         }
         // The entries stay the same, so the cache tree stays right.
         let payload = self
             .without_hidden_edits(path, hash_kind, unchanged)
             .write_in(form, hash_kind, self.cache_tree(hash_kind).as_ref())?;
-        update_index_locked(path, || {
+        replace_index(path, |new| {
             if IndexStamp::of(path).as_ref() != Some(read_from) {
-                return Ok(None);
+                return Ok(false);
             }
+            write_like(path, new, &payload).map_err(|e| IndexError::Io(e.to_string()))?;
             wrote(path, &payload);
-            Ok(Some(payload))
+            Ok(true)
         })
     }
+}
+
+/// Write `new`, which is about to take the place of `old`, and keep the file as it was.
+fn write_like(old: &Path, new: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = File::create(new)?;
+    #[cfg(unix)]
+    {
+        let kept = fs::metadata(old)?.permissions();
+        if file.metadata()?.permissions() != kept {
+            file.set_permissions(kept)?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = old;
+    file.write_all(bytes)
 }
 
 #[cfg(test)]

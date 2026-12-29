@@ -333,6 +333,44 @@ fn commands_that_hold_the_lock_renew_it_too() {
     }
 }
 
+/// An index that is a symbolic link is one afterwards, and no lock stays.
+#[cfg(unix)]
+#[test]
+fn an_index_that_is_a_link_stays_one() {
+    if !git_available() {
+        return;
+    }
+    let commands = [
+        "status --porcelain",
+        "diff --name-only",
+        "describe --always --dirty",
+        "commit -q --allow-empty -m two",
+        "checkout -q -b new",
+        "checkout -q --detach",
+    ];
+    for command in commands {
+        for program in ["git", ARKS] {
+            let dir = repo();
+            let index = dir.path().join(".git/index");
+            let target = dir.path().join(".git/elsewhere");
+            fs::rename(&index, &target).unwrap();
+            std::os::unix::fs::symlink("elsewhere", &index).unwrap();
+            let args: Vec<&str> = command.split(' ').collect();
+            let out = run(program, dir.path(), &[], &args);
+            assert!(out.status.success(), "{program} {command}");
+            assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{command}");
+            let to = fs::read_link(&index).ok();
+            assert_eq!(to.as_deref(), Some(Path::new("elsewhere")), "{command}");
+            for name in ["index.lock", "elsewhere.lock"] {
+                let lock = dir.path().join(".git").join(name);
+                assert!(!lock.exists(), "{program} {command}: {name}");
+            }
+            let shown = git(dir.path(), &["status", "--porcelain"]);
+            assert_eq!(shown, EDITED, "{program} {command}");
+        }
+    }
+}
+
 /// Only the change time of the file is new, as after a `chmod` there and back.
 #[cfg(unix)]
 #[test]

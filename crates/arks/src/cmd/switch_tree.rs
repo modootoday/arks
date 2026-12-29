@@ -573,10 +573,11 @@ pub(crate) fn two_way_switch<'a>(
         entries: index.entries,
         extensions: Vec::new(),
     };
-    if let Some(ct) = write_cache_tree {
-        crate::util::write_index_with_cache_tree(repo, &out_index, &ct)?;
-    } else {
-        write_index(repo, &out_index)?;
+    match write_cache_tree {
+        // The same files: the index stays.
+        _ if pairs.is_empty() && from.is_some() => {}
+        Some(ct) => crate::util::write_index_with_cache_tree(repo, &out_index, &ct)?,
+        None => write_index(repo, &out_index)?,
     }
     Ok(carried)
 }
