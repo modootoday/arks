@@ -12,6 +12,7 @@ use crate::cmd::file_record::FileRecords;
 use crate::cmd::in_the_way::{InTheWay, edited_below};
 use crate::cmd::replay_room::Room;
 use crate::cmd::shared::file_mode;
+use crate::cmd::switch_goal::Goal;
 use crate::cmd::written_file::entry_of_written;
 use crate::error::{CliError, CliResult};
 use crate::util::{read_index, write_index};
@@ -283,17 +284,18 @@ fn stays(work: &Path, entry: &IndexEntry) -> bool {
 
 /// Switch the index and working tree from `from` (HEAD, `None` = unborn) to `to`.
 /// Returns the carried local changes as `X\tpath` lines (git prints them on stdout).
-pub(crate) fn two_way_switch(
+pub(crate) fn two_way_switch<'a>(
     repo: &Repository,
     work: &Path,
     from: Option<&Oid>,
-    to: &Oid,
+    to: impl Into<Goal<'a>>,
 ) -> CliResult<Vec<String>> {
     let from_tree = match from {
         Some(o) => Some(tree_oid_of(repo, o)?),
         None => None,
     };
-    let to_tree = tree_oid_of(repo, to)?;
+    let goal = to.into();
+    let to_tree = tree_oid_of(repo, goal.commit)?;
     let _lock = crate::index_lock::keep(repo)?;
     let records = FileRecords::load(repo)?;
     let mut index = read_index(repo)?;
@@ -394,9 +396,7 @@ pub(crate) fn two_way_switch(
             continue;
         }
         let touched = |e| crate::cmd::marked::is_assumed_and_touched(repo, work, e, records);
-        if iv.is_some_and(touched)
-            || iv.is_some() && !worktree_clean(repo, work, &eol_cfg, records, p, iv)?
-        {
+        if iv.is_some_and(touched) || goal.is_stopped_by(repo, work, &eol_cfg, records, iv)? {
             index_matches_to = false;
             conflicts.push(p.to_owned());
             continue;
@@ -543,7 +543,7 @@ pub(crate) fn two_way_switch(
         let ct = crate::write_tree::build_cache_tree_from_tree(repo, &to_tree, String::new())?;
         (carried, Some(ct))
     } else {
-        let t = commit_files(repo, to)?;
+        let t = commit_files(repo, goal.commit)?;
         let (carried, has_staged_diff) = carried_changes_full(
             repo,
             work,
