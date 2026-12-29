@@ -176,7 +176,7 @@ file	crates/arks-kinetic/src/notes_history/mod.rs	1150
 file	crates/arks-kinetic/src/snapshot/mod.rs	1300
 file	crates/arks-kinetic/src/store/mod.rs	1850
 file	crates/arks-pack/src/bitmap.rs	1400
-file	crates/arks-remote/src/checkout.rs	1550
+file	crates/arks-remote/src/checkout.rs	1400
 file	crates/arks-remote/src/credential.rs	1450
 file	crates/arks-remote/src/fetch.rs	1450
 file	crates/arks-revset/src/eval.rs	1100
