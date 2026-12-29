@@ -647,6 +647,10 @@ fn reset_merge_is_refused_over_a_file_outside() {
         ok(root, &["sparse-checkout", "set", "--no-cone", "/x", "/y"]);
         fs::create_dir_all(root.join("d")).unwrap();
         write(root, "d/x", "one");
+        // In the same second it could be the file of before to git: its inode number may come back.
+        let file = File::options().write(true).open(root.join("d/x")).unwrap();
+        let time = SystemTime::now() - Duration::from_secs(100_000);
+        file.set_times(FileTimes::new().set_modified(time)).unwrap();
         let out = run(program, root, &["reset", "-q", "--merge", "topic"]);
         assert_eq!(out.status.code(), Some(128), "{program}");
         assert_eq!(read(root, "d/x"), "one", "{program}");
