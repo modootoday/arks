@@ -60,9 +60,9 @@ pub(crate) fn read(
 }
 
 /// Whether the file of `entry` is the one that the index recorded. Another time is another file
-/// here, also when the content is the same. The content decides for a file from the second in
-/// which the index was written, for an entry without a size, and for one without times: `reset` and
-/// other commands leave such entries for unchanged files.
+/// here, also when the content is the same, and an entry without times has no file that is known:
+/// `read-tree HEAD` leaves such entries. The content decides for a file from the second in which
+/// the index was written, and for an entry without a size.
 pub(crate) fn is_as_recorded(
     repo: &Repository,
     work: &Path,
@@ -73,8 +73,10 @@ pub(crate) fn is_as_recorded(
     let Ok(meta) = fs::symlink_metadata(&file) else {
         return Ok(false);
     };
-    let has_times = (entry.mtime_sec, entry.ctime_sec) != (0, 0);
-    let is_marked = !has_times || entry.size == 0 && meta.len() != 0;
+    if (entry.mtime_sec, entry.ctime_sec) == (0, 0) {
+        return Ok(false);
+    }
+    let is_marked = entry.size == 0 && meta.len() != 0;
     if meta.file_type().is_symlink() {
         let content = RawObject::new(ObjectKind::Blob, fs::read(&file)?);
         return Ok(content.oid(repo.object_format())? == entry.oid);

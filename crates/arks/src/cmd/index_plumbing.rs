@@ -857,17 +857,19 @@ fn tree_files(repo: &Repository, rev: &str) -> CliResult<BTreeMap<String, Blob>>
 }
 
 /// Whether a file can be written over: it is missing, or it is the unchanged file of its entry. A
-/// file that only looks changed counts as changed; an entry that was made without a look at the
-/// file, and one of the second in which the index was written, are compared by content.
+/// file that only looks changed counts as changed, and so does the file of an entry that was made
+/// without a look at it. One of the second in which the index was written is compared by content.
 fn stat_uptodate(repo: &Repository, work: &Path, records: FileRecords, e: &IndexEntry) -> bool {
     let Ok(meta) = fs::symlink_metadata(work.join(&e.path)) else {
         return true;
     };
-    let is_recorded = (e.dev, e.ino, e.uid, e.gid) != (0, 0, 0, 0);
-    if is_recorded && !(Known { records }).has_stat_of(repo, e, &meta) {
+    if e.mode == 0o160000 && e.mtime_sec == 0 {
+        return !edited(repo, work, e).unwrap_or(true);
+    }
+    if !(Known { records }).has_stat_of(repo, e, &meta) {
         return false;
     }
-    is_recorded && records.is_older(e) || !edited(repo, work, e).unwrap_or(true)
+    records.is_older(e) || !edited(repo, work, e).unwrap_or(true)
 }
 
 pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
