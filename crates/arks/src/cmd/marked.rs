@@ -6,6 +6,7 @@
 //! 2.43.0 and 2.56.1.
 
 use crate::cmd::diffcore::sources::is_as_recorded;
+use crate::cmd::merge_reset::never_statted;
 use crate::cmd::sparse_rules::{SparseRules, is_directory};
 use crate::cmd::switch_tree::TreeFile;
 use crate::error::{CliError, CliResult};
@@ -200,7 +201,8 @@ pub(crate) fn refuse_out_of_place<'a>(
 
 /// Whether `reset` and `stash push -- <path>` find the file of a marked entry changed. What the
 /// index records of the file decides, so one that was only touched counts as changed; one that is
-/// gone does not.
+/// gone does not. One outside of the sparse patterns that the index has no record of was not
+/// written by a command: it counts as changed as well when it has the assume-unchanged bit.
 /// The content is read when the time cannot tell
 /// ([racy-git](https://git-scm.com/docs/racy-git)).
 pub(crate) fn is_touched(repo: &Repository, work: &Path, e: &IndexEntry) -> bool {
@@ -211,7 +213,14 @@ pub(crate) fn is_touched(repo: &Repository, work: &Path, e: &IndexEntry) -> bool
     plain.flags &= !CE_VALID;
     crate::cmd::sparse_checkout::set_skip_worktree(&mut plain, false);
     let same = file.in_place && is_as_recorded(repo, work, &plain, &file.meta).unwrap_or(false);
-    !same
+    let is_unknown = e.is_assume_unchanged() && never_statted(e);
+    !same || is_unknown && !names_outside(repo, work, std::iter::once(e.path.as_str())).is_empty()
+}
+
+/// Whether a file with the assume-unchanged bit is in the way of a command that writes or removes
+/// it: also when only its time is not the recorded one (measured, git 2.43.0 and 2.56.1).
+pub(crate) fn is_assumed_and_touched(repo: &Repository, work: &Path, e: &IndexEntry) -> bool {
+    e.is_assume_unchanged() && e.mode != 0o160000 && is_touched(repo, work, e)
 }
 
 /// The files and submodules of `target` outside the sparse patterns that the index does not
@@ -235,9 +244,12 @@ pub(crate) fn left_outside(
     prior: &[IndexEntry],
     target: &HashMap<String, TreeFile>,
 ) -> CliResult<HashMap<String, IndexEntry>> {
-    let known = prior
-        .iter()
-        .map(|e| (e.path.as_str(), e.is_assume_unchanged()));
+    let known = prior.iter().map(|e| {
+        (
+            e.path.as_str(),
+            e.is_assume_unchanged() && e.mode != 0o160000,
+        )
+    });
     let known: HashMap<&str, bool> = known.collect();
     outside(repo, work, target, |path| match known.get(path) {
         None => true,
@@ -363,7 +375,9 @@ impl Marks {
             let to = target.get(&e.path);
             let same = to.is_some_and(|f| f.oid == e.oid && f.mode == e.mode);
             let is_touched = is_touched(repo, work, e);
-            if !same && is_touched && !marks.leave.contains_key(&e.path) {
+            // What stands in the place of a submodule is no change of it.
+            let is_file = e.mode != 0o160000;
+            if !same && is_touched && is_file && !marks.leave.contains_key(&e.path) {
                 touched.push(e.path.as_str());
             }
             // A file that is as the index records it is not written again.
