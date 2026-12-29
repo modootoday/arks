@@ -18,7 +18,7 @@ use std::path::Path;
 pub(crate) fn clean_index(repo: &Repository, work: &Path, target: &Oid) -> CliResult<()> {
     let _lock = crate::index_lock::keep(repo)?;
     refresh(repo, work)?;
-    merge_reset_tree(repo, work, target, Asks::Back, "failed to clean index")
+    merge_reset_tree(repo, work, target, Asks::Merge, "failed to clean index")
 }
 
 /// Unlike `reset --merge`, `am` looks first whether a file with another time is really edited.

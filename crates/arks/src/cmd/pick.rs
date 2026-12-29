@@ -924,7 +924,7 @@ fn abort(op: Op) -> CliResult<()> {
         &repo,
         &work,
         &target,
-        Asks::Back,
+        Asks::Merge,
         &reset_failed(&target.to_hex()),
     )?;
     left::set_orig_head(&repo, &head)?;
@@ -943,7 +943,7 @@ fn skip(op: Op) -> CliResult<()> {
     let work = work_tree(&repo)?;
     let (failed, verb) = (reset_failed(&head.to_hex()), op.name());
     let fatal = format!("{failed}\nerror: failed to skip the commit\nfatal: {verb} failed");
-    merge_reset_tree(&repo, &work, &head, Asks::Back, &fatal)?;
+    merge_reset_tree(&repo, &work, &head, Asks::Merge, &fatal)?;
     left::set_orig_head(&repo, &head)?;
     for f in ["CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_MSG", "AUTO_MERGE"] {
         let _ = fs::remove_file(repo.git_dir().join(f));
