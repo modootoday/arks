@@ -9,6 +9,7 @@
 //! than one head (`Merge with strategy <s> failed.`, exit 2).
 
 use crate::cmd::hook_points;
+use crate::cmd::merge_helpers::trivial_merge;
 use crate::cmd::merge_message::{MessageRules, leave_open, message_of_merge};
 use crate::cmd::merge_options::{Ff, cannot_fast_forward};
 use crate::cmd::merge_strategies::{OctopusRemote, index_tree, octopus, tree_of};
@@ -22,6 +23,7 @@ use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
+use std::path::PathBuf;
 
 /// The `git merge` options a several-head merge honours.
 #[derive(Clone)]
@@ -252,6 +254,7 @@ fn merged_tree(
                     oid: *oid,
                 })
                 .collect();
+            let deleted = deleted_files(repo)?;
             let outcome = octopus(repo, head, &remotes)?;
             match outcome.code {
                 0 => {}
@@ -271,6 +274,14 @@ fn merged_tree(
                     return Err(CliError::silent(1));
                 }
                 _ => {
+                    if let Some(merged) = outcome.refused_at {
+                        // As git: what the heads before that one have brought goes back.
+                        let before = tree_of(repo, head)?;
+                        trivial_merge(repo, &merged, &merged, &before)?;
+                        for file in deleted {
+                            let _ = std::fs::remove_file(file);
+                        }
+                    }
                     return Err(CliError::Exit(
                         2,
                         "Merge with strategy octopus failed.".into(),
@@ -293,6 +304,14 @@ fn merged_tree(
             ),
         )),
     }
+}
+
+/// The files of the index that are not in the work tree.
+fn deleted_files(repo: &Repository) -> CliResult<Vec<PathBuf>> {
+    let work = crate::util::work_tree(repo)?;
+    let entries = crate::util::read_index(repo)?.entries;
+    let files = entries.iter().map(|entry| work.join(&entry.path));
+    Ok(files.filter(|f| f.symlink_metadata().is_err()).collect())
 }
 
 fn message_for(repo: &Repository, kept: &[(String, Oid)], o: &ManyOpts) -> CliResult<String> {
