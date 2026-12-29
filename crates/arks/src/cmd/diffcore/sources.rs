@@ -235,15 +235,18 @@ fn is_from_a_file(e: &IndexEntry, created: Option<(u32, u32)>) -> bool {
 }
 
 /// Whether the file with `meta` is the one that the entry describes, by what the index records
-/// of it and by its mode. The content is read only when the time cannot tell.
+/// of it and by its mode. The content is read only when the time cannot tell. `records` were
+/// asked for before the index was read.
 pub(crate) fn is_as_recorded(
     repo: &Repository,
     work: &Path,
     e: &IndexEntry,
     meta: &fs::Metadata,
+    records: FileRecords,
 ) -> CliResult<bool> {
     let (sec, nsec, ..) = crate::cmd::shared::file_times(meta);
-    is_as_recorded_of(repo, work, e, meta, (!cfg!(unix)).then_some((sec, nsec)))
+    let created = (!cfg!(unix)).then_some((sec, nsec));
+    is_as_recorded_of(repo, work, e, meta, records, created)
 }
 
 fn is_as_recorded_of(
@@ -251,9 +254,13 @@ fn is_as_recorded_of(
     work: &Path,
     e: &IndexEntry,
     meta: &fs::Metadata,
+    records: FileRecords,
     created: Option<(u32, u32)>,
 ) -> CliResult<bool> {
-    let ctx = DiffWorktreeCtx::load(repo)?;
+    let ctx = DiffWorktreeCtx {
+        records,
+        ..DiffWorktreeCtx::load(repo)?
+    };
     let fits = match created {
         None => ctx.records.fit(e, meta),
         Some(_) => FileRecords::fit_without_number(e, meta),
@@ -389,7 +396,8 @@ mod tests {
                 (e.ctime_sec, e.ctime_nsec) = first;
                 (e.mtime_sec, e.mtime_nsec) = mtime;
                 let meta = fs::symlink_metadata(&path).unwrap();
-                let got = is_as_recorded_of(&repo, tmp.path(), &e, &meta, Some(created));
+                let records = FileRecords::load(&repo).unwrap();
+                let got = is_as_recorded_of(&repo, tmp.path(), &e, &meta, records, Some(created));
                 assert_eq!(got.unwrap(), expected, "{first:?} {mtime:?} {state}");
             }
         }

@@ -3,6 +3,7 @@
 //! Cite: <https://git-scm.com/docs/git-pull> (`--rebase`),
 //! <https://git-scm.com/docs/git-rebase>.
 
+use crate::cmd::file_record::FileRecords;
 use crate::cmd::marked::{Marks, Refusal, look_at_present_files};
 use crate::cmd::merge_autostash::{apply_from, put_into_stash, remove_state};
 use crate::cmd::replay::{
@@ -102,6 +103,7 @@ pub(crate) fn rebase_onto(upstream_rev: &str, aside: Option<&Aside>) -> CliResul
     let work = work_tree(&repo)?;
     let mut room = Room::new(&work, |p: &str| head_map.contains_key(p));
     let files = crate::cmd::switch_tree::commit_files(&repo, &upstream)?;
+    let records = FileRecords::load(&repo)?;
     let mut prior = read_index(&repo)?.entries;
     look_at_present_files(&repo, &work, &mut prior);
     let command = if commits.is_empty() {
@@ -109,7 +111,8 @@ pub(crate) fn rebase_onto(upstream_rev: &str, aside: Option<&Aside>) -> CliResul
     } else {
         "checkout"
     };
-    let marks = Marks::before_reset(&repo, &work, &prior, &files, Refusal::Pull(command))?;
+    let refusal = Refusal::Pull(command);
+    let marks = Marks::before_reset(&repo, &work, &prior, &files, records, refusal)?;
     let mut added: Vec<(String, bool)> = files
         .into_iter()
         .filter(|(path, _)| !head_map.contains_key(path))
