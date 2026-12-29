@@ -116,8 +116,8 @@ pub(super) fn prepare(
     Ok((parent, outside))
 }
 
-/// Refuse to promote a workspace whose directory has something that the promoted commit does not
-/// have: it would be deleted with the directory.
+/// Refuse to promote a workspace that has something that the promoted commit does not have, in its
+/// directory or in its overlay: it would be deleted with the workspace.
 pub(crate) fn refuse_promote(
     repo: &Repository,
     rec: &WorkspaceRecord,
@@ -134,14 +134,18 @@ pub(crate) fn refuse_promote(
         unknown: format!("look at its directory first{}", or_force("delete it")),
     };
     ws_changes::refuse(repo, id, rec.root_path.as_deref().map(Path::new), &way)?;
-    let Some(root) = rec.directory() else {
-        return Ok(());
-    };
     let changed = &way.changed;
-    let unsaved = rec.in_memory.as_ref().map(|mem| unsaved(mem, root));
-    if let Some([(path, _), ..]) = unsaved.as_deref() {
+    let edits: Vec<_> = match (&rec.in_memory, rec.directory()) {
+        (Some(mem), Some(root)) => unsaved(mem, root).into_iter().map(|e| e.0).collect(),
+        // The promotion over MCP commits the overlay of a workspace without a directory itself.
+        (Some(mem), None) if can_force => mem.overlay.keys().collect(),
+        _ => Vec::new(),
+    };
+    if !edits.is_empty() {
+        let edits: Vec<&str> = edits.into_iter().take(10).map(String::as_str).collect();
         return Err(CliError::Msg(format!(
-            "workspace `{id}` has edits that are not committed, {changed}:\n  {path}"
+            "workspace `{id}` has edits that are not committed, {changed}:\n  {}",
+            edits.join("\n  ")
         )));
     }
     let promoted = Oid::from_hex(&rec.current_commit_oid)?;

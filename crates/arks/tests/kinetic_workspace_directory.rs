@@ -307,3 +307,34 @@ fn promote_over_mcp_keeps_what_was_written_last() {
     assert_eq!(fs::read_to_string(repo.join("g")).unwrap(), "3\n");
     assert!(!tree.exists());
 }
+
+/// The same without a directory. Over MCP the promotion commits what was written.
+#[test]
+fn promote_keeps_what_is_not_committed_in_memory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("a");
+    repository(&repo);
+    for id in ["m", "n"] {
+        ok(&repo, &["ws", "spawn", id, "--in-memory"]);
+        ok(&repo, &["sandbox", "write", id, id, "--content", "1\n"]);
+        ok(&repo, &["ws", "exec", id, "--delete", "g"]);
+    }
+    let error = refused(&repo, &["sandbox", "promote", "m"]);
+    for part in ["sandbox commit m", "--force", "\n  g\n  m"] {
+        assert!(error.contains(part), "{part}: {error}");
+    }
+    assert_eq!(ok(&repo, &["ws", "exec", "m", "--read", "m"]), "1\n");
+    ok(&repo, &["sandbox", "commit", "m", "-m", "y"]);
+    ok(&repo, &["sandbox", "promote", "m"]);
+    assert_eq!(ok(&repo, &FILES), "in/f\nm\nout/f\n");
+
+    let promote = serde_json::json!({ "name": "n", "onto": "other" });
+    let reply = tool(&repo, "arks_sandbox_promote", promote);
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(ok(&repo, &["show", "other:n"]), "1\n");
+
+    ok(&repo, &["ws", "spawn", "o", "--in-memory"]);
+    ok(&repo, &["sandbox", "write", "o", "o", "--content", "1\n"]);
+    ok(&repo, &["sandbox", "promote", "o", "--force"]);
+    assert!(!repo.join("o").exists());
+}
