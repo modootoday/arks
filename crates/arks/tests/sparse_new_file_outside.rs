@@ -192,6 +192,28 @@ git switch -q main; git sparse-checkout set in";
     }
 }
 
+/// The entry of a file outside gets its mark when a merge is refused over what is staged.
+#[test]
+fn a_refused_merge_marks_what_is_staged_outside() {
+    for command in [
+        "merge -q --no-edit topic",
+        "merge -q --squash topic",
+        "merge -q --no-edit -s recursive topic",
+        "merge -q --no-edit -s subtree topic",
+        "merge -q --no-edit -s ours topic",
+        "merge -q --no-edit -s resolve topic",
+        "cherry-pick topic",
+    ] {
+        let left = same(&format!(
+            "git sparse-checkout set in; git update-index --add --cacheinfo \
+100644,$(git rev-parse :in/a),out/s; set +e; $P {command}; git ls-files -v"
+        ));
+        let marked = left.contains("S out/s\n");
+        let marks = command.starts_with("merge") && !command.contains("resolve");
+        assert_eq!(marked, marks, "{command}: {left}");
+    }
+}
+
 /// `stash pop` writes a new file outside.
 #[test]
 fn a_stash_brings_a_new_file_outside_back() {

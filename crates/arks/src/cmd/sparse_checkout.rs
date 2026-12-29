@@ -533,6 +533,13 @@ pub fn cmd_rebase(args: &[String]) -> CliResult<()> {
     keeping_sparsity(crate::cmd::cmd_rebase, args)
 }
 
+/// A merge that is refused over local changes, except by `resolve` and `octopus`, puts the
+/// sparsity back all the same: staged files outside get the skip-worktree bit (measured, git
+/// 2.43.0 and 2.56.1).
+pub(crate) fn after_a_refused_merge() -> CliResult<()> {
+    Before::of_sparse().map_or(Ok(()), |before| restore_sparsity(true, &before, |_| false))
+}
+
 pub fn cmd_merge(args: &[String]) -> CliResult<()> {
     keeping_sparsity(crate::cmd::cmd_merge, args)
 }
