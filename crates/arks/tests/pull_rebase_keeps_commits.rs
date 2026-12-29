@@ -123,7 +123,7 @@ fn state(root: &Path) -> State {
     State(
         out(root, &["rev-parse", "main"]),
         out(root, &["symbolic-ref", "HEAD"]),
-        out(root, &["status", "--porcelain"]),
+        out(root, &["--no-optional-locks", "status", "--porcelain"]),
         fs::read(root.join(".git/index")).unwrap(),
         fs::metadata(root.join(".git/index"))
             .unwrap()
