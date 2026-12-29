@@ -1,5 +1,6 @@
 //! `merge` and `pull` of several branches with an edit that is not staged, compared with git: an
-//! edit in a file that the merge writes ends it, and the files are as they were before.
+//! edit in a file that the merge writes ends it, and the files are as they were before. So does a
+//! conflict with a branch that is not the last one.
 //!
 //! Cite: git-merge(1), "PRE-MERGE CHECKS", <https://git-scm.com/docs/git-merge>.
 
@@ -162,6 +163,56 @@ fn an_edit_elsewhere_and_a_deleted_file_are_no_obstacle() {
         assert_eq!(git.0, Some(0), "{command}: {git:?}");
         assert_eq!(ended(ARKS, edit, command), git, "{command}");
     }
+}
+
+/// `x` clashes with `main` in `f`, has the new file `n/n` and takes `g` away, which `main` changed.
+fn clash(dir: &Path) {
+    git(dir, &["checkout", "-qb", "x", "main~1"]);
+    line(dir, "f", 1, "x");
+    fs::create_dir(dir.join("n")).unwrap();
+    fs::write(dir.join("n/n"), "n\n").unwrap();
+    git(dir, &["add", "n/n"]);
+    git(dir, &["rm", "-q", "g"]);
+    git(dir, &["commit", "-qam", "x"]);
+    git(dir, &["checkout", "-q", "main"]);
+}
+
+/// After a conflict no other branch is merged, and everything is as before.
+#[test]
+fn a_conflict_before_the_last_branch_leaves_nothing() {
+    let edited: fn(&Path) = |dir| {
+        clash(dir);
+        edit_k(dir);
+    };
+    let deleted: fn(&Path) = |dir| {
+        clash(dir);
+        fs::remove_file(dir.join("f")).unwrap();
+    };
+    for (state, status) in [
+        (clash as fn(&Path), "own|"),
+        (edited, " M k\nown|"),
+        (deleted, " D f\nown|"),
+    ] {
+        for command in [
+            "merge x b",
+            "merge b x a",
+            "merge --squash x b",
+            "merge --no-commit x b",
+            "pull -q --no-rebase . x b",
+        ] {
+            let git = ended("git", state, command);
+            assert_eq!(git.0, Some(2), "{command}");
+            assert!(git.2.starts_with(status), "{command}: {git:?}");
+            assert_eq!(ended(ARKS, state, command), git, "{command}");
+        }
+    }
+    let last = |program| {
+        let (code, _, left) = ended(program, clash, "merge b x");
+        let state = left.lines().take_while(|line| !line.contains('|'));
+        (code, state.map(str::to_owned).collect::<Vec<_>>())
+    };
+    assert_eq!(last("git").0, Some(1));
+    assert_eq!(last(ARKS), last("git"));
 }
 
 #[test]
