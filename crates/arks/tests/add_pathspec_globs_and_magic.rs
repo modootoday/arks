@@ -153,3 +153,90 @@ fn a_glob_without_a_match_fails_and_stages_nothing() {
         assert!(staged(&root).is_empty());
     }
 }
+
+#[test]
+fn the_options_of_git_change_what_an_argument_means() {
+    let refused: [&[&str]; 2] = [&["--literal-pathspecs", "add", "*.txt"], &["add", "*/"]];
+    for args in refused {
+        let (_dir, root) = repo();
+        let o = arks(&root, args);
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert_eq!(o.status.code(), Some(128), "{args:?}: {err}");
+        let expected = format!(
+            "fatal: pathspec '{}' did not match any files",
+            args[args.len() - 1]
+        );
+        assert!(err.contains(&expected), "{args:?}: {err}");
+        assert_eq!(staged(&root), [""; 0], "{args:?}");
+    }
+    let taken: [(&[&str], &[&str]); 4] = [
+        (&["--glob-pathspecs", "add", "*.txt"], &["new.txt"]),
+        (&["--noglob-pathspecs", "add", ":(glob)*.txt"], &["new.txt"]),
+        (&["--icase-pathspecs", "add", "NEW.TXT"], &["new.txt"]),
+        (&["add", ":(icase)RUN.*"], &["run.sh"]),
+    ];
+    for (args, expected) in taken {
+        let (_dir, root) = repo();
+        out(&root, args);
+        assert_eq!(staged(&root), expected, "{args:?}");
+    }
+}
+
+#[test]
+fn a_file_with_the_name_of_a_pattern_does_not_hide_the_pattern() {
+    let (_dir, root) = repo();
+    for text in ["one\n", "two\n"] {
+        fs::write(root.join("[x].c"), text).unwrap();
+        fs::write(root.join("x.c"), text).unwrap();
+        out(&root, &["add", "[x].c", "x.c"]);
+        if text == "one\n" {
+            out(&root, &["commit", "-m", "c"]);
+        } else {
+            out(&root, &["reset", "-q"]);
+        }
+    }
+    out(&root, &["add", "[x].c"]);
+    assert_eq!(staged(&root), ["[x].c", "x.c"]);
+}
+
+/// Exclusions alone are about the whole work tree, also in a directory; `:` is the directory.
+#[test]
+fn without_a_name_the_whole_work_tree_is_meant() {
+    let rows: [(&str, &str, &[&str]); 3] = [
+        (
+            "d",
+            ":!q.txt",
+            &["a", "e/new", "e/sub/deep.sh", "new.txt", "run.sh"],
+        ),
+        ("d", ":", &["d/q.txt"]),
+        (
+            ".",
+            ":",
+            &[
+                "a",
+                "d/q.txt",
+                "e/new",
+                "e/sub/deep.sh",
+                "new.txt",
+                "run.sh",
+            ],
+        ),
+    ];
+    for (directory, spec, expected) in rows {
+        let (_dir, root) = repo();
+        out(&root.join(directory), &["add", spec]);
+        assert_eq!(staged(&root), expected, "{spec} in {directory}");
+    }
+}
+
+/// A name with magic is refused like the name alone when the file is ignored.
+#[test]
+fn an_ignored_file_is_named_with_magic() {
+    for args in [&["add", ":/x.log"][..], &["add", ":/x.log", "*.txt"]] {
+        let (_dir, root) = repo();
+        let o = arks(&root, args);
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert_eq!(o.status.code(), Some(1), "{args:?}: {err}");
+        assert!(err.contains("x.log"), "{args:?}: {err}");
+    }
+}

@@ -113,12 +113,12 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     // Globs and pathspec magic are resolved to the literal paths they select
     // (#1014, #1017); everything below works on literal paths.
     let resolved =
-        super::add_pathspec::resolve(&work, &index.entries, &positional, !force, ignore_missing)?;
+        super::add_pathspec::resolve(&repo, &work, &index, &positional, !force, ignore_missing)?;
     let mut specs = Vec::with_capacity(positional.len());
     let positional: Vec<&String> = match &resolved {
         Some(resolved) if resolved.paths.is_empty() => return Ok(()),
         Some(resolved) => {
-            specs.extend(resolved.named(&positional));
+            specs.extend(resolved.named());
             resolved.paths.iter().collect()
         }
         None => {
