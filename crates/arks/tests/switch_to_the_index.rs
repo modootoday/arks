@@ -220,14 +220,26 @@ const TO_SIDE: [(&[&str], i32); 4] = [
     (&["reset", "--keep", "side"], 128),
 ];
 
+/// The text of the file, whether it is ignored, and `core.ignoreCase`: with it git knows the file
+/// from the index, and one without an edit is not in the way.
+const ROWS: [(&str, bool, &str); 6] = [
+    ("t\n", false, "false"),
+    ("t\nmine\n", false, "false"),
+    ("t\nmine\n", true, "false"),
+    ("t\n", false, "true"),
+    ("t\nmine\n", false, "true"),
+    ("t\nmine\n", true, "true"),
+];
+
 #[test]
 fn a_file_in_the_place_of_a_directory_of_the_old_commit() {
     for program in programs() {
         for (args, code) in TO_SIDE {
-            for (text, is_ignored) in [("t\n", false), ("t\nmine\n", false), ("t\nmine\n", true)] {
+            for (text, is_ignored, ignore_case) in ROWS {
                 let dir = TempDir::new().unwrap();
                 let root = dir.path();
                 ok(root, &["init", "-q", "-b", "main"]);
+                ok(root, &["config", "core.ignoreCase", ignore_case]);
                 fs::create_dir(root.join("d")).unwrap();
                 fs::write(root.join("d/x"), "x\n").unwrap();
                 fs::write(root.join("k"), "k\n").unwrap();
@@ -249,12 +261,13 @@ fn a_file_in_the_place_of_a_directory_of_the_old_commit() {
                 }
                 let before = ok(root, &["rev-parse", "HEAD"]);
                 let out = run(program, root, args);
-                let case = format!("{program} {args:?} {text:?} {is_ignored}");
+                let case = format!("{program} {args:?} {text:?} {is_ignored} {ignore_case}");
                 let words = error_of(&out);
-                let end = if is_ignored { 0 } else { code };
+                let goes_on = is_ignored || (ignore_case == "true" && text == "t\n");
+                let end = if goes_on { 0 } else { code };
                 assert_eq!(out.status.code(), Some(end), "{case}: {words}");
                 assert_eq!(file(root, "d").as_deref(), Some(text), "{case}");
-                if !is_ignored {
+                if !goes_on {
                     assert!(words.contains("would be removed by"), "{case}: {words}");
                     assert_eq!(ok(root, &["rev-parse", "HEAD"]), before, "{case}");
                 }
@@ -287,6 +300,53 @@ fn a_file_that_a_sparse_checkout_leaves_out() {
             assert_eq!(file(root, "d/x"), None, "{case}");
             let head = ok(root, &["rev-parse", "HEAD"]);
             assert_eq!(head, ok(root, &["rev-parse", "side"]), "{case}");
+        }
+    }
+}
+
+/// The staged `D` is another file than the `d` of the user, where the disk tells them apart.
+#[test]
+fn a_staged_file_in_another_case_does_not_stand_for_an_untracked_one() {
+    for program in programs() {
+        for (args, code) in TO_SIDE {
+            let dir = TempDir::new().unwrap();
+            let root = dir.path();
+            ok(root, &["init", "-q", "-b", "main"]);
+            ok(root, &["config", "core.ignoreCase", "true"]);
+            fs::create_dir(root.join("d")).unwrap();
+            if root.join("D").exists() {
+                return;
+            }
+            fs::write(root.join("d/x"), "x\n").unwrap();
+            fs::write(root.join("k"), "k\n").unwrap();
+            ok(root, &["add", "d/x", "k"]);
+            ok(root, &["commit", "-qm", "one"]);
+            ok(root, &["checkout", "-q", "-b", "side"]);
+            ok(root, &["rm", "-q", "d/x"]);
+            ok(root, &["commit", "-qm", "two"]);
+            ok(root, &["checkout", "-q", "main"]);
+            ok(root, &["rm", "-q", "d/x"]);
+            fs::write(root.join("D"), "staged\n").unwrap();
+            ok(root, &["add", "D"]);
+            fs::write(root.join("d"), "mine\n").unwrap();
+            let before = ok(root, &["rev-parse", "HEAD"]);
+            let out = run(program, root, args);
+            let words = error_of(&out);
+            assert_eq!(out.status.code(), Some(code), "{program} {args:?}: {words}");
+            assert!(
+                words.contains("would be removed by"),
+                "{program} {args:?}: {words}"
+            );
+            assert_eq!(
+                file(root, "d").as_deref(),
+                Some("mine\n"),
+                "{program} {args:?}"
+            );
+            assert_eq!(
+                ok(root, &["rev-parse", "HEAD"]),
+                before,
+                "{program} {args:?}"
+            );
         }
     }
 }
