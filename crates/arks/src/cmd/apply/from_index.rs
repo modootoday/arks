@@ -2,10 +2,12 @@
 //!
 //! Primary: <https://git-scm.com/docs/git-apply> (`--index`).
 
+use crate::cmd::attr::has_filter;
 use crate::cmd::converted;
 use crate::cmd::file_record::FileRecords;
 use crate::error::CliResult;
 use arks_index::Index;
+use arks_object::{ObjectKind, RawObject};
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::fs;
@@ -35,6 +37,14 @@ pub(super) fn content(
     // The record of a file that was just written is older than the file.
     if !is_restored && !converted::is_as_recorded(repo, work, records, entry)? {
         return Ok(Err(error("does not match index")));
+    }
+    // A checkout does not write other encodings yet: such a file would come back in UTF-8.
+    if entry.mode != 0o120_000 && has_filter(repo, work, path) {
+        let content = converted::read(repo, work, path, Some(&entry.oid), false);
+        let content = RawObject::new(ObjectKind::Blob, content.unwrap_or_default());
+        if content.oid(repo.object_format())? != entry.oid {
+            return Ok(Err(error("does not match index")));
+        }
     }
     // The index knows this file: what it holds counts, as in git.
     Ok(Ok(repo.get_object(&entry.oid)?.payload))

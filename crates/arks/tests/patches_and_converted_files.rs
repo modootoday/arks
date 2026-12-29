@@ -282,3 +282,30 @@ fn a_patch_goes_in_after_a_reset() {
     });
     assert_eq!(got, expected);
 }
+
+/// A file with `working-tree-encoding` stays as it is: `apply` cannot write its encoding yet.
+#[test]
+fn a_patch_does_not_change_the_encoding_of_a_file() {
+    if !has_git() {
+        return;
+    }
+    for args in [["apply", "--index"], ["apply", "--3way"]] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        repository(dir, &[("core.autocrlf", "false")], "");
+        let attributes = "f working-tree-encoding=UTF-16LE\n";
+        fs::write(dir.join(".gitattributes"), attributes).unwrap();
+        fs::remove_file(dir.join("f")).unwrap();
+        git(dir, &["checkout", "-q", "--", "f"]);
+        make_old(dir, "f", 1_600_000_000);
+        git(dir, &["update-index", "-q", "--refresh"]);
+        let encoded: Vec<u8> = LINES.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(fs::read(dir.join("f")).unwrap(), encoded);
+        let before = state(dir);
+        let (code, text) = run(ARKS, dir, &args, CHANGE);
+        assert_eq!(code, Some(1), "{args:?}: {text}");
+        assert!(text.contains("f: does not match index"), "{args:?}: {text}");
+        assert_eq!(fs::read(dir.join("f")).unwrap(), encoded, "{args:?}");
+        assert_eq!(state(dir), before, "{args:?}");
+    }
+}
