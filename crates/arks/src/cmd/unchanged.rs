@@ -22,7 +22,13 @@ use std::path::Path;
 pub(crate) struct Unchanged(HashMap<String, IndexEntry>);
 
 impl Unchanged {
-    pub(crate) fn of(repo: &Repository, work: &Path, entries: &[IndexEntry]) -> CliResult<Self> {
+    /// Of `entries`, which are those that the command would write. The caller holds the lock since
+    /// it has read them.
+    pub(crate) fn of<'a>(
+        repo: &Repository,
+        work: &Path,
+        entries: impl IntoIterator<Item = &'a IndexEntry>,
+    ) -> CliResult<Self> {
         let records = FileRecords::load(repo)?;
         let eol = EolConfig::load(repo.git_dir());
         let mode_counts = super::merge_engine::mode_counts(repo);
@@ -42,7 +48,7 @@ impl Unchanged {
                 && records.fit(e, &file)
                 && (records.is_older(e) || has_content(repo, work, e, &file, &eol))
         };
-        let unchanged = entries.iter().filter(is_unchanged);
+        let unchanged = entries.into_iter().filter(is_unchanged);
         let by_path = unchanged.map(|e| (e.path.clone(), e.clone()));
         Ok(Self(by_path.collect()))
     }
