@@ -175,6 +175,7 @@ pub mod request_pull;
 pub mod rerere;
 mod reset_args;
 mod reset_head;
+mod reset_index;
 mod restore_paths;
 mod restore_source;
 pub mod rev_list;
