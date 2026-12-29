@@ -143,8 +143,10 @@ fn file_name(dir: &str) -> String {
 /// `path` as a message names it: from the current directory when it lies below that.
 fn shown(path: &Path) -> String {
     let here = std::env::current_dir().ok();
-    let below = here.and_then(|here| path.strip_prefix(here).ok());
-    below.unwrap_or(path).display().to_string()
+    let real = here.as_ref().and_then(|here| here.canonicalize().ok());
+    let mut heres = here.iter().chain(&real);
+    let below = heres.find_map(|here| path.strip_prefix(here).ok());
+    crate::cmd::pathspec_args::shown(below.unwrap_or(path))
 }
 
 /// `ident` on check-in: `$Id: <any text> $` is stored as `$Id$`
