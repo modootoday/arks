@@ -422,6 +422,11 @@ pub(crate) fn two_way_switch(
                 removals.insert(p);
                 crate::cmd::start_directory::remove_empty_parents(work, &abs);
             }
+            // A file becomes a submodule, which is a directory here.
+            Some(f) if f.mode == 0o160000 => {
+                let _ = fs::remove_file(work.join(&p));
+                gitlinks.push((p, tv));
+            }
             Some(f) => writes.push((p, f)),
         }
     }
@@ -490,7 +495,9 @@ pub(crate) fn two_way_switch(
             new.iter().flat_map(|path| above(path)).collect();
         // No name can be a file and a directory.
         index.entries.retain(|e| {
-            !dirs.contains(e.path.as_str()) && !above(&e.path).any(|dir| new.contains(dir))
+            !dirs.contains(e.path.as_str())
+                && !new.contains(e.path.as_str())
+                && !above(&e.path).any(|dir| new.contains(dir))
         });
         index.entries.extend(inserts);
         sort_entries(&mut index.entries);
@@ -557,14 +564,17 @@ fn enter_outside(
     if !crate::cmd::sparse_checkout::is_sparse(repo) {
         return Ok(Vec::new());
     }
-    let is_known = |path: &str| {
+    // A submodule also takes the place of a file that the index has.
+    let is_new = |path: &str, to: &TreeFile| {
         let at = index.partition_point(|e| e.path.as_str() < path);
-        index.get(at).is_some_and(|e| e.path == path)
+        let known = index.get(at).filter(|e| e.path == path);
+        known.is_none_or(|e| to.mode == 0o160000 && e.mode != 0o160000)
     };
     let all = || changes.iter().flat_map(|list| list.iter());
     let new = all()
-        .filter(|(p, _)| !is_known(p))
-        .filter_map(|(p, to)| Some((p.clone(), (*to)?)))
+        .filter_map(|(p, to)| Some((p, (*to)?)))
+        .filter(|(p, to)| is_new(p, to))
+        .map(|(p, to)| (p.clone(), to))
         .collect();
     let mut outside = crate::cmd::marked::new_outside(repo, work, std::iter::empty(), &new)?;
     let gone = all().filter(|(_, to)| to.is_none());
