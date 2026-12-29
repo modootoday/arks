@@ -267,6 +267,8 @@ fn files_in_the_way_of_the_first_commit() {
     for tool in tools() {
         for (file, text, add, ignored, refusal) in &cases {
             let r = Repo::unborn(tool);
+            // With `true`, as on Windows and macOS, git goes on over a staged `d`.
+            r.ok(&["config", "core.ignorecase", "false"]);
             r.write(".git/info/exclude", ignored);
             r.write(file, text);
             if *add {
@@ -304,6 +306,10 @@ fn a_staged_directory_gives_way_when_nothing_in_it_is_edited() {
     ];
     for tool in tools() {
         for start in ["", "f"] {
+            // git cannot remove the directory that it was started in on Windows.
+            if cfg!(windows) && tool == "git" && start == "f" {
+                continue;
+            }
             for (edit, ignored, in_the_way, refusal) in cases {
                 let r = Repo::unborn(tool);
                 r.write(".git/info/exclude", "i\n");
