@@ -165,11 +165,13 @@ pub(crate) fn named_editor(cfg: &arks_config::ConfigSet) -> Option<String> {
         .or_else(|| env("EDITOR"))
 }
 
-/// Run `editor` on `path` through the shell.
+/// Run `editor` on `path` through the shell. A Windows path goes without `\\?\`, which a program
+/// started there cannot open.
 pub fn edit(editor: &str, path: &Path) -> CliResult<()> {
     if editor == ":" {
         return Ok(());
     }
+    let path = arks_repo::without_verbatim_prefix(path.to_path_buf());
     let c = shell(
         &format!("{editor} \"$@\""),
         editor,
