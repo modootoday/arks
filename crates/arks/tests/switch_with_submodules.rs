@@ -183,17 +183,30 @@ fn a_file_in_the_place_stays_when_the_index_has_the_target() {
     }
 }
 
-/// Not yet as git: without an autostash `rebase` and `pull --rebase` are refused before they
-/// start, and the file stays.
 #[test]
-fn a_refused_rebase_keeps_the_file_in_the_place() {
-    let two = ONE.replace("echo s", "echo two");
-    for command in ["$P rebase -q other", "$P pull -q --rebase . other"] {
-        let arks = run(env!("CARGO_BIN_EXE_arks"), [ONE, &two, FILE], command);
-        assert!(!arks.contains("= 0"), "{command}: {arks}");
-        assert!(arks.contains("d/p: mine\n"), "{command}: {arks}");
-        assert!(arks.contains("\nbase\n"), "{command}: {arks}");
+fn a_rebase_replaces_the_file_in_the_place() {
+    if Command::new("git").arg("--version").output().is_err() {
+        eprintln!("stock git not installed; skipped");
+        return;
     }
+    let two = ONE.replace("echo s", "echo two");
+    let command = "$P rebase -q other";
+    let git = run("git", [ONE, &two, FILE], command);
+    let arks = run(env!("CARGO_BIN_EXE_arks"), [ONE, &two, FILE], command);
+    assert!(git.contains("= 0"), "{git}");
+    assert_eq!(git, arks);
+}
+
+/// Not yet as git: without an autostash `pull --rebase` is refused before it starts, and the file
+/// stays.
+#[test]
+fn a_refused_pull_keeps_the_file_in_the_place() {
+    let two = ONE.replace("echo s", "echo two");
+    let command = "$P pull -q --rebase . other";
+    let arks = run(env!("CARGO_BIN_EXE_arks"), [ONE, &two, FILE], command);
+    assert!(!arks.contains("= 0"), "{arks}");
+    assert!(arks.contains("d/p: mine\n"), "{arks}");
+    assert!(arks.contains("\nbase\n"), "{arks}");
 }
 
 /// Our side has a commit of its own, and only the other side changed the submodule.

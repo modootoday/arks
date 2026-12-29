@@ -141,15 +141,10 @@ fn remove_submodules(
     }
 }
 
-/// Whether a merge only moves or removes a submodule that our side did not change. What is in
-/// its place is then no local change that could be written over.
-pub(crate) fn moves_submodule(
-    base: Option<&TreeFile>,
-    ours: Option<&TreeFile>,
-    theirs: Option<&TreeFile>,
-) -> bool {
-    let submodule = |f: &TreeFile| f.mode == 0o160000;
-    ours.is_some_and(submodule) && base == ours && theirs.is_none_or(submodule)
+/// Whether our side of a merge has a submodule that it did not change. What is in its place is
+/// then no local change that could be written over.
+pub(crate) fn keeps_submodule(base: Option<&TreeFile>, ours: Option<&TreeFile>) -> bool {
+    ours.is_some_and(|f| f.mode == 0o160000) && base == ours
 }
 
 /// A submodule that moves gets its directory back: a file in its place goes, as in git, which
@@ -332,6 +327,7 @@ pub(crate) fn two_way_switch(
     let (mut conflicts, mut only_old) = (Vec::new(), Vec::new());
     let mut updates: Vec<(String, Option<TreeFile>)> = Vec::with_capacity(pairs.len());
     let mut gitlinks: Vec<(String, Option<TreeFile>)> = Vec::new();
+    let mut replaced: Vec<String> = Vec::new();
     let mut index_matches_to = index_matched_from;
     let leaving = submodules_leaving(&pairs);
 
@@ -374,6 +370,17 @@ pub(crate) fn two_way_switch(
             gitlinks.push((p.to_owned(), tv));
             continue;
         }
+        // A file takes the place of the submodule, and what is there is no change of the user.
+        if hv.is_some_and(|f| f.mode == 0o160000) && index_matches(hv) {
+            if crate::cmd::replay_room::non_directory_parent(work, p).is_none() {
+                updates.push((p.to_owned(), tv));
+                replaced.push(p.to_owned());
+                continue;
+            }
+            index_matches_to = false;
+            conflicts.push(p.to_owned());
+            continue;
+        }
         if !index_matches(hv) {
             if iv.is_none() && tv.is_none() {
                 only_old.push(p.to_owned());
@@ -403,7 +410,7 @@ pub(crate) fn two_way_switch(
     };
     // Nothing is written outside of the sparse patterns, whatever stands there.
     let mut inserts = enter_outside(repo, work, [&mut updates, &mut gitlinks], &index.entries)?;
-    let entered: Vec<String> = inserts.iter().map(|e| format!("M\t{}", e.path)).collect();
+    let entered: HashSet<String> = inserts.iter().map(|e| e.path.clone()).collect();
     let gone: std::collections::HashSet<&str> = updates
         .iter()
         .filter(|(_, to)| to.is_none())
@@ -443,6 +450,7 @@ pub(crate) fn two_way_switch(
     let mut removals: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut writes: Vec<(String, TreeFile)> = Vec::new();
     remove_submodules(work, &gitlinks, &updates, &mut removals);
+    clear_replaced(work, &replaced, &mut inserts)?;
     for (p, tv) in updates {
         match tv {
             None => {
@@ -521,23 +529,7 @@ pub(crate) fn two_way_switch(
     if !removals.is_empty() {
         index.entries.retain(|e| !removals.contains(&e.path));
     }
-    if !inserts.is_empty() {
-        let new: std::collections::HashSet<&str> =
-            inserts.iter().map(|e| e.path.as_str()).collect();
-        fn above(path: &str) -> impl Iterator<Item = &str> {
-            path.match_indices('/').map(|(end, _)| &path[..end])
-        }
-        let dirs: std::collections::HashSet<&str> =
-            new.iter().flat_map(|path| above(path)).collect();
-        // No name can be a file and a directory.
-        index.entries.retain(|e| {
-            !dirs.contains(e.path.as_str())
-                && !new.contains(e.path.as_str())
-                && !above(&e.path).any(|dir| new.contains(dir))
-        });
-        index.entries.extend(inserts);
-        sort_entries(&mut index.entries);
-    }
+    enter(&mut index.entries, inserts);
 
     let cwd_is_work = crate::util::cwd().ok().as_deref() == Some(work);
     let (mut carried, write_cache_tree) = if index_matches_to {
@@ -574,7 +566,8 @@ pub(crate) fn two_way_switch(
     };
 
     // What stands in the place of a new file outside is not a change of it, as in git.
-    carried.retain(|line| !entered.contains(line));
+    let is_entered = |line: &str| line.get(2..).is_some_and(|path| entered.contains(path));
+    carried.retain(|line| !is_entered(line));
     let out_index = Index {
         version: index.version,
         entries: index.entries,
@@ -586,6 +579,40 @@ pub(crate) fn two_way_switch(
         write_index(repo, &out_index)?;
     }
     Ok(carried)
+}
+
+/// Put the entries `inserts` into the index. No name can be a file and a directory.
+fn enter(entries: &mut Vec<IndexEntry>, inserts: Vec<IndexEntry>) {
+    if inserts.is_empty() {
+        return;
+    }
+    fn above(path: &str) -> impl Iterator<Item = &str> {
+        path.match_indices('/').map(|(end, _)| &path[..end])
+    }
+    let new: HashSet<&str> = inserts.iter().map(|e| e.path.as_str()).collect();
+    let dirs: HashSet<&str> = new.iter().flat_map(|path| above(path)).collect();
+    entries.retain(|e| {
+        !dirs.contains(e.path.as_str())
+            && !new.contains(e.path.as_str())
+            && !above(&e.path).any(|dir| new.contains(dir))
+    });
+    entries.extend(inserts);
+    sort_entries(entries);
+}
+
+/// Clear the places of the submodules `paths` for the files that replace them. One among the
+/// entries `outside` of the sparse patterns is not written.
+fn clear_replaced(work: &Path, paths: &[String], outside: &mut [IndexEntry]) -> CliResult<()> {
+    use crate::cmd::submodule_state::{give_place_to_file, leave_place_to_file};
+    for path in paths {
+        if let Some(e) = outside.iter_mut().find(|e| e.path == *path) {
+            let is_left = leave_place_to_file(work, path);
+            crate::cmd::sparse_checkout::set_skip_worktree(e, is_left);
+        } else {
+            give_place_to_file(work, path)?;
+        }
+    }
+    Ok(())
 }
 
 /// Take the new files and submodules outside of the sparse patterns out of `changes`, and give
@@ -600,11 +627,11 @@ fn enter_outside(
     if !crate::cmd::sparse_checkout::is_sparse(repo) {
         return Ok(Vec::new());
     }
-    // A submodule also takes the place of a file that the index has.
+    // A submodule also takes the place of a file that the index has, and a file that of one.
     let is_new = |path: &str, to: &TreeFile| {
         let at = index.partition_point(|e| e.path.as_str() < path);
         let known = index.get(at).filter(|e| e.path == path);
-        known.is_none_or(|e| to.mode == 0o160000 && e.mode != 0o160000)
+        known.is_none_or(|e| (to.mode == 0o160000) != (e.mode == 0o160000))
     };
     let all = || changes.iter().flat_map(|list| list.iter());
     let new = all()

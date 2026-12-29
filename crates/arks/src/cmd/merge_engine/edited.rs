@@ -40,15 +40,31 @@ pub(super) fn refuse_edited(
             && moved.contains(e.path.as_str())
             && place.is_ok_and(|m| m.is_dir() || m.is_file())
     };
-    let files = FileRecords::load(repo)?;
+    // A file takes the place of a submodule: only something else above it is in the way.
+    let files: BTreeSet<&str> = ops
+        .iter()
+        .filter_map(|op| match op {
+            WorkOp::Write { path, side, .. } if side.mode != 0o160000 => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    let becomes_file = |e: &IndexEntry| e.mode == 0o160000 && files.contains(e.path.as_str());
+    let is_blocked =
+        |e: &IndexEntry| crate::cmd::replay_room::non_directory_parent(work, &e.path).is_some();
+    let records = FileRecords::load(repo)?;
     let mut list = String::new();
     for e in &crate::util::read_index(repo)?.entries {
-        if e.stage() == 0
-            && changed.contains(&e.path)
-            && !stays(e)
-            && (crate::cmd::marked::is_assumed_and_touched(repo, work, e, files)
-                || touched(repo, work, e, files)?)
-        {
+        if e.stage() != 0 || !changed.contains(&e.path) || stays(e) {
+            continue;
+        }
+        let is_edited = match becomes_file(e) {
+            true => is_blocked(e),
+            false => {
+                crate::cmd::marked::is_assumed_and_touched(repo, work, e, records)
+                    || touched(repo, work, e, records)?
+            }
+        };
+        if is_edited {
             list.push_str(&format!("\t{}\n", e.path));
         }
     }

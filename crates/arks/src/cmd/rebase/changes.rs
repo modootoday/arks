@@ -83,6 +83,11 @@ pub(super) fn local_changes(repo: &Repository) -> CliResult<(bool, bool)> {
         let work = work_tree(repo)?;
         for (path, code) in &d.unstaged {
             let entry = index.entries.iter().find(|e| &e.path == path);
+            // What is in the place of a submodule is no change here (measured, git 2.43.0 and
+            // 2.56.1).
+            if entry.is_some_and(|e| e.mode == 0o160_000) {
+                continue;
+            }
             // `status` compares without the clean filter.
             if *code != 'M' || entry.is_none_or(|e| edited(repo, &work, e).unwrap_or(true)) {
                 unstaged = true;
