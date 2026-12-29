@@ -461,9 +461,10 @@ impl<'a> Lines<'a> {
             let end = at + old.len();
             let is_same = |(i, line): (usize, &Line)| {
                 self.get(at + i).is_some_and(|(there, is_new)| {
-                    // A last line without a line end fits one with a line end.
-                    let is_whole =
-                        !to_end && there.text.strip_suffix(b"\n") == Some(line.text.as_ref());
+                    // The last line without a line end fits one with a line end.
+                    let is_whole = !to_end
+                        && i + 1 == old.len()
+                        && there.text.strip_suffix(b"\n") == Some(line.text.as_ref());
                     !is_new && (there.text == line.text || is_whole)
                 })
             };
@@ -632,6 +633,20 @@ mod tests {
             assert_eq!(apply_hunks(b"1\n", &at(line)).unwrap(), b"1\nx\n");
         }
         assert_eq!(apply_hunks(b"1\n", &at(1)), Err(1));
+    }
+
+    #[test]
+    fn only_the_last_line_fits_without_its_line_end() {
+        let mark = "\\ No newline at end of file\n";
+        let at = |first: &str, last: &str| {
+            let patch = format!("--- a/f\n+++ b/f\n@@ -2,3 +2,3 @@\n 2\n-3\n{first}+x\n 4\n{last}");
+            parse_unified_diff(patch.as_bytes()).unwrap().remove(0)
+        };
+        let old = b"1\n2\n3\n4\n5\n";
+        assert_eq!(apply_hunks(old, &at("", "")).unwrap(), b"1\n2\nx\n4\n5\n");
+        // As in git, the two lines become one.
+        assert_eq!(apply_hunks(old, &at("", mark)).unwrap(), b"1\n2\nx\n45\n");
+        assert_eq!(apply_hunks(old, &at(mark, "")), Err(2));
     }
 
     #[test]
