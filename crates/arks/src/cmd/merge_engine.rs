@@ -20,6 +20,7 @@ pub(crate) use untracked::{
     ignored_in_the_way, in_the_place_of, is_tracked_by_other_case, refused_as, untracked_in_the_way,
 };
 
+use crate::cmd::attr::EolConfig;
 use crate::cmd::merge_driver::{MARKER, merge_content, merge_mode};
 use crate::cmd::merge_helpers::set_exec;
 use crate::cmd::written_file::{entry_of_written, record_written};
@@ -33,6 +34,7 @@ use arks_repo::Repository;
 use arks_store::ObjectStore;
 use plan::plan_trees;
 pub(crate) use renames::Renames;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
@@ -57,6 +59,8 @@ pub(crate) struct MergeResult {
     pub words: BTreeMap<String, Vec<String>>,
     /// The conflicted paths that the base, our side and their side have.
     pub stages: BTreeMap<String, [bool; 3]>,
+    /// Files that are not text, or are marked so: our version stays.
+    pub binary: Vec<String>,
 }
 
 impl MergeResult {
@@ -205,6 +209,7 @@ pub(crate) fn merge_trees_worktree(
     let conflicts = plan.conflicts;
     let auto_merged = plan.auto_merged;
     let words = plan.words;
+    let binary = plan.binary;
     edited::refuse_edited(repo, work, &plan.ops, keep)?;
     untracked::refuse_untracked(repo, work, &plan.ops, keep)?;
     for text in plan.made.into_values() {
@@ -235,6 +240,7 @@ pub(crate) fn merge_trees_worktree(
         }
     }
     let mut fresh = Vec::new();
+    let eol = labels.line_ends.then(|| EolConfig::load(repo.common_dir()));
     for op in deferred {
         match op {
             WorkOp::Merged { path, bytes, mode } => {
@@ -242,30 +248,18 @@ pub(crate) fn merge_trees_worktree(
                 let oid = repo
                     .store_mut()
                     .put(format, &RawObject::new(ObjectKind::Blob, bytes.clone()))?;
-                crate::cmd::switch_tree::ensure_safe_parent_dir(work, &path)?;
-                let abs = work.join(&path);
-                if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
-                    let _ = fs::remove_file(&abs);
-                }
-                fs::write(&abs, bytes)?;
-                set_exec(&abs, mode)?;
+                write_text(repo, work, &path, (mode, &bytes), eol.as_ref())?;
                 fresh.push(entry_of_written(work, &path, oid, mode)?);
             }
             WorkOp::ConflictText { path, bytes, mode } => {
-                crate::cmd::switch_tree::ensure_safe_parent_dir(work, &path)?;
-                let abs = work.join(&path);
-                if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
-                    let _ = fs::remove_file(&abs);
-                }
-                fs::write(&abs, bytes)?;
-                set_exec(&abs, mode)?;
+                write_text(repo, work, &path, (mode, &bytes), eol.as_ref())?;
             }
             WorkOp::Write { path, side, ours } => {
                 if !(keep && ours) {
                     if side.mode == 0o160000 {
                         crate::cmd::switch_tree::clear_moved(work, &path, &side.oid, &before)?;
                     }
-                    write_blob(repo, work, &path, &side)?;
+                    write_blob(repo, work, &path, &side, eol.as_ref())?;
                     if side.mode != 0o160000 {
                         fresh.push(entry_of_written(work, &path, side.oid, side.mode)?);
                     }
@@ -306,6 +300,7 @@ pub(crate) fn merge_trees_worktree(
             auto_merged,
             words,
             stages,
+            binary,
         });
     }
 
@@ -363,6 +358,7 @@ struct MergePlan {
     ops: Vec<WorkOp>,
     auto_merged: Vec<String>,
     words: BTreeMap<String, Vec<String>>,
+    binary: Vec<String>,
     /// Texts that are not in the repository yet.
     made: HashMap<Oid, Vec<u8>>,
 }
@@ -447,6 +443,9 @@ fn merge_path_sides(
             let m = merge_content(repo, path, base.as_deref(), &blob(y)?, &blob(z)?, labels)?;
             if m.merged {
                 plan.auto_merged.push(path.to_string());
+            }
+            if m.binary {
+                plan.binary.push(path.to_string());
             }
             let mode = merge_mode(b.map(|x| x.mode), y.mode, z.mode);
             // Added on both sides with different modes: git records a conflict.
@@ -628,17 +627,23 @@ fn stage_n(path: &str, s: &Side, stage: u16) -> IndexEntry {
     }
 }
 
-/// Write one version of the file at `path`.
+/// Write one version of the file at `path` with the bytes that are stored.
 pub(crate) fn write_version(
     repo: &Repository,
     work: &Path,
     path: &str,
     (mode, oid): (u32, Oid),
 ) -> CliResult<()> {
-    write_blob(repo, work, path, &Side { mode, oid })
+    write_blob(repo, work, path, &Side { mode, oid }, None)
 }
 
-fn write_blob(repo: &Repository, work: &Path, path: &str, s: &Side) -> CliResult<()> {
+fn write_blob(
+    repo: &Repository,
+    work: &Path,
+    path: &str,
+    s: &Side,
+    eol: Option<&EolConfig>,
+) -> CliResult<()> {
     crate::cmd::switch_tree::ensure_safe_parent_dir(work, path)?;
     let abs = work.join(path);
     if s.mode == 0o160000 {
@@ -656,10 +661,29 @@ fn write_blob(repo: &Repository, work: &Path, path: &str, s: &Side) -> CliResult
         let _ = fs::remove_file(&abs);
         crate::cmd::entry_mode::write_link(repo, &abs, &obj.payload)?;
     } else {
-        fs::write(&abs, &obj.payload)?;
-        set_exec(&abs, s.mode)?;
+        write_text(repo, work, path, (s.mode, &obj.payload), eol)?;
     }
     Ok(())
+}
+
+/// Write a file, with `eol` with the line ends of one that is checked out.
+fn write_text(
+    repo: &Repository,
+    work: &Path,
+    path: &str,
+    (mode, bytes): (u32, &[u8]),
+    eol: Option<&EolConfig>,
+) -> CliResult<()> {
+    crate::cmd::switch_tree::ensure_safe_parent_dir(work, path)?;
+    let abs = work.join(path);
+    if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
+        let _ = fs::remove_file(&abs);
+    }
+    let out = eol.map_or(Cow::Borrowed(bytes), |eol| {
+        eol.normalize_checkout(work, repo.common_dir(), path, bytes)
+    });
+    fs::write(&abs, out.as_ref())?;
+    set_exec(&abs, mode)
 }
 
 fn write_conflict_file(
@@ -675,22 +699,11 @@ fn write_conflict_file(
         && kept.mode != 0o160000
     {
         if kept.mode == 0o120000 {
-            return write_blob(repo, work, path, kept);
-        }
-        crate::cmd::switch_tree::ensure_safe_parent_dir(work, path)?;
-        let abs = work.join(path);
-        if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
-            let _ = fs::remove_file(&abs);
+            return write_blob(repo, work, path, kept, None);
         }
         let blob = repo.get_object(&kept.oid)?;
-        let out = crate::cmd::attr::EolConfig::load(repo.common_dir()).normalize_checkout(
-            work,
-            repo.common_dir(),
-            path,
-            &blob.payload,
-        );
-        fs::write(&abs, out.as_ref())?;
-        return set_exec(&abs, kept.mode);
+        let eol = EolConfig::load(repo.common_dir());
+        return write_text(repo, work, path, (kept.mode, &blob.payload), Some(&eol));
     }
     let mut body = String::new();
     body.push_str("<<<<<<< ours\n");
@@ -737,6 +750,8 @@ pub(crate) struct MergeLabels {
     pub renames: Renames,
     /// The number of characters in a conflict marker.
     pub marker: usize,
+    /// The files get the line ends of a checkout.
+    pub line_ends: bool,
 }
 
 /// Side taken for conflicting hunks of a content merge.
@@ -757,6 +772,7 @@ impl Default for MergeLabels {
             theirs: "theirs".into(),
             diff3: false,
             favor: Favor::None,
+            line_ends: false,
             renames: Renames::default(),
             marker: MARKER,
         }

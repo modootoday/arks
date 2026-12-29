@@ -314,6 +314,7 @@ pub fn cmd_remote_curl(args: &[String]) -> CliResult<()> {
     };
     let ftp = url.starts_with("ftp://") || url.starts_with("ftps://");
     let unable = |why: String| CliError::fatal(format!("unable to access '{url}': {why}"));
+    let _name = arks_remote::talk_to_remote(remote);
     let no_ftp = || unable("protocol ftp is not available in arks (no FTP client)".into());
     let mut opts = HelperOptions::default();
     let mut input = std::io::BufReader::new(std::io::stdin());

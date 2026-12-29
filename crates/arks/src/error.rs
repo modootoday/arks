@@ -123,7 +123,18 @@ impl From<arks_remote::RemoteError> for CliError {
             arks_remote::RemoteError::UnsupportedUrl(u) => Self::NotImplemented(format!(
                 "unsupported remote URL (supported: http(s)://, ssh://, git://, user@host:path, local/file://): {u}"
             )),
-            // A failure at which Git dies.
+            e @ arks_remote::RemoteError::NoRefs { .. } => Self::fatal(e.to_string()),
+            e @ arks_remote::RemoteError::NoObject { .. } => {
+                Self::Exit(128, format!("error: {e}\nerror: fetch failed."))
+            }
+            e @ arks_remote::RemoteError::CutShort { .. } => Self::Exit(
+                128,
+                format!(
+                    "error: RPC failed; curl 18 {e}\nfatal: the remote end hung up unexpectedly"
+                ),
+            ),
+            // Failures at which Git dies.
+            e @ arks_remote::RemoteError::NoAnswer => Self::fatal(e.to_string()),
             arks_remote::RemoteError::Msg(m) if m.starts_with("fatal: ") => Self::Exit(128, m),
             other => Self::Msg(other.to_string()),
         }

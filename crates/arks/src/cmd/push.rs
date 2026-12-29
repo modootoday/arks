@@ -150,6 +150,7 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
         eprintln!("Pushing to {url}");
     }
 
+    let _name = arks_remote::talk_to_remote(&remote_name);
     let mut remote_refs = PeerRefs::of(&url)?;
     let local_refs = repo.refs().list_refs("refs/")?;
 
@@ -704,7 +705,14 @@ pub(crate) fn push_network(
                 push_options: push_options.to_vec(),
                 seen: Some(remote_refs.to_vec()),
             },
-        )?;
+        )
+        .map_err(|e| match e {
+            // The server may have moved the refs all the same.
+            arks_remote::RemoteError::CutShort { .. } => {
+                CliError::Msg(format!("RPC failed; curl 18 {e}"))
+            }
+            other => other.into(),
+        })?;
         for (&i, r) in send.iter().zip(report) {
             match r.status {
                 arks_remote::PushRefStatus::Ok => {}

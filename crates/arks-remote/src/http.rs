@@ -18,10 +18,12 @@
 
 use crate::credential::{CredentialSource, resolve_authorization};
 use crate::error::RemoteError;
+use crate::of_remote::Proxies;
+use crate::plain_http::{exchange_cleartext, unknown_kind};
 use crate::transport::{HttpRequest, HttpResponse, Transport};
 use crate::url::prepare_url_with_source;
-use std::io::{IoSlice, Read, Write};
-use std::net::TcpStream;
+use arks_net::proxy::{Proxy, ProxyKind};
+use std::io::Read;
 use std::time::Duration;
 
 pub struct UreqTransport {
@@ -29,6 +31,7 @@ pub struct UreqTransport {
     agent: Option<ureq::Agent>,
     source: CredentialSource,
     discovered: bool,
+    proxies: Proxies,
 }
 
 impl UreqTransport {
@@ -48,6 +51,7 @@ impl UreqTransport {
             agent: None,
             source,
             discovered,
+            proxies: Proxies::new(),
         }
     }
 
@@ -61,7 +65,11 @@ impl UreqTransport {
 
     /// Built on first `https://` exchange with the shared CA + proxy policy
     /// ([[sot:root/cloud-agent-dropin]] §T).
-    fn https_agent(&mut self, url: &str) -> Result<&ureq::Agent, RemoteError> {
+    fn https_agent(
+        &mut self,
+        url: &str,
+        proxy: Option<&Proxy>,
+    ) -> Result<&ureq::Agent, RemoteError> {
         if self.agent.is_none() {
             let base = ureq::AgentBuilder::new()
                 .redirects(0)
@@ -69,7 +77,13 @@ impl UreqTransport {
                 .timeout_read(Duration::from_secs(120))
                 .timeout_write(Duration::from_secs(120))
                 .user_agent("arks/0.0.0");
-            let builder = arks_net::HttpsPolicy::from_environment()
+            let mut policy = arks_net::HttpsPolicy::from_environment();
+            if let Some(proxy) = proxy.filter(|p| p.kind != ProxyKind::Http) {
+                return Err(unknown_kind(proxy, "https"));
+            }
+            policy.proxy = proxy.map(Proxy::address);
+            policy.no_proxy.clear();
+            let builder = policy
                 .apply(base, arks_net::url_host(url))
                 .map_err(RemoteError::Http)?;
             self.agent = Some(builder.build());
@@ -92,12 +106,12 @@ impl Transport for UreqTransport {
         if !self.discovered && !url_has_userinfo(&request.url) {
             match self.exchange_once(request, &request.url, None) {
                 Ok(response) => return Ok(response),
-                Err(RemoteError::Http(msg)) if msg.starts_with("HTTP 401") => {
+                Err(asks) if asks.status() == Some(401) => {
                     self.ensure_discovered();
                     let prepared = prepare_url_with_source(&request.url, &self.source)?;
                     let auth = resolve_authorization(&request.url, &self.source)?;
                     if auth.is_none() {
-                        return Err(RemoteError::Http(msg));
+                        return Err(asks);
                     }
                     return self.exchange_once(request, &prepared.url, auth.as_deref());
                 }
@@ -107,13 +121,11 @@ impl Transport for UreqTransport {
         let prepared = prepare_url_with_source(&request.url, &self.source)?;
         match self.exchange_once(request, &prepared.url, prepared.authorization.as_deref()) {
             Ok(response) => Ok(response),
-            Err(RemoteError::Http(msg))
-                if msg.starts_with("HTTP 401") && prepared.authorization.is_none() =>
-            {
+            Err(asks) if asks.status() == Some(401) && prepared.authorization.is_none() => {
                 self.ensure_discovered();
                 let auth = resolve_authorization(&request.url, &self.source)?;
                 if auth.is_none() {
-                    return Err(RemoteError::Http(msg));
+                    return Err(asks);
                 }
                 self.exchange_once(request, &prepared.url, auth.as_deref())
             }
@@ -144,10 +156,18 @@ impl UreqTransport {
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
         let effective_auth = if extra_has_auth { None } else { authorization };
+        let proxy = self.proxies.of(url)?;
         if url.starts_with("http://") {
-            return exchange_cleartext(request, url, effective_auth, &extra_headers);
+            let Some(proxy) = proxy else {
+                return exchange_cleartext(request, url, None, effective_auth, &extra_headers);
+            };
+            return self.proxies.exchange(&proxy, |login| {
+                let login = login.map(|l| ("Proxy-Authorization".to_string(), l));
+                let headers: Vec<_> = extra_headers.iter().cloned().chain(login).collect();
+                exchange_cleartext(request, url, Some(&proxy), effective_auth, &headers)
+            });
         }
-        let agent = self.https_agent(url)?;
+        let agent = self.https_agent(url, proxy.as_ref())?;
         // Any method: a push to a WebDAV server also needs `LOCK`, `MKCOL` and others.
         let mut call = agent.request(&request.method, url);
         for (name, value) in &request.headers {
@@ -168,325 +188,13 @@ impl UreqTransport {
         match result {
             Ok(response) => read_ureq_response(response),
             Err(ureq::Error::Status(code, response)) => {
-                let mut snippet = String::new();
-                let _ = response
-                    .into_reader()
-                    .take(512)
-                    .read_to_string(&mut snippet);
-                Err(RemoteError::Http(format!("HTTP {code}: {snippet}")))
+                let mut text = String::new();
+                let _ = response.into_reader().take(512).read_to_string(&mut text);
+                Err(RemoteError::Status { code, text })
             }
             Err(err) => Err(RemoteError::Http(err.to_string())),
         }
     }
-}
-
-/// One TCP connect per request — CGI peers close after each response.
-fn exchange_cleartext(
-    request: &HttpRequest,
-    url: &str,
-    authorization: Option<&str>,
-    extra_headers: &[(String, String)],
-) -> Result<HttpResponse, RemoteError> {
-    let (host, port, path_query) = split_http_url(url)?;
-    let mut stream = loop {
-        match TcpStream::connect((host.as_str(), port)) {
-            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            res => {
-                break res.map_err(|e| RemoteError::Http(format!("connect {host}:{port}: {e}")))?;
-            }
-        }
-    };
-    stream
-        .set_nodelay(true)
-        .map_err(|e| RemoteError::Http(e.to_string()))?;
-    tune_cleartext_socket(&stream);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
-    write_http_request(
-        &mut stream,
-        request,
-        &path_query,
-        &host,
-        port,
-        authorization,
-        extra_headers,
-    )?;
-    read_http_response(&mut stream)
-}
-
-/// Loopback CGI (Linux clean-room): larger RCVBUF absorbs upload-pack in fewer
-/// reads; QUICKACK cuts delayed-ACK stalls on info/refs → upload-pack RTs.
-#[cfg(target_os = "linux")]
-#[allow(unsafe_code)] // setsockopt for SOL_SOCKET / TCP_QUICKACK only.
-fn tune_cleartext_socket(stream: &TcpStream) {
-    use std::os::fd::AsRawFd;
-    let fd = stream.as_raw_fd();
-    let buf: libc::c_int = 512 * 1024;
-    let on: libc::c_int = 1;
-    unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_RCVBUF,
-            (&buf as *const libc::c_int).cast(),
-            std::mem::size_of_val(&buf) as libc::socklen_t,
-        );
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_SNDBUF,
-            (&buf as *const libc::c_int).cast(),
-            std::mem::size_of_val(&buf) as libc::socklen_t,
-        );
-        libc::setsockopt(
-            fd,
-            libc::IPPROTO_TCP,
-            libc::TCP_QUICKACK,
-            (&on as *const libc::c_int).cast(),
-            std::mem::size_of_val(&on) as libc::socklen_t,
-        );
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn tune_cleartext_socket(_stream: &TcpStream) {}
-
-fn split_http_url(url: &str) -> Result<(String, u16, String), RemoteError> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| RemoteError::Http(format!("not http:// URL: {url}")))?;
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    if authority.is_empty() {
-        return Err(RemoteError::Http(format!("missing host in {url}")));
-    }
-    let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
-        if h.contains(':') {
-            return Err(RemoteError::Http(format!("unsupported host in {url}")));
-        }
-        let port: u16 = p
-            .parse()
-            .map_err(|_| RemoteError::Http(format!("invalid port in {url}")))?;
-        (h.to_string(), port)
-    } else {
-        (authority.to_string(), 80)
-    };
-    let path_query = if path.is_empty() {
-        "/".to_string()
-    } else {
-        path.to_string()
-    };
-    Ok((host, port, path_query))
-}
-
-fn write_http_request(
-    stream: &mut TcpStream,
-    request: &HttpRequest,
-    path_query: &str,
-    host: &str,
-    port: u16,
-    authorization: Option<&str>,
-    extra_headers: &[(String, String)],
-) -> Result<(), RemoteError> {
-    // Headers only — do not copy the POST body into the header buffer.
-    let mut hdr = Vec::with_capacity(256);
-    hdr.extend_from_slice(request.method.as_bytes());
-    hdr.push(b' ');
-    hdr.extend_from_slice(path_query.as_bytes());
-    hdr.extend_from_slice(b" HTTP/1.1\r\nHost: ");
-    hdr.extend_from_slice(host.as_bytes());
-    if port != 80 {
-        hdr.push(b':');
-        let mut port_buf = [0u8; 5];
-        hdr.extend_from_slice(write_decimal_u16(port, &mut port_buf));
-    }
-    // Explicit close: matches git http-backend CGI; avoids half-closed reuse.
-    hdr.extend_from_slice(b"\r\nUser-Agent: arks/0.0.0\r\nConnection: close\r\n");
-    for (name, value) in &request.headers {
-        hdr.extend_from_slice(name.as_bytes());
-        hdr.extend_from_slice(b": ");
-        hdr.extend_from_slice(value.as_bytes());
-        hdr.extend_from_slice(b"\r\n");
-    }
-    for (name, value) in extra_headers {
-        hdr.extend_from_slice(name.as_bytes());
-        hdr.extend_from_slice(b": ");
-        hdr.extend_from_slice(value.as_bytes());
-        hdr.extend_from_slice(b"\r\n");
-    }
-    if let Some(auth) = authorization {
-        hdr.extend_from_slice(b"Authorization: ");
-        hdr.extend_from_slice(auth.as_bytes());
-        hdr.extend_from_slice(b"\r\n");
-    }
-    if request.method == "POST" || !request.body.is_empty() {
-        hdr.extend_from_slice(b"Content-Length: ");
-        let mut len_buf = [0u8; 20];
-        hdr.extend_from_slice(write_decimal_usize(request.body.len(), &mut len_buf));
-        hdr.extend_from_slice(b"\r\n");
-    }
-    hdr.extend_from_slice(b"\r\n");
-    if request.body.is_empty() {
-        stream
-            .write_all(&hdr)
-            .map_err(|e| RemoteError::Http(e.to_string()))?;
-        return Ok(());
-    }
-    // One syscall for headers+POST body when the kernel accepts both (loopback).
-    let bufs = [IoSlice::new(&hdr), IoSlice::new(&request.body)];
-    match write_vectored_retry_eintr(stream, &bufs) {
-        Ok(n) if n == hdr.len() + request.body.len() => Ok(()),
-        Ok(n) if n >= hdr.len() => stream
-            .write_all(&request.body[n - hdr.len()..])
-            .map_err(|e| RemoteError::Http(e.to_string())),
-        Ok(n) => {
-            stream
-                .write_all(&hdr[n..])
-                .map_err(|e| RemoteError::Http(e.to_string()))?;
-            stream
-                .write_all(&request.body)
-                .map_err(|e| RemoteError::Http(e.to_string()))
-        }
-        Err(e) => Err(RemoteError::Http(e.to_string())),
-    }
-}
-
-fn read_retry_eintr<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
-    loop {
-        match reader.read(buf) {
-            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            other => return other,
-        }
-    }
-}
-
-fn write_vectored_retry_eintr<W: Write>(
-    writer: &mut W,
-    bufs: &[IoSlice<'_>],
-) -> std::io::Result<usize> {
-    loop {
-        match writer.write_vectored(bufs) {
-            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            other => return other,
-        }
-    }
-}
-
-fn write_decimal_u16(mut n: u16, buf: &mut [u8; 5]) -> &[u8] {
-    if n == 0 {
-        buf[4] = b'0';
-        return &buf[4..];
-    }
-    let mut i = 5;
-    while n > 0 {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-    }
-    &buf[i..]
-}
-
-fn write_decimal_usize(mut n: usize, buf: &mut [u8; 20]) -> &[u8] {
-    if n == 0 {
-        buf[19] = b'0';
-        return &buf[19..];
-    }
-    let mut i = 20;
-    while n > 0 {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-    }
-    &buf[i..]
-}
-
-fn read_http_response<R: Read>(stream: &mut R) -> Result<HttpResponse, RemoteError> {
-    // Headers: 8KiB stack (info/refs stays cheap). Large Content-Length bodies
-    // (upload-pack PACK) switch to one 64KiB heap scratch — fewer syscalls
-    // without zero-taxing the small advertisement round-trip.
-    let mut tmp = [0u8; 8192];
-    let mut buf = Vec::with_capacity(8192);
-    let header_end;
-    loop {
-        let n = read_retry_eintr(stream, &mut tmp).map_err(|e| RemoteError::Http(e.to_string()))?;
-        if n == 0 {
-            return Err(RemoteError::Http("cleartext EOF before headers".into()));
-        }
-        buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = find_header_end(&buf) {
-            header_end = pos;
-            break;
-        }
-        if buf.len() > 1024 * 1024 {
-            return Err(RemoteError::Http("cleartext headers too large".into()));
-        }
-    }
-    let (status, content_length, content_type, lock_token) =
-        parse_cleartext_headers(&buf[..header_end])?;
-    // Build the body Vec directly — Vec::split_off allocates+copies the whole
-    // upload-pack PACK (multi-MB on J-CLONE-LOCAL).
-    let body = if let Some(len) = content_length {
-        let mut body = Vec::with_capacity(len);
-        let already = &buf[header_end..];
-        let take = already.len().min(len);
-        body.extend_from_slice(&already[..take]);
-        if len > 16 * 1024 {
-            let mut big = vec![0u8; 64 * 1024];
-            while body.len() < len {
-                let n = read_retry_eintr(stream, &mut big)
-                    .map_err(|e| RemoteError::Http(e.to_string()))?;
-                if n == 0 {
-                    break;
-                }
-                let room = len - body.len();
-                body.extend_from_slice(&big[..n.min(room)]);
-            }
-        } else {
-            while body.len() < len {
-                let n = read_retry_eintr(stream, &mut tmp)
-                    .map_err(|e| RemoteError::Http(e.to_string()))?;
-                if n == 0 {
-                    break;
-                }
-                let room = len - body.len();
-                body.extend_from_slice(&tmp[..n.min(room)]);
-            }
-        }
-        body.truncate(len);
-        body
-    } else {
-        let mut body = buf.split_off(header_end);
-        loop {
-            let n =
-                read_retry_eintr(stream, &mut tmp).map_err(|e| RemoteError::Http(e.to_string()))?;
-            if n == 0 {
-                break;
-            }
-            body.extend_from_slice(&tmp[..n]);
-        }
-        body
-    };
-    if !(200..300).contains(&status) {
-        let snippet = String::from_utf8_lossy(&body[..body.len().min(512)]);
-        return Err(RemoteError::Http(format!("HTTP {status}: {snippet}")));
-    }
-    let mut headers = Vec::new();
-    if let Some(len) = content_length {
-        headers.push(("content-length".into(), len.to_string()));
-    }
-    if let Some(ct) = content_type {
-        headers.push(("content-type".into(), ct));
-    }
-    if let Some(tok) = lock_token {
-        headers.push(("lock-token".into(), tok));
-    }
-    Ok(HttpResponse {
-        status,
-        headers,
-        body,
-    })
 }
 
 /// Plain HTTP(S) GET for claimed client helpers (e.g. `--bundle-uri` download).
@@ -498,43 +206,6 @@ pub fn http_get(url: &str) -> Result<HttpResponse, RemoteError> {
         headers: Vec::new(),
         body: Vec::new(),
     })
-}
-
-type CleartextHeaders = (u16, Option<usize>, Option<String>, Option<String>);
-
-fn parse_cleartext_headers(header_bytes: &[u8]) -> Result<CleartextHeaders, RemoteError> {
-    let header_text = String::from_utf8_lossy(header_bytes);
-    let mut lines = header_text.split("\r\n");
-    let status_line = lines.next().unwrap_or("");
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    let mut content_length = None;
-    let mut content_type = None;
-    let mut lock_token = None;
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        let (name, value) = match line.split_once(':') {
-            Some(pair) => pair,
-            None => continue,
-        };
-        if name.eq_ignore_ascii_case("content-length") {
-            content_length = value.trim().parse().ok();
-        } else if name.eq_ignore_ascii_case("content-type") {
-            content_type = Some(value.trim().to_string());
-        } else if name.eq_ignore_ascii_case("lock-token") {
-            lock_token = Some(value.trim().to_string());
-        }
-    }
-    Ok((status, content_length, content_type, lock_token))
-}
-
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
 fn read_ureq_response(response: ureq::Response) -> Result<HttpResponse, RemoteError> {
@@ -559,89 +230,4 @@ fn read_ureq_response(response: ureq::Response) -> Result<HttpResponse, RemoteEr
         headers,
         body,
     })
-}
-
-#[cfg(test)]
-mod eintr_tests {
-    use super::*;
-    use std::io::{Error, ErrorKind};
-
-    struct FlakyReader<'a> {
-        chunks: Vec<&'a [u8]>,
-        idx: usize,
-        interrupt_next: bool,
-    }
-
-    impl Read for FlakyReader<'_> {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            if self.interrupt_next {
-                self.interrupt_next = false;
-                return Err(Error::new(ErrorKind::Interrupted, "EINTR"));
-            }
-            if self.idx >= self.chunks.len() {
-                return Ok(0);
-            }
-            self.interrupt_next = true;
-            let src = self.chunks[self.idx];
-            self.idx += 1;
-            let n = src.len().min(buf.len());
-            buf[..n].copy_from_slice(&src[..n]);
-            Ok(n)
-        }
-    }
-
-    struct FlakyWriter {
-        interrupts_left: usize,
-        written: Vec<u8>,
-    }
-
-    impl Write for FlakyWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.written.extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
-            if self.interrupts_left > 0 {
-                self.interrupts_left -= 1;
-                return Err(Error::new(ErrorKind::Interrupted, "EINTR"));
-            }
-            let mut total = 0;
-            for b in bufs {
-                self.written.extend_from_slice(b);
-                total += b.len();
-            }
-            Ok(total)
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn cleartext_http_read_and_write_vectored_retry_on_eintr() {
-        let mut reader = FlakyReader {
-            chunks: vec![
-                b"HTTP/1.1 200 OK\r\nContent-Length: ",
-                b"5\r\nContent-Type: text/plain\r\n\r\n",
-                b"he",
-                b"llo",
-            ],
-            idx: 0,
-            interrupt_next: true,
-        };
-        let resp = read_http_response(&mut reader).expect("must recover from EINTR");
-        assert_eq!(resp.status, 200);
-        assert_eq!(resp.body, b"hello");
-
-        let mut writer = FlakyWriter {
-            interrupts_left: 2,
-            written: Vec::new(),
-        };
-        let bufs = [IoSlice::new(b"HDR\r\n\r\n"), IoSlice::new(b"BODY")];
-        let n = write_vectored_retry_eintr(&mut writer, &bufs).expect("retry write_vectored");
-        assert_eq!(n, 11);
-        assert_eq!(writer.written, b"HDR\r\n\r\nBODY");
-    }
 }

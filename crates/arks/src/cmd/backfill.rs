@@ -44,12 +44,13 @@ pub fn cmd_backfill(args: &[String]) -> CliResult<()> {
     let sparse = p
         .flag("sparse")
         .unwrap_or_else(|| cfg.get("core.sparseCheckout").as_deref() == Some("true"));
-    let Some(url) = promisor_url(&cfg) else {
+    let Some((name, url)) = promisor(&cfg) else {
         return Ok(());
     };
     let cone = if sparse { sparse_dirs(&repo) } else { None };
     let head = repo.head_oid()?;
     let commits = arks_repo::ancestor_set(&repo, head)?;
+    let _name = arks_remote::talk_to_remote(&name);
     // Each round can reveal more (missing trees hide their entries).
     for _ in 0..64 {
         let mut missing = Vec::new();
@@ -77,12 +78,12 @@ pub fn cmd_backfill(args: &[String]) -> CliResult<()> {
 /// Whether a file may be missing here and be with the other side.
 pub(crate) fn is_partial_clone(repo: &arks_repo::Repository) -> bool {
     let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
-    cfg.get("extensions.partialClone").is_some() || promisor_url(&cfg).is_some()
+    cfg.get("extensions.partialClone").is_some() || promisor(&cfg).is_some()
 }
 
 /// URL of the promisor remote (`extensions.partialClone`, else the first
 /// remote with `remote.<name>.promisor = true`).
-fn promisor_url(cfg: &arks_config::ConfigSet) -> Option<String> {
+fn promisor(cfg: &arks_config::ConfigSet) -> Option<(String, String)> {
     let name = cfg.get("extensions.partialClone").or_else(|| {
         cfg.entries()
             .iter()
@@ -97,7 +98,8 @@ fn promisor_url(cfg: &arks_config::ConfigSet) -> Option<String> {
             .map(|e| e.key["remote.".len()..e.key.len() - ".promisor".len()].to_string())
             .next()
     })?;
-    cfg.get(&format!("remote.{name}.url"))
+    let url = cfg.get(&format!("remote.{name}.url"))?;
+    Some((name, url))
 }
 
 /// Directories of a cone-mode sparse-checkout definition (`None` = all paths).
