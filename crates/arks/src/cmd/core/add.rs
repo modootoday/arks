@@ -56,6 +56,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     let verbose = p.on("verbose") || dry_run;
     let force = p.on("force");
     let intent = p.on("intent-to-add");
+    let sparse = p.on("sparse");
     let ignore_missing = p.on("ignore-missing");
     if ignore_missing && !dry_run {
         return Err(CliError::fatal(
@@ -135,7 +136,26 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     let _lock = crate::index_lock::hold(&repo)?;
     let records = crate::cmd::file_record::FileRecords::load(&repo)?;
     let mut index = read_index(&repo)?;
-    let mut outside = Outside::of(&repo, p.on("sparse"));
+
+    // Globs and pathspec magic are resolved to the literal paths they select
+    // (#1014, #1017); everything below works on literal paths.
+    let resolved =
+        super::add_pathspec::resolve(&work, &index.entries, &positional, !force, ignore_missing)?;
+    let mut specs = Vec::with_capacity(positional.len());
+    let positional: Vec<&String> = match &resolved {
+        Some(resolved) if resolved.paths.is_empty() => return Ok(()),
+        Some(resolved) => {
+            specs.extend(resolved.named(&positional));
+            resolved.paths.iter().collect()
+        }
+        None => {
+            for spec in &positional {
+                specs.push(named(spec, pathspec_rel(&work, spec)?));
+            }
+            positional
+        }
+    };
+    let mut outside = Outside::of(&repo, sparse);
     let mut tracked_idxs: Vec<usize> = Vec::new();
     let mut new_paths: Vec<String> = Vec::new();
     let mut select_all_tracked = false;
@@ -309,10 +329,6 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         return Err(ignored(&ignored_named));
     }
 
-    let mut specs = Vec::with_capacity(positional.len());
-    for spec in &positional {
-        specs.push(named(spec, pathspec_rel(&work, spec)?));
-    }
     outside.leave_out(&index.entries, &specs, &mut tracked_idxs, &mut new_paths);
     let mut repositories = {
         let warn = p.flag("warn-embedded-repo") != Some(false);
@@ -337,7 +353,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     if !tracked_idxs.is_empty() {
         let entries = &index.entries;
         let workers = parallel_workers(tracked_idxs.len());
-        let present = p.on("sparse") || crate::cmd::marked::are_present_files_looked_at(&repo);
+        let present = sparse || crate::cmd::marked::are_present_files_looked_at(&repo);
         let classify_slice = |slice: &[usize]| -> (Vec<String>, Vec<String>) {
             let mut local_dirty = Vec::new();
             let mut local_removals = Vec::new();

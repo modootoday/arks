@@ -119,8 +119,11 @@ fn an_add_outside() {
         "$P add -A 2>&1",
         "$P add -u 2>&1",
         "$P add out/n in 2>&1",
+        "$P add 'out/*' 2>&1",
+        "$P add 'out/f*' 2>&1",
         "$P add out/f 2>&1",
         "rm -r out; $P add out 2>&1",
+        "$P add ':!in' 2>&1",
         "$P add --sparse . 2>&1",
         "$P -c advice.updateSparsePath=false add out/n 2>&1",
     ];
