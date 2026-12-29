@@ -398,6 +398,7 @@ pub(crate) fn two_way_switch(
     };
     // Nothing is written outside of the sparse patterns, whatever stands there.
     let mut inserts = enter_outside(repo, work, [&mut updates, &mut gitlinks], &index.entries)?;
+    index_matches_to &= !leave_to_staged(work, [&mut updates, &mut gitlinks], &index.entries);
     let entered: Vec<String> = inserts.iter().map(|e| format!("M\t{}", e.path)).collect();
     let gone: std::collections::HashSet<&str> = updates
         .iter()
@@ -599,8 +600,38 @@ fn enter_outside(
     Ok(outside.into_values().collect())
 }
 
+/// Take the new submodules out of `changes`, and the new files where nothing stands, that have
+/// staged files below them: these stay, and the new ones get no entry (measured, git 2.43.0 and
+/// 2.56.1; not with [`enter_over_staged`]). Whether there were any.
+fn leave_to_staged(
+    work: &Path,
+    mut changes: [&mut Vec<(String, Option<TreeFile>)>; 2],
+    index: &[IndexEntry],
+) -> bool {
+    let gone = changes.iter().flat_map(|list| list.iter());
+    let gone = gone.filter(|(_, to)| to.is_none());
+    let gone: HashSet<String> = gone.map(|(p, _)| p.clone()).collect();
+    let mut any = false;
+    for list in &mut changes {
+        list.retain(|(p, to)| {
+            let is_staged_below = to.is_some_and(|f| {
+                let is_free = || fs::symlink_metadata(work.join(p)).is_err();
+                has_entries_below(index, p, |q| !gone.contains(q))
+                    && (f.mode == 0o160000 || is_free())
+            });
+            any |= is_staged_below;
+            !is_staged_below
+        });
+    }
+    any
+}
+
 /// Whether the index has an entry below `path` that `stays`.
-fn has_entries_below(index: &[IndexEntry], path: &str, stays: impl Fn(&str) -> bool) -> bool {
+pub(crate) fn has_entries_below(
+    index: &[IndexEntry],
+    path: &str,
+    stays: impl Fn(&str) -> bool,
+) -> bool {
     let dir = format!("{path}/");
     let next = index.partition_point(|e| e.path < dir);
     let mut below = index[next..]
@@ -609,18 +640,20 @@ fn has_entries_below(index: &[IndexEntry], path: &str, stays: impl Fn(&str) -> b
     below.any(|e| stays(&e.path))
 }
 
-/// After `reset --keep` to `to`: a file outside of the sparse patterns gets its entry also where
-/// others were staged below it, and those go (measured, git 2.43.0 and 2.56.1).
+/// After `reset --keep` to `to`: a file or submodule gets its entry also where others were staged
+/// below it, and those go. Nothing is written (measured, git 2.43.0 and 2.56.1).
 pub(crate) fn enter_over_staged(repo: &Repository, work: &Path, to: &Oid) -> CliResult<()> {
-    if !crate::cmd::sparse_checkout::is_sparse(repo) {
-        return Ok(());
-    }
     let mut index = read_index(repo)?;
     let mut over = commit_files(repo, to)?;
     over.retain(|path, _| has_entries_below(&index.entries, path, |_| true));
-    let entries = crate::cmd::marked::new_outside(repo, work, std::iter::empty(), &over)?;
-    if entries.is_empty() {
+    if over.is_empty() {
         return Ok(());
+    }
+    let mut entries = crate::cmd::marked::new_outside(repo, work, std::iter::empty(), &over)?;
+    over.retain(|path, _| !entries.contains_key(path));
+    for (path, file) in over {
+        let entry = crate::cmd::working_tree::index_entry_for(repo, &path, file.oid, file.mode)?;
+        entries.insert(path, entry);
     }
     let is_below = |path: &str| {
         path.match_indices('/')
