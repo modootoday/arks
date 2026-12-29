@@ -4,7 +4,7 @@
 //! Git behaviour: git 2.43.0 and 2.56.1 with the same steps.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
@@ -223,7 +223,13 @@ fn answer(client: TcpStream, server: &str, files: &Path, fault: Option<Fault>) -
     }
     out.push_str("Connection: close\r\n\r\n");
     to.write_all(out.as_bytes()).ok()?;
-    to.write_all(&content[..sent]).ok()
+    to.write_all(&content[..sent]).ok()?;
+    // End the answer, then wait for the client: on Windows a socket that is closed at once can
+    // reset the connection, and the client reads that in the place of the end.
+    to.shutdown(Shutdown::Write).ok()?;
+    to.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    let _ = from.read_to_end(&mut Vec::new());
+    Some(())
 }
 
 const POST_FAILED: &str =
