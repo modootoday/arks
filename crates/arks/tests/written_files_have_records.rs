@@ -1,0 +1,106 @@
+//! The index entry of a file that a command writes has the size, the times and the number of the
+//! file: stock git compares them all, and `reset --keep` refuses a file that does not fit.
+//! Cite: <https://git-scm.com/docs/gitformat-index>, <https://git-scm.com/docs/git-reset>.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use tempfile::TempDir;
+
+const ARKS: &str = env!("CARGO_BIN_EXE_arks");
+
+fn output(program: &str, dir: &Path, args: &[&str]) -> Output {
+    let mut command = Command::new(program);
+    for role in ["AUTHOR", "COMMITTER"] {
+        command.env(format!("GIT_{role}_NAME"), "A");
+        command.env(format!("GIT_{role}_EMAIL"), "a@example.com");
+    }
+    command
+        .args(args)
+        .current_dir(dir)
+        .env("ARKS_PERSONALITY", "git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", dir.join("no-config"))
+        .env("GIT_EDITOR", "true")
+        .output()
+        .unwrap()
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = output("git", dir, args);
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// `main` changes `c` and `d/k` in its last commit, `side` changes `c` in another line, and is in
+/// `../mail` too. `clash` changes the line that `main` changes.
+fn repo(outer: &Path) -> PathBuf {
+    let dir = outer.join("r");
+    fs::create_dir_all(&dir).unwrap();
+    git(&dir, &["init", "-q", "-b", "main"]);
+    git(&dir, &["config", "maintenance.auto", "false"]);
+    let put = |name: &str, text: &str| fs::write(dir.join(name), text).unwrap();
+    let commit = || {
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "c"]);
+    };
+    let text = |first: &str, last: &str| format!("{first}\n2\n3\n4\n5\n6\n7\n8\n{last}\n");
+    fs::create_dir(dir.join("d")).unwrap();
+    put("c", &text("1", "9"));
+    put("d/k", "one\n");
+    put("same", "same\n");
+    commit();
+    git(&dir, &["checkout", "-q", "-b", "side"]);
+    put("c", &text("1", "side"));
+    commit();
+    let mail = git(&dir, &["format-patch", "--stdout", "-1"]);
+    fs::write(outer.join("mail"), mail).unwrap();
+    git(&dir, &["checkout", "-q", "-b", "clash", "main"]);
+    put("c", &text("clash", "9"));
+    commit();
+    git(&dir, &["checkout", "-q", "main"]);
+    put("c", &text("main", "9"));
+    put("d/k", "two\n");
+    commit();
+    dir
+}
+
+#[test]
+fn stock_git_takes_a_written_file_as_unchanged() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let outer = TempDir::new().unwrap();
+    // What comes before, and the command.
+    let rows: [(&str, &[&str]); 6] = [
+        ("", &["reset", "-q", "--hard", "HEAD"]),
+        ("edit", &["stash", "-q"]),
+        ("", &["am", "-q", "../mail"]),
+        ("", &["am", "-q", "-3", "../mail"]),
+        ("rebase", &["rebase", "--abort"]),
+        ("clone", &["clone", "-q", ".", "../copy"]),
+    ];
+    for (i, (before, args)) in rows.iter().enumerate() {
+        let [expected, got] = [("git", "g"), (ARKS, "a")].map(|(program, name)| {
+            let outer = outer.path().join(format!("{name}{i}"));
+            let mut dir = repo(&outer);
+            if *before == "edit" {
+                fs::write(dir.join("c"), "edit\n").unwrap();
+            } else if *before == "rebase" {
+                let stopped = output("git", &dir, &["rebase", "clash"]);
+                assert_eq!(stopped.status.code(), Some(1));
+            }
+            let out = output(program, &dir, args);
+            assert!(out.status.success(), "{program} {args:?}: {out:?}");
+            if *before == "clone" {
+                dir = outer.join("copy");
+            }
+            let named = git(&dir, &["diff-files", "--name-only"]);
+            let keep = output("git", &dir, &["reset", "-q", "--keep", "HEAD^"]);
+            let status = git(&dir, &["status", "--porcelain"]);
+            (named, keep.status.code(), status)
+        });
+        assert_eq!(got, expected, "{args:?}");
+        assert_eq!(got, (String::new(), Some(0), String::new()), "{args:?}");
+    }
+}
