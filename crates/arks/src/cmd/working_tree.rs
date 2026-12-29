@@ -367,7 +367,9 @@ fn reset_tree_paths(
         if !target_files.contains_key(p) {
             if links.contains(p) {
                 let needed = crate::cmd::submodule_state::any_below(p, written());
-                crate::cmd::submodule_state::remove_gitlink_dir(work, p, needed);
+                if crate::cmd::submodule_state::remove_gitlink_dir(work, p, needed) {
+                    start_directory::remove_empty_parents(work, &work.join(p));
+                }
                 continue;
             }
             let abs = work.join(p);
