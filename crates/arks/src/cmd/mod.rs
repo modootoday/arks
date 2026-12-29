@@ -195,6 +195,7 @@ pub mod subtree;
 pub mod switch_tree;
 pub mod tag;
 pub mod trailers;
+mod unchanged;
 pub mod unified_diff;
 pub(crate) mod unmerged_paths;
 mod unreadable_refs;
