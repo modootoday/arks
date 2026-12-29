@@ -8,18 +8,23 @@
 //! The `resolve`, `recursive`, `ort` and `subtree` strategies refuse more
 //! than one head (`Merge with strategy <s> failed.`, exit 2).
 
+use crate::cmd::attr::EolConfig;
 use crate::cmd::commit_cleanup;
 use crate::cmd::hook_points;
-use crate::cmd::merge_helpers::trivial_merge;
+use crate::cmd::merge_helpers::{checkout_side, entry_for, tree_sides};
 use crate::cmd::merge_message::{MessageRules, leave_open, message_of_merge};
 use crate::cmd::merge_options::{Ff, cannot_fast_forward};
 use crate::cmd::merge_strategies::{OctopusRemote, index_tree, octopus, tree_of};
 use crate::cmd::merge_tree::commit_to_merge;
 use crate::cmd::shared::is_ancestor;
 use crate::cmd::squash_message;
+use crate::cmd::start_directory::remove_empty_parents;
+use crate::cmd::switch_tree::verify_no_symlink_ancestors;
 use crate::cmd::trailers::Cleanup;
+use crate::cmd::written_file::entry_of_written;
 use crate::error::{CliError, CliResult};
-use crate::util::open_repo;
+use crate::util::{open_repo, read_index, work_tree, write_index};
+use arks_index::{IndexEntry, sort_entries};
 use arks_object::{Commit, ObjectKind, RawObject};
 use arks_oid::Oid;
 use arks_refs::RefTarget;
@@ -276,10 +281,8 @@ fn merged_tree(
                     return Err(CliError::silent(1));
                 }
                 _ => {
-                    if let Some(merged) = outcome.refused_at {
-                        // As git: what the heads before that one have brought goes back.
-                        let before = tree_of(repo, head)?;
-                        trivial_merge(repo, &merged, &merged, &before)?;
+                    if outcome.left_in_between {
+                        back_to_head(repo, head)?;
                         for file in deleted {
                             let _ = std::fs::remove_file(file);
                         }
@@ -308,10 +311,44 @@ fn merged_tree(
     }
 }
 
+/// Put back what the heads have changed so far, in the index and in the work tree. An entry that is
+/// as in `head` stays, and so does its file with an edit.
+fn back_to_head(repo: &Repository, head: &Oid) -> CliResult<()> {
+    let mut before = tree_sides(repo, &tree_of(repo, head)?)?;
+    let work = work_tree(repo)?;
+    let line_ends = EolConfig::load(repo.common_dir());
+    let _lock = crate::index_lock::hold(repo)?;
+    let mut index = read_index(repo)?;
+    let unchanged = |entry: &IndexEntry| {
+        let side = before.get(&entry.path);
+        entry.stage() == 0 && side.is_some_and(|s| (s.mode, s.oid) == (entry.mode, entry.oid))
+    };
+    let is_below = |path: &str| verify_no_symlink_ancestors(&work, path).is_ok();
+    let (kept, changed): (Vec<_>, Vec<_>) = index.entries.into_iter().partition(unchanged);
+    for entry in changed.iter().filter(|e| !before.contains_key(&e.path)) {
+        let file = work.join(&entry.path);
+        if is_below(&entry.path) && std::fs::remove_file(&file).is_ok() {
+            remove_empty_parents(&work, &file);
+        }
+    }
+    before.retain(|path, _| kept.binary_search_by(|e| e.path.cmp(path)).is_err());
+    index.entries = kept;
+    for (path, side) in &before {
+        index.entries.push(if is_below(path) {
+            checkout_side(repo, &work, &line_ends, path, side)?;
+            entry_of_written(&work, path, side.oid, side.mode)?
+        } else {
+            entry_for(path, side, 0)
+        });
+    }
+    sort_entries(&mut index.entries);
+    write_index(repo, &index)
+}
+
 /// The files of the index that are not in the work tree.
 fn deleted_files(repo: &Repository) -> CliResult<Vec<PathBuf>> {
-    let work = crate::util::work_tree(repo)?;
-    let entries = crate::util::read_index(repo)?.entries;
+    let work = work_tree(repo)?;
+    let entries = read_index(repo)?.entries;
     let files = entries.iter().map(|entry| work.join(&entry.path));
     Ok(files.filter(|f| f.symlink_metadata().is_err()).collect())
 }
@@ -329,7 +366,7 @@ fn message_for(repo: &Repository, kept: &[(String, Oid)], o: &ManyOpts) -> CliRe
 
 /// What `MERGE_MSG` says of the files with a conflict.
 fn conflicts_text(repo: &Repository, o: &ManyOpts) -> CliResult<String> {
-    let index = crate::util::read_index(repo)?;
+    let index = read_index(repo)?;
     let unmerged = index.entries.iter().filter(|e| e.stage() > 0);
     let mut paths: Vec<&str> = unmerged.map(|e| e.path.as_str()).collect();
     paths.dedup();

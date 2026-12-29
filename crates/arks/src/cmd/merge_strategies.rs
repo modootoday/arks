@@ -196,9 +196,8 @@ pub(crate) struct OctopusOutcome {
     pub code: u8,
     /// `HEAD` was fast-forwarded (it is not a parent of the merge).
     pub head_fast_forwarded: bool,
-    /// The work tree was in the way of a head: the tree of the heads before it, which is in the
-    /// index and the work tree.
-    pub refused_at: Option<Oid>,
+    /// A head was not merged, and the index and the work tree have what those before it brought.
+    pub left_in_between: bool,
 }
 
 /// Octopus strategy body. Stock git compares the merge base with the
@@ -213,7 +212,7 @@ pub(crate) fn octopus(
     let done = |code: u8, ff: bool| OctopusOutcome {
         code,
         head_fast_forwarded: ff,
-        refused_at: None,
+        left_in_between: false,
     };
     let current = repo.head_oid()?;
     let staged = staged_changes(repo, &current)?;
@@ -235,7 +234,10 @@ pub(crate) fn octopus(
         if failed {
             println!("Automated merge did not work.");
             println!("Should not be doing an octopus.");
-            return Ok(done(2, ff(&mrc)));
+            return Ok(OctopusOutcome {
+                left_in_between: true,
+                ..done(2, ff(&mrc))
+            });
         }
         let tips: Vec<Oid> = mrc.iter().map(|m| m.1).collect();
         let Some(common) = octopus_base(repo, &r.oid, &tips)? else {
@@ -255,7 +257,7 @@ pub(crate) fn octopus(
             if let Err(e) = moved {
                 eprintln!("error: {}", crate::cmd::switch_tree::of_a_merge(e));
                 return Ok(OctopusOutcome {
-                    refused_at: Some(mrt),
+                    left_in_between: true,
                     ..done(2, ff(&mrc))
                 });
             }
@@ -272,7 +274,7 @@ pub(crate) fn octopus(
             Err(CliError::Exit(2, m)) => {
                 eprintln!("{m}");
                 return Ok(OctopusOutcome {
-                    refused_at: Some(mrt),
+                    left_in_between: true,
                     ..done(2, ff(&mrc))
                 });
             }
