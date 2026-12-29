@@ -566,10 +566,12 @@ fn status_vv_clean_on_stat_dirty_crlf_filemode_false_and_dir_symlink() {
     fs::write(repo.join("notes.txt"), b"one\r\ntwo\r\n").unwrap();
 
     let status_vv = assert_ok(&run_arks(&repo, &home, &["status", "-vv"]), "status -vv");
-    assert!(
-        !status_vv.contains("Changes not staged for commit:"),
-        "unexpected unstaged diff in status -vv:\n{status_vv}"
-    );
+    // The other sizes show edits, as in git; there is no difference to show.
+    for file in ["run.sh", "notes.txt"] {
+        let line = format!("modified:   {file}\n");
+        assert!(status_vv.contains(&line), "{status_vv}");
+    }
+    assert!(!status_vv.contains("diff --git"), "{status_vv}");
     assert!(
         !status_vv.contains("deleted file mode"),
         "unexpected deleted symlink in status -vv:\n{status_vv}"

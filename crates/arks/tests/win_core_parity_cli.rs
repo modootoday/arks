@@ -752,7 +752,8 @@ fn diff_stat_ignores_100755_and_crlf_under_gitattributes_and_filemode_false() {
     .unwrap();
 
     let st = assert_ok(&run_arks(&repo, &["status", "--short"], &env), "status");
-    assert!(st.is_empty(), "status must stay clean, got: {st:?}");
+    // The other size shows an edit, as in git; there is no difference to show.
+    assert_eq!(st, " M script.sh\n");
 
     for args in [
         &["diff", "--stat"][..],

@@ -818,6 +818,9 @@ fn worktree_clean_at(
     if records.hold(e, &meta) {
         return Ok(true);
     }
+    if FileRecords::has_other_size(e, &meta) {
+        return Ok(false);
+    }
     let abs = if cwd_is_work {
         std::path::PathBuf::from(p)
     } else {
