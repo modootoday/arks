@@ -741,7 +741,6 @@ pub(crate) fn restore_paths_mode(
     let _lock = crate::index_lock::hold(&repo)?;
     let mut index = read_index(&repo)?;
     crate::cmd::marked::look_at_present_files(&repo, &work, &mut index.entries);
-    let unchanged = crate::cmd::unchanged::Unchanged::of(&repo, &work, &index.entries)?;
     let idx_map: HashMap<String, (arks_oid::Oid, u32)> = index
         .entries
         .iter()
@@ -777,6 +776,10 @@ pub(crate) fn restore_paths_mode(
     src_map.retain(|path, _| !not_given.contains(path));
     let to_index = staged.then_some(&mut index);
     unmerged.settle(&repo, how, overlay, &mut matched, &mut src_map, to_index)?;
+    let selected: HashSet<&str> = matched.iter().map(String::as_str).collect();
+    let entries = index.entries.iter();
+    let entries = entries.filter(|e| selected.contains(e.path.as_str()));
+    let unchanged = crate::cmd::unchanged::Unchanged::of(&repo, &work, entries)?;
     matched.retain(|path| !unchanged.is(path, src_map.get(path)));
     let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
     let mut written = Vec::new();
