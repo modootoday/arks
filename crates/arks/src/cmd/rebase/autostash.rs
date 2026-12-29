@@ -6,6 +6,7 @@
 
 use crate::cmd::mail::plain_io;
 use crate::cmd::merge_autostash;
+use crate::cmd::pathspec_args::shown;
 use crate::cmd::stash::{autostash_place, autostash_pop, autostash_set_aside};
 use crate::error::CliResult;
 use arks_repo::Repository;
@@ -72,7 +73,7 @@ pub(super) fn warn_of_unreadable(repo: &Repository, file: &Path, e: &std::io::Er
     let dir = Some(repo.git_dir()).filter(|dir| dir.ends_with(".git"));
     let top = dir.and_then(Path::parent);
     let short = top.and_then(|top| file.strip_prefix(top).ok());
-    let place = short.unwrap_or(file).display();
+    let place = shown(short.unwrap_or(file));
     eprintln!("warning: could not read '{place}': {}", plain_io(e));
 }
 
