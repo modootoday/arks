@@ -13,6 +13,7 @@ use crate::cmd::reset_head::{self, move_head, on_unborn_branch};
 use crate::cmd::shared::head_blob_map;
 use crate::cmd::start_directory;
 use crate::cmd::switch_tree::worktree_clean;
+use crate::cmd::unchanged::Unchanged;
 use crate::cmd::unmerged_paths::{Unmerged, check_options, targets_of_restore};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, rel_path_from_worktree, work_tree, write_index};
@@ -287,7 +288,7 @@ fn intent_entries(
 
 /// Make the index and working tree match `target` (the tree half of
 /// `reset --hard`): tracked paths absent from `target` are removed, every
-/// tracked file is rewritten, untracked files are left alone.
+/// changed file is rewritten, untracked files are left alone.
 pub(crate) fn hard_reset_tree(
     repo: &Repository,
     work: &Path,
@@ -346,6 +347,7 @@ fn reset_tree_paths(
     prior: &[IndexEntry],
     refusal: Refusal,
 ) -> CliResult<()> {
+    let unchanged = Unchanged::of(repo, work, prior)?;
     let mut prior = prior.to_vec();
     marked::look_at_present_files(repo, work, &mut prior);
     let prior_paths: Vec<String> = prior.iter().map(|e| e.path.clone()).collect();
@@ -378,9 +380,13 @@ fn reset_tree_paths(
             }
         }
     }
-    // Zero-stat index forces a rewrite of every tracked file below.
+    // An entry without a record forces a rewrite of its file below.
     let mut entries = Vec::new();
     for (path, f) in &target_files {
+        if let Some(e) = unchanged.with(path, f.oid, f.mode) {
+            entries.push(e.clone());
+            continue;
+        }
         let mut e = index_entry_for(repo, path, f.oid, f.mode)?;
         e.size = u32::MAX;
         entries.push(e);

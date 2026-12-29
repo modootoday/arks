@@ -728,6 +728,7 @@ pub(crate) fn restore_paths_mode(
     let _lock = crate::index_lock::hold(&repo)?;
     let mut index = read_index(&repo)?;
     crate::cmd::marked::look_at_present_files(&repo, &work, &mut index.entries);
+    let unchanged = crate::cmd::unchanged::Unchanged::of(&repo, &work, &index.entries)?;
     let idx_map: HashMap<String, (arks_oid::Oid, u32)> = index
         .entries
         .iter()
@@ -763,10 +764,8 @@ pub(crate) fn restore_paths_mode(
     src_map.retain(|path, _| !not_given.contains(path));
     let to_index = staged.then_some(&mut index);
     unmerged.settle(&repo, how, overlay, &mut matched, &mut src_map, to_index)?;
+    matched.retain(|path| !unchanged.is(path, src_map.get(path)));
     let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
-    let symlinks_enabled = arks_config::ConfigSet::load(Some(repo.git_dir()))
-        .get_bool("core.symlinks")
-        .unwrap_or(true);
     let mut written = Vec::new();
     matched.extend(index_only.iter().filter(|_| staged).cloned());
     for rel in matched {
@@ -783,36 +782,7 @@ pub(crate) fn restore_paths_mode(
                         fs::create_dir_all(parent)?;
                     }
                     if *mode == 0o120000 {
-                        if let Ok(meta) = fs::symlink_metadata(&abs) {
-                            if meta.file_type().is_dir() {
-                                fs::remove_dir_all(&abs)?;
-                            } else {
-                                fs::remove_file(&abs)?;
-                            }
-                        }
-                        if symlinks_enabled {
-                            #[cfg(unix)]
-                            {
-                                let target = String::from_utf8_lossy(&blob.payload).into_owned();
-                                std::os::unix::fs::symlink(target, &abs)?;
-                            }
-                            #[cfg(windows)]
-                            {
-                                let target = String::from_utf8_lossy(&blob.payload).into_owned();
-                                match std::os::windows::fs::symlink_file(&target, &abs) {
-                                    Ok(()) => {}
-                                    Err(e)
-                                        if e.kind() == std::io::ErrorKind::PermissionDenied
-                                            || e.raw_os_error() == Some(1314) =>
-                                    {
-                                        fs::write(&abs, &blob.payload)?;
-                                    }
-                                    Err(e) => return Err(e.into()),
-                                }
-                            }
-                        } else {
-                            fs::write(&abs, &blob.payload)?;
-                        }
+                        crate::cmd::index_plumbing::write_worktree_file(&repo, &abs, oid, *mode)?;
                     } else {
                         if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
                             fs::remove_file(&abs)?;

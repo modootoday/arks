@@ -36,8 +36,8 @@ pub(super) fn content(
     if !is_restored && !converted::is_as_recorded(repo, work, records, entry)? {
         return Ok(Err(error("does not match index")));
     }
-    let content = converted::read(repo, work, path, Some(&entry.oid), false);
-    Ok(Ok(content.unwrap_or_default()))
+    // The index knows this file: what it holds counts, as in git.
+    Ok(Ok(repo.get_object(&entry.oid)?.payload))
 }
 
 /// A file that `--index` finds in the index and not in the work tree is checked out before the
