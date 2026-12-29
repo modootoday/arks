@@ -11,7 +11,7 @@ use crate::cmd::mv_target;
 use crate::cmd::path_options;
 use crate::cmd::reset_args;
 use crate::cmd::reset_head::{self, move_head, on_damaged_branch, on_unborn_branch};
-use crate::cmd::reset_index::{chosen_paths, intent_entries, print_unstaged};
+use crate::cmd::reset_index::{chosen_paths, intent_entries, print_unstaged, take_index_of};
 use crate::cmd::shared::head_blob_map;
 use crate::cmd::start_directory;
 use crate::cmd::switch_tree::worktree_clean;
@@ -186,7 +186,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         "keep" => {
             prepare_keep(&repo, &work, &target)?;
             crate::cmd::switch_tree::two_way_switch(&repo, &work, old.as_ref(), &target)?;
-            crate::cmd::switch_tree::enter_over_staged(&repo, &work, &target)?;
+            take_index_of(&repo, &work, old.as_ref(), &target)?;
         }
         "merge" => {
             merge_reset_tree(&repo, &work, &target, Asks::Merge, &reset_failed(&rev))?;

@@ -363,7 +363,9 @@ fn restore_sparsity(
             continue;
         }
         let mark = match crate::cmd::marked::presence(&work, &entry.path) {
-            Presence::Absent => true,
+            Presence::Absent => {
+                entry.is_skip_worktree() || !before.marks_new || before.has(&entry.path)
+            }
             Presence::Unknown => was_marked,
             Presence::OutOfPlace => continue,
             Presence::Present => {
@@ -407,6 +409,8 @@ struct Before {
     marked: HashSet<String>,
     /// The paths of a conflict: the file that a command puts back for one stays.
     unmerged: HashSet<String>,
+    /// The command has marked what is new in the index itself, so the rest of it has no mark.
+    marks_new: bool,
 }
 
 type Position = (
@@ -439,6 +443,7 @@ impl Before {
             position: position(&repo, &entries),
             marked: marked.map(|e| e.path.clone()).collect(),
             unmerged: unmerged.map(|e| e.path.clone()).collect(),
+            marks_new: false,
         })
     }
 
@@ -482,13 +487,16 @@ pub fn cmd_am(args: &[String]) -> CliResult<()> {
 }
 
 pub fn cmd_reset(args: &[String]) -> CliResult<()> {
-    let Some(before) = Before::of_sparse() else {
+    let Some(mut before) = Before::of_sparse() else {
         return crate::cmd::cmd_reset(args);
     };
+    let mode = crate::cmd::reset_head::reset_mode(args);
+    // A path that only was missing in the index gets no mark (measured, git 2.43.0 and 2.56.1).
+    before.marks_new = mode == Some("keep");
     let result = crate::cmd::cmd_reset(args);
     let moved = before.has_moved();
     // Without `--hard`, `--keep` or `--merge` the files in the work tree stay.
-    let files = match crate::cmd::reset_head::reset_mode(args) {
+    let files = match mode {
         Some("soft") | None => return result,
         Some("hard") => result.is_ok(),
         Some("keep" | "merge") => {
