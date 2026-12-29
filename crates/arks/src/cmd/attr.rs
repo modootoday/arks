@@ -61,7 +61,7 @@ pub struct Attributes {
     lines: Vec<Line>,
     macros: BTreeMap<String, Vec<(String, AttrValue)>>,
     /// Attribute names in git's registration order (built-in `binary`
-    /// macro first, then first appearance in attr.c's read order: global,
+    /// macro first, then first appearance in the order of reading: global,
     /// root `.gitattributes`, `info/attributes`, subdirectories); `-a`
     /// lists attributes in this order.
     order: Vec<String>,
@@ -119,8 +119,10 @@ impl Attributes {
             };
             subdirs.push(dir.clone());
         }
-        let info = git_dir.join("info").join("attributes");
-        // Registration follows attr.c's read order (info before subdirs).
+        let common = arks_repo::resolve_common_dir(git_dir);
+        let common = common.unwrap_or_else(|_| git_dir.to_path_buf());
+        let info = common.join("info").join("attributes");
+        // Registration follows the order of reading (info before subdirs).
         for p in global
             .iter()
             .cloned()
@@ -322,7 +324,7 @@ pub fn is_binary_bytes(data: &[u8]) -> bool {
 }
 
 /// True when `data` contains a bare `\r` not immediately followed by `\n`
-/// (stock Git `convert.c` `stats.lonecr` / `i/-text`).
+/// (`i/-text` in `git ls-files --eol`).
 fn has_bare_cr(data: &[u8]) -> bool {
     let mut i = 0;
     while i < data.len() {
