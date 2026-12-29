@@ -195,6 +195,56 @@ fn an_entry_keeps_its_record_beside_another_content() {
 }
 
 /// `reset` without a path writes no file. An unedited file stays known as such.
+/// By default the number of the file and its change time count too: the old content and its time do
+/// not make the file the one of the entry again, also in the same second.
+#[cfg(unix)]
+#[test]
+fn a_restored_file_is_a_new_one() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let outer = TempDir::new().unwrap();
+    let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    let rows: [&[&str]; 9] = [
+        &["read-tree", "-m", "-u", "HEAD", "side"],
+        &["read-tree", "-m", "-u", "side"],
+        &["apply", "--index", "../change"],
+        &["apply", "--3way", "../change"],
+        &["reset", "-q", "--keep", "side"],
+        &["reset", "-q", "--merge", "side"],
+        &["checkout-index", "c"],
+        &["checkout-index", "-u", "-a"],
+        &["diff-index", "--quiet", "HEAD"],
+    ];
+    for (i, args) in rows.iter().enumerate() {
+        let [expected, got] = [("git", "g"), (ARKS, "a")].map(|(program, name)| {
+            let outer = outer.path().join(format!("{name}{i}"));
+            let dir = repo(&outer);
+            let change = git(&dir, &["diff", "main", "side", "--", "c"]);
+            fs::write(outer.join("change"), change).unwrap();
+            let content = fs::read(dir.join("c")).unwrap();
+            let set_time = || {
+                let file = fs::File::options().append(true).open(dir.join("c"));
+                file.unwrap().set_modified(old).unwrap();
+            };
+            set_time();
+            git(&dir, &["update-index", "--refresh"]);
+            // As long as it is open, no other file gets its number.
+            let before = fs::File::open(dir.join("c")).unwrap();
+            let out = output(program, &dir, &["restore", "-s", "side", "c"]);
+            assert!(out.status.success(), "{program}: {out:?}");
+            fs::write(dir.join("c"), &content).unwrap();
+            set_time();
+            let out = output(program, &dir, args);
+            drop(before);
+            assert_ne!(out.status.code(), Some(0), "{program} {args:?}: {out:?}");
+            assert_eq!(fs::read(dir.join("c")).unwrap(), content, "{program}");
+            (out.status.code(), records(&dir))
+        });
+        assert_eq!(got, expected, "{args:?}");
+    }
+}
+
 #[test]
 fn a_mixed_reset_keeps_the_records() {
     if Command::new("git").arg("--version").output().is_err() {
