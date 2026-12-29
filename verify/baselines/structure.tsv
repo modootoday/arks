@@ -92,7 +92,7 @@ file	crates/arks-hub/src/leaves/jq.rs	1250
 file	crates/arks-hub/src/leaves/misc.rs	1550
 file	crates/arks-hub/src/leaves/pr.rs	1850
 file	crates/arks-hub/src/leaves/repo.rs	1250
-file	crates/arks-remote/src/checkout.rs	1450
+file	crates/arks-remote/src/checkout.rs	1300
 file	crates/arks-remote/src/credential.rs	1450
 file	crates/arks-server/src/ref_gate.rs	1050
 file	crates/arks-server/src/ssh_serve.rs	2250

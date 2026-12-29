@@ -13,6 +13,7 @@ mod missing;
 pub use self::missing::{missing_blob_oids, missing_checkout_oids};
 use crate::error::RemoteError;
 use crate::smudge_rules::{attribute_filter_name, without_smudge_command};
+use arks_config::ConfigSet;
 use arks_index::{Index, IndexEntry, RecordFields, sort_entries};
 use arks_object::{Commit, ObjectKind, RawObject, Tree, TreeMode};
 use arks_oid::Oid;
@@ -622,9 +623,7 @@ fn apply_smudge(
     };
     let cfg = fs::read_to_string(repo.git_dir().join("config")).unwrap_or_default();
     let key = format!("filter.{name}.smudge");
-    let required = load_checkout_config(repo)
-        .get(&format!("filter.{name}.required"))
-        .cloned();
+    let required = load_checkout_config(repo).get(&format!("filter.{name}.required"));
     let required = crate::filter_required(&name, required.as_deref())?;
     let Some(cmd) = config_value(&cfg, &key).filter(|cmd| !cmd.trim().is_empty()) else {
         let mut own = HashMap::new();
@@ -836,25 +835,16 @@ struct CheckoutPolicy {
 impl CheckoutPolicy {
     fn load(repo: &Repository, work: &Path) -> Self {
         let cfg = load_checkout_config(repo);
-        let symlinks = cfg
-            .get("core.symlinks")
-            .and_then(|v| parse_bool_str(v))
-            .unwrap_or(true);
-        let file_mode = cfg
-            .get("core.filemode")
-            .and_then(|v| parse_bool_str(v))
-            .unwrap_or(true);
-        let trust_ctime = cfg
-            .get("core.trustctime")
-            .and_then(|v| parse_bool_str(v))
-            .unwrap_or(true);
-        let check_stat = cfg.get("core.checkstat").map(String::as_str);
-        let records = RecordFields::new(trust_ctime, check_stat);
+        let symlinks = cfg.get_bool("core.symlinks").unwrap_or(true);
+        let file_mode = cfg.get_bool("core.filemode").unwrap_or(true);
+        let trust_ctime = cfg.get_bool("core.trustctime").unwrap_or(true);
+        let check_stat = cfg.get("core.checkstat");
+        let records = RecordFields::new(trust_ctime, check_stat.as_deref());
         let autocrlf = cfg.get("core.autocrlf").map(|s| s.to_ascii_lowercase());
         let core_eol = cfg.get("core.eol").map(|s| s.to_ascii_lowercase());
         let global_attr = cfg
             .get("core.attributesfile")
-            .map(|s| expand_home_path(s))
+            .map(|s| expand_home_path(&s))
             .or_else(|| {
                 std::env::var_os("XDG_CONFIG_HOME")
                     .filter(|v| !v.is_empty())
@@ -1182,14 +1172,6 @@ fn wildmatch(p: &[u8], t: &[u8]) -> bool {
     ti == t.len()
 }
 
-fn parse_bool_str(v: &str) -> Option<bool> {
-    match v.trim().to_ascii_lowercase().as_str() {
-        "true" | "yes" | "on" | "1" => Some(true),
-        "false" | "no" | "off" | "0" | "" => Some(false),
-        _ => None,
-    }
-}
-
 fn home_dir_path() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -1209,95 +1191,8 @@ fn expand_home_path(v: &str) -> PathBuf {
     PathBuf::from(v)
 }
 
-fn system_config_paths() -> Vec<PathBuf> {
-    if let Some(p) = std::env::var_os("GIT_CONFIG_SYSTEM") {
-        return vec![PathBuf::from(p)];
-    }
-    if cfg!(unix) {
-        vec![PathBuf::from("/etc/gitconfig")]
-    } else {
-        let mut out = Vec::new();
-        if let Some(pf) = std::env::var_os("PROGRAMFILES") {
-            let base = PathBuf::from(pf).join("Git");
-            out.push(base.join("etc").join("gitconfig"));
-            out.push(base.join("mingw64").join("etc").join("gitconfig"));
-        }
-        if let Some(pf86) = std::env::var_os("PROGRAMFILES(X86)") {
-            let p = PathBuf::from(pf86)
-                .join("Git")
-                .join("etc")
-                .join("gitconfig");
-            if !out.contains(&p) {
-                out.push(p);
-            }
-        }
-        if let Some(pd) = std::env::var_os("PROGRAMDATA") {
-            out.push(PathBuf::from(pd).join("Git").join("config"));
-        }
-        out
-    }
-}
-
-fn global_config_paths() -> Vec<PathBuf> {
-    if let Some(p) = std::env::var_os("GIT_CONFIG_GLOBAL") {
-        return vec![PathBuf::from(p)];
-    }
-    let mut out = Vec::new();
-    let xdg = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|x| !x.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home_dir_path().map(|h| h.join(".config")));
-    if let Some(x) = xdg {
-        out.push(x.join("git").join("config"));
-    }
-    if let Some(h) = home_dir_path() {
-        out.push(h.join(".gitconfig"));
-    }
-    out
-}
-
-fn load_checkout_config(repo: &Repository) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let nosys = std::env::var_os("GIT_CONFIG_NOSYSTEM")
-        .is_some_and(|v| parse_bool_str(&v.to_string_lossy()).unwrap_or(true));
-    if !nosys {
-        for p in system_config_paths() {
-            read_config_file_into(&p, &mut map, 0);
-        }
-    }
-    for p in global_config_paths() {
-        read_config_file_into(&p, &mut map, 0);
-    }
-    let common = repo.common_dir();
-    read_config_file_into(&common.join("config"), &mut map, 0);
-    let is_linked = match (fs::canonicalize(repo.git_dir()), fs::canonicalize(common)) {
-        (Ok(a), Ok(b)) => a != b,
-        _ => repo.git_dir() != common,
-    };
-    let wt_cfg_enabled = map
-        .get("extensions.worktreeconfig")
-        .and_then(|v| parse_bool_str(v))
-        .unwrap_or(false);
-    let wt_cfg = repo.git_dir().join("config.worktree");
-    if wt_cfg.is_file() && (is_linked || wt_cfg_enabled) {
-        read_config_file_into(&wt_cfg, &mut map, 0);
-    }
-    if let Ok(count_s) = std::env::var("GIT_CONFIG_COUNT")
-        && let Ok(count) = count_s.trim().parse::<usize>()
-    {
-        for i in 0..count {
-            if let Ok(k) = std::env::var(format!("GIT_CONFIG_KEY_{i}")) {
-                let v = std::env::var(format!("GIT_CONFIG_VALUE_{i}")).unwrap_or_default();
-                map.insert(k.to_ascii_lowercase(), v);
-            }
-        }
-    }
-    if let Ok(params) = std::env::var("GIT_CONFIG_PARAMETERS") {
-        for (k, v) in parse_env_config_parameters(&params) {
-            map.insert(k.to_ascii_lowercase(), v.unwrap_or_else(|| "true".into()));
-        }
-    }
-    map
+fn load_checkout_config(repo: &Repository) -> ConfigSet {
+    ConfigSet::load(Some(repo.git_dir()))
 }
 
 fn read_config_file_into(path: &Path, map: &mut HashMap<String, String>, depth: usize) {
@@ -1397,49 +1292,6 @@ fn unquote_cfg_val(src: &str) -> String {
                 out.push(c);
                 started = true;
             }
-        }
-    }
-    out
-}
-
-fn parse_env_config_parameters(s: &str) -> Vec<(String, Option<String>)> {
-    let mut out = Vec::new();
-    let mut words: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut in_q = false;
-    let mut have = false;
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\'' => {
-                in_q = !in_q;
-                have = true;
-            }
-            '\\' if !in_q => {
-                if let Some(n) = chars.next() {
-                    cur.push(n);
-                    have = true;
-                }
-            }
-            c if c.is_whitespace() && !in_q => {
-                if have {
-                    words.push(std::mem::take(&mut cur));
-                    have = false;
-                }
-            }
-            c => {
-                cur.push(c);
-                have = true;
-            }
-        }
-    }
-    if have {
-        words.push(cur);
-    }
-    for w in words {
-        match w.split_once('=') {
-            Some((k, v)) => out.push((k.to_string(), Some(v.to_string()))),
-            None => out.push((w, None)),
         }
     }
     out

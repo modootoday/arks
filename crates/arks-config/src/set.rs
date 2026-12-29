@@ -133,7 +133,7 @@ impl ConfigSet {
     /// environment and `-c`. What git cannot read is an error here, as there.
     pub fn read(at: Option<&ConfigPlace>) -> Result<Self, ConfigError> {
         let mut set = Self::new();
-        strictly(|on_error| set.fill(at, false, on_error))?;
+        strictly(|on_error| set.fill(at, on_error))?;
         Ok(set)
     }
 
@@ -141,7 +141,7 @@ impl ConfigSet {
     /// that another one names.
     pub fn read_listed(at: Option<&ConfigPlace>, includes: bool) -> Result<Self, ConfigError> {
         let mut set = Self::with_includes(includes);
-        strictly(|on_error| set.fill(at, false, on_error))?;
+        strictly(|on_error| set.fill(at, on_error))?;
         Ok(set)
     }
 
@@ -175,31 +175,23 @@ impl ConfigSet {
     pub fn load(git_dir: Option<&Path>) -> Self {
         let at = git_dir.map(ConfigPlace::whole);
         let mut set = Self::new();
-        let _ = set.fill(at.as_ref(), true, &mut |_| Ok(()));
+        let _ = set.fill(at.as_ref(), &mut |_| Ok(()));
         set
     }
 
-    /// `loose`: `config.worktree` counts for every linked work tree. git reads it only when
-    /// the repository's own `config` sets `extensions.worktreeConfig`.
+    /// `config.worktree` counts only when the repository's own `config` sets
+    /// `extensions.worktreeConfig`, for a linked work tree too (git-config(1), "CONFIGURATION
+    /// FILE"; <https://git-scm.com/docs/git-config#_configuration_file>).
     fn fill(
         &mut self,
         at: Option<&ConfigPlace>,
-        loose: bool,
         on_error: &mut OnError<'_>,
     ) -> Result<(), ConfigError> {
         self.fill_outside(at.map(ConfigPlace::git_dir), on_error)?;
         if let Some(at) = at {
             let (config, git_dir) = (at.config(), Some(at.git_dir()));
             self.add_top(config, ConfigScope::Local, git_dir, on_error)?;
-            let enabled = match loose {
-                true => self.get_bool("extensions.worktreeconfig") == Some(true),
-                false => self.worktree_config_in(&config.path),
-            };
-            let linked = || match (config.path.parent(), at.worktree().path.parent()) {
-                (Some(common), Some(own)) => paths_differ(own, common),
-                _ => false,
-            };
-            if enabled || loose && linked() {
+            if self.worktree_config_in(&config.path) {
                 self.add_top(at.worktree(), ConfigScope::Worktree, git_dir, on_error)?;
             }
         }
@@ -928,13 +920,20 @@ mod tests {
             );
         }
 
-        // Worktree overlay `<gitdir>/config.worktree` overrides common_dir/config while
-        // preserving un-overridden keys from common_dir/config.
+        // `<gitdir>/config.worktree` is not read without the extension.
         fs::write(
             wt_admin.join("config.worktree"),
             "[user]\n\tname = Worktree Author\n[core]\n\tsparseCheckout = true\n",
         )
         .unwrap();
+        let cfg_off = ConfigSet::load(Some(&wt_admin));
+        assert_eq!(cfg_off.get("user.name").as_deref(), Some("Common Author"));
+        assert_eq!(cfg_off.get("core.sparseCheckout"), None);
+
+        // With it, the file overrides common_dir/config while preserving un-overridden keys.
+        let shared = fs::read_to_string(main_git.join("config")).unwrap();
+        let on = "[extensions]\n\tworktreeConfig = true\n";
+        fs::write(main_git.join("config"), shared + on).unwrap();
         let cfg_overlay = ConfigSet::load(Some(&wt_admin));
         assert_eq!(
             cfg_overlay.get("user.name").as_deref(),
