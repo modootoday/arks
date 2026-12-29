@@ -2,7 +2,7 @@
 
 use crate::error::{CliError, CliResult};
 use crate::reflog::{resolve_reflog_name, show_reflog};
-use crate::util::open_repo;
+use crate::util::{open_repo, open_repo_optional};
 use std::collections::BTreeMap;
 use std::io::Write;
 
@@ -82,6 +82,18 @@ fn one_line(text: &[u8]) -> Vec<u8> {
     line
 }
 
+/// `shortlog` of the output of `git log` on the standard input. An empty one has no commits.
+fn shortlog_of_stdin() -> CliResult<()> {
+    let mut log = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::stdin(), &mut log)?;
+    if log.trim_ascii().is_empty() {
+        return Ok(());
+    }
+    Err(CliError::NotImplemented(
+        "shortlog: summarising log text from stdin is not implemented".into(),
+    ))
+}
+
 pub fn cmd_shortlog(args: &[String]) -> CliResult<()> {
     // Summary per author (or `--group` key) of the commits the revision
     // arguments select: `-s`, `-n`, `-e`, `-c`, `-w`, `--format`, mailmap.
@@ -158,7 +170,18 @@ pub fn cmd_shortlog(args: &[String]) -> CliResult<()> {
     if groups.is_empty() {
         groups.push(Group::Author);
     }
-    let repo = open_repo()?;
+    rev.specs.extend(paths);
+    let no_revs = rev.revs.is_empty() && !rev.has_ref_selection() && !rev.stdin;
+    let Some(repo) = open_repo_optional()? else {
+        // Without a repository there is the log on the standard input.
+        return match no_revs && rev.specs.is_empty() {
+            true => shortlog_of_stdin(),
+            false => Err(CliError::Exit(
+                129,
+                "error: too many arguments given outside repository".into(),
+            )),
+        };
+    };
     let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
     let mut chosen = crate::cmd::pretty::Chosen::none();
     chosen.take(&mut formats, &cfg)?;
@@ -167,22 +190,11 @@ pub fn cmd_shortlog(args: &[String]) -> CliResult<()> {
         Some(Pretty::Format(text) | Pretty::TFormat(text)) => Some(text),
         _ => None,
     };
-    rev.specs.extend(paths);
-    let no_revs = rev.revs.is_empty() && !rev.has_ref_selection() && !rev.stdin;
     if no_revs && repo.head_oid().is_err() {
         return Ok(());
     }
     if no_revs && !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-        // git reads `git log` output from a non-terminal stdin; an empty
-        // stdin summarises nothing.
-        let mut s = String::new();
-        std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
-        if s.trim().is_empty() {
-            return Ok(());
-        }
-        return Err(CliError::NotImplemented(
-            "shortlog: summarising log text from stdin is not implemented".into(),
-        ));
+        return shortlog_of_stdin();
     }
     let tips = crate::cmd::revwalk::resolve_tips(&repo, &rev, Some("HEAD"))?;
     let list = crate::cmd::revwalk::walk(&repo, &rev, &tips)?;

@@ -8,6 +8,7 @@ use crate::entry::{
 };
 use crate::error::IndexError;
 use crate::extension::{IndexExtension, SDIR_SIGNATURE, read_extensions, write_extensions};
+use crate::form::IndexForm;
 use crate::header::{parse_header, validate_version, write_header};
 use arks_oid::OidKind;
 use std::fs;
@@ -223,6 +224,24 @@ impl Index {
         hash_kind: OidKind,
         cache_tree: Option<&CacheTree>,
     ) -> Result<Vec<u8>, IndexError> {
+        self.write_in(self.form(), hash_kind, cache_tree)
+    }
+
+    /// Its own version, and a checksum.
+    fn form(&self) -> IndexForm {
+        IndexForm {
+            version: self.version,
+            ..IndexForm::default()
+        }
+    }
+
+    /// As [`Self::write_with_cache_tree`], in another form.
+    pub fn write_in(
+        &self,
+        form: IndexForm,
+        hash_kind: OidKind,
+        cache_tree: Option<&CacheTree>,
+    ) -> Result<Vec<u8>, IndexError> {
         if !entries_sorted(&self.entries) {
             return Err(IndexError::UnsortedEntries);
         }
@@ -253,9 +272,9 @@ impl Index {
             || self.entries.iter().any(|e| {
                 e.flags_extended.is_some() || e.path.len() >= crate::entry::CE_NAMEMASK as usize
             });
-        let write_version = if self.version >= 4 {
-            self.version
-        } else if needs_extended || self.version >= 3 {
+        let write_version = if form.version >= 4 {
+            form.version
+        } else if needs_extended || form.version >= 3 {
             3
         } else {
             2
@@ -283,7 +302,7 @@ impl Index {
             });
         }
         write_extensions(&mut buf, &safe);
-        append_checksum(&mut buf, hash_kind);
+        append_checksum(&mut buf, hash_kind, form.checksum);
         Ok(buf)
     }
 
@@ -300,7 +319,7 @@ impl Index {
         hash_kind: OidKind,
         cache_tree: Option<&CacheTree>,
     ) -> Result<(), IndexError> {
-        self.write_path_checked(path, hash_kind, cache_tree, &|_| false)
+        self.write_path_checked(path, self.form(), hash_kind, cache_tree, &|_| false)
     }
 }
 

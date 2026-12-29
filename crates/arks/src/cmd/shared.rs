@@ -1275,189 +1275,7 @@ pub(crate) fn collapse_untracked_dirs_sorted(
     out
 }
 
-/// Whether ctime takes part in a stat comparison between an index entry and
-/// its work-tree file: `core.trustctime`, "If false, the ctime differences
-/// between the index and the working tree are ignored ... True by default."
-/// (git-config(1), <https://git-scm.com/docs/git-config#Documentation/git-config.txt-coretrustctime>).
-/// Every comparison that includes ctime asks this; `status` and the other
-/// size-and-mtime comparisons over [`index_stat_matches`] never include it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CtimeCheck {
-    trust: bool,
-}
-
-/// `extensions.worktreeConfig` as the repository's own `$GIT_COMMON_DIR/config` sets it,
-/// ignoring the same key from other scopes and from included files.
-fn repository_worktree_config(cfg: &arks_config::ConfigSet, common_dir: &std::path::Path) -> bool {
-    let repo_config = canonical_or_same(&common_dir.join("config"));
-    let mut own = arks_config::ConfigSet::default();
-    for e in cfg.entries() {
-        if e.scope == arks_config::ConfigScope::Local
-            && e.origin
-                .as_deref()
-                .is_some_and(|o| canonical_or_same(o) == repo_config)
-        {
-            own.push(e.key.clone(), e.value.clone(), e.scope);
-        }
-    }
-    own.get_bool("extensions.worktreeconfig").unwrap_or(false)
-}
-
-fn canonical_or_same(p: &std::path::Path) -> std::path::PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
-}
-
-impl CtimeCheck {
-    /// The default: ctime differences count.
-    pub(crate) const TRUSTED: Self = Self { trust: true };
-
-    /// Read `core.trustctime` through the repository's config resolution
-    /// (system, global, local, worktree, `GIT_CONFIG_*`, `-c`). This worktree's
-    /// `config.worktree` counts only under `extensions.worktreeConfig`, as git-config(1)
-    /// says ("only searched when extensions.worktreeConfig is present"), and the
-    /// extension counts only from the repository's own `config` file, as git reads
-    /// extensions: not from the global file, `-c`,
-    /// `GIT_CONFIG_*` or an included file. `ConfigSet::load` reads `config.worktree` on
-    /// looser terms, so without the extension the repository scope is rebuilt from the
-    /// repository `config` alone; that also leaves out whatever `config.worktree`
-    /// includes, which carries the included file as its origin.
-    pub(crate) fn load(repo: &Repository) -> CliResult<Self> {
-        let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
-        if repository_worktree_config(&cfg, repo.common_dir()) {
-            return Self::from_config(&cfg);
-        }
-        let mut repo_scope = arks_config::ConfigSet::new();
-        let _ = repo_scope.add_file_with_git_dir(
-            &repo.common_dir().join("config"),
-            arks_config::ConfigScope::Local,
-            Some(repo.git_dir()),
-        );
-        let local = arks_config::ConfigScope::Local;
-        let worktree = arks_config::ConfigScope::Worktree;
-        let mut without = arks_config::ConfigSet::new();
-        let entries = cfg
-            .entries()
-            .iter()
-            .filter(|e| e.scope < local)
-            .chain(repo_scope.entries())
-            .chain(cfg.entries().iter().filter(|e| e.scope > worktree));
-        for e in entries {
-            without.push(e.key.clone(), e.value.clone(), e.scope);
-        }
-        Self::from_config(&without)
-    }
-
-    /// A value git does not accept as a boolean is fatal, as in git
-    /// (`git_config_bool`): `fatal: bad boolean config value '<v>' for 'core.trustctime'`.
-    pub(crate) fn from_config(cfg: &arks_config::ConfigSet) -> CliResult<Self> {
-        let Some(v) = cfg.get("core.trustctime") else {
-            return Ok(Self::TRUSTED);
-        };
-        crate::cmd::config::bool_value(Some(&v))
-            .map(|trust| Self { trust })
-            .ok_or_else(|| {
-                CliError::fatal(format!(
-                    "bad boolean config value '{v}' for 'core.trustctime'"
-                ))
-            })
-    }
-
-    /// Whether the entry's recorded ctime `(sec, nsec)` agrees with the file's.
-    pub(crate) fn matches(self, entry: (u32, u32), file: (u32, u32)) -> bool {
-        !self.trust || entry == file
-    }
-}
-
-/// `(ctime_sec, ctime_nsec, mtime_sec, mtime_nsec)` for an index entry.
-/// ctime is the inode change time (`st_ctime`) git records, not the birth
-/// time. Cite: https://git-scm.com/docs/gitformat-index
-pub(crate) fn file_times(meta: &fs::Metadata) -> (u32, u32, u32, u32) {
-    let to_parts = |t: SystemTime| {
-        let dur = t.duration_since(UNIX_EPOCH).unwrap_or_default();
-        (dur.as_secs() as u32, dur.subsec_nanos())
-    };
-    let (mtime_sec, mtime_nsec) = meta.modified().ok().map(to_parts).unwrap_or((0, 0));
-    #[cfg(unix)]
-    let (ctime_sec, ctime_nsec) = {
-        use std::os::unix::fs::MetadataExt;
-        (meta.ctime() as u32, meta.ctime_nsec() as u32)
-    };
-    #[cfg(not(unix))]
-    let (ctime_sec, ctime_nsec) = meta
-        .created()
-        .ok()
-        .map(to_parts)
-        .unwrap_or((mtime_sec, mtime_nsec));
-    (ctime_sec, ctime_nsec, mtime_sec, mtime_nsec)
-}
-
-/// Pure mtime clean check shared across platforms:
-/// - Rejects smudged `(0, 0)` index entries so they always re-hash.
-/// - Rejects pre-epoch / negative timestamps.
-/// - Rejects same-second and future timestamps (`file_sec >= now_sec`) to guard
-///   against coarse kernel timer ticks (4ms Linux / 15.6ms Windows racy-git) and
-///   clock skew.
-pub(crate) fn stat_mtime_clean(
-    entry_sec: u32,
-    entry_nsec: u32,
-    file_sec: i64,
-    file_nsec: i64,
-    now_sec: u64,
-) -> bool {
-    if entry_sec == 0 && entry_nsec == 0 {
-        return false;
-    }
-    if file_sec < 0 || file_nsec < 0 {
-        return false;
-    }
-    let f_sec = file_sec as u64;
-    let f_nsec = file_nsec as u32;
-    if f_sec >= now_sec {
-        return false;
-    }
-    entry_sec == (f_sec as u32) && entry_nsec == f_nsec
-}
-
-/// Git-style index "up to date" short-circuit: matching size + mtime skips
-/// re-hash (racy-git class; claimed subset for status/diff hot paths).
-/// Cite: gitformat-index / `ce_match_stat` family in stock Git.
-pub(crate) fn index_stat_matches(entry: &arks_index::IndexEntry, meta: &fs::Metadata) -> bool {
-    let size = meta.len().min(u32::MAX as u64) as u32;
-    if entry.size != size {
-        return false;
-    }
-    let now_sec = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        stat_mtime_clean(
-            entry.mtime_sec,
-            entry.mtime_nsec,
-            meta.mtime(),
-            meta.mtime_nsec(),
-            now_sec,
-        )
-    }
-    #[cfg(not(unix))]
-    {
-        let Ok(modified) = meta.modified() else {
-            return false;
-        };
-        let Ok(dur) = modified.duration_since(UNIX_EPOCH) else {
-            return false;
-        };
-        stat_mtime_clean(
-            entry.mtime_sec,
-            entry.mtime_nsec,
-            dur.as_secs() as i64,
-            dur.subsec_nanos() as i64,
-            now_sec,
-        )
-    }
-}
+pub(crate) use arks_index::file_times;
 
 /// Index file mtime `(sec, nsec)` used to detect racily-clean index entries
 /// (primary: <https://git-scm.com/docs/racy-git>).
@@ -1465,27 +1283,6 @@ pub(crate) fn index_file_mtime(repo: &Repository) -> Option<(u32, u32)> {
     let meta = arks_index::index_metadata(&repo.index_path()).ok()?;
     let (_, _, mtime_sec, mtime_nsec) = file_times(&meta);
     Some((mtime_sec, mtime_nsec))
-}
-
-/// Racy-git aware stat short-circuit: returns `true` only when size and mtime
-/// match AND the entry's mtime is strictly older than `index_mtime`. When an
-/// entry's mtime is `>= index_mtime`, it is racily clean and callers must
-/// verify file content instead of trusting stat metadata.
-/// Primary: <https://git-scm.com/docs/racy-git>.
-pub(crate) fn index_stat_matches_clean(
-    entry: &arks_index::IndexEntry,
-    meta: &fs::Metadata,
-    index_mtime: Option<(u32, u32)>,
-) -> bool {
-    if !index_stat_matches(entry, meta) {
-        return false;
-    }
-    if let Some((idx_s, idx_ns)) = index_mtime
-        && (entry.mtime_sec, entry.mtime_nsec) >= (idx_s, idx_ns)
-    {
-        return false;
-    }
-    true
 }
 
 pub(crate) fn file_mode(meta: &fs::Metadata) -> u32 {
@@ -1515,16 +1312,19 @@ pub(crate) fn trust_filemode(repo: &Repository) -> bool {
 /// Which parts of the mode of a file in the work tree count for the index.
 #[derive(Clone, Copy)]
 pub(crate) struct TrustedModes {
-    execute: bool,
+    pub(crate) execute: bool,
     pub(crate) links: bool,
 }
 
 impl TrustedModes {
     pub(crate) fn of(repo: &Repository) -> Self {
-        let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        let shared = arks_config::ConfigSet::load(Some(repo.common_dir()));
         Self {
-            execute: cfg!(unix) && config.get_bool("core.filemode").unwrap_or(true),
-            links: config.get_bool("core.symlinks").unwrap_or(true),
+            execute: cfg!(unix)
+                && crate::util::settings(repo)
+                    .get_bool("core.filemode")
+                    .unwrap_or(true),
+            links: shared.get_bool("core.symlinks").unwrap_or(true),
         }
     }
 }
@@ -1785,102 +1585,5 @@ mod symlink_norm_tests {
             normalize_windows_symlink_target(r"\\server\share\repo"),
             "//server/share/repo"
         );
-    }
-}
-
-#[cfg(test)]
-mod stat_mtime_clean_tests {
-    use super::stat_mtime_clean;
-
-    #[test]
-    fn rejects_smudged_zero_pre_epoch_future_skew_and_coarse_racy_git() {
-        let now = 1_750_000_000u64;
-        // Normal past nanosecond timestamp matches cleanly.
-        assert!(stat_mtime_clean(
-            1_749_999_990,
-            123_456_789,
-            1_749_999_990,
-            123_456_789,
-            now
-        ));
-        // Different nsec must re-hash.
-        assert!(!stat_mtime_clean(
-            1_749_999_990,
-            123_456_789,
-            1_749_999_990,
-            123_456_790,
-            now
-        ));
-        // Smudged `(0, 0)` index entry must NEVER match clean (even if file mtime fell back to 0).
-        assert!(!stat_mtime_clean(0, 0, 0, 0, now));
-        // Pre-epoch / negative file mtime must force hash.
-        assert!(!stat_mtime_clean(0, 0, -1, 0, now));
-        assert!(!stat_mtime_clean(u32::MAX, 0, -1, 0, now));
-        // Future clock skew (> now + 1s) must force hash.
-        assert!(!stat_mtime_clean(
-            (now + 10) as u32,
-            500,
-            (now + 10) as i64,
-            500,
-            now
-        ));
-        // Same-second timestamps (even with subsec nsec) are racy-git prone under coarse kernel timers.
-        assert!(!stat_mtime_clean(
-            now as u32,
-            123_456_789,
-            now as i64,
-            123_456_789,
-            now
-        ));
-        assert!(!stat_mtime_clean(now as u32, 0, now as i64, 0, now));
-        // Coarse-second strictly in the past matches cleanly.
-        assert!(stat_mtime_clean(
-            (now - 5) as u32,
-            0,
-            (now - 5) as i64,
-            0,
-            now
-        ));
-    }
-
-    #[test]
-    fn racy_git_index_mtime_boundary_forces_rehash() {
-        use super::index_stat_matches_clean;
-        use std::fs;
-        let tmp = tempfile::tempdir().unwrap();
-        let file = tmp.path().join("tracked.txt");
-        fs::write(&file, b"hello").unwrap();
-        let meta = fs::metadata(&file).unwrap();
-        let (ctime_sec, ctime_nsec, mtime_sec, mtime_nsec) = super::file_times(&meta);
-        // Set mtime strictly in the past so base `index_stat_matches` would otherwise pass.
-        // We simulate past mtime by testing with `index_mtime` relative to `mtime_sec`.
-        let entry = arks_index::IndexEntry {
-            ctime_sec,
-            ctime_nsec,
-            mtime_sec,
-            mtime_nsec,
-            dev: 0,
-            ino: 0,
-            mode: 0o100644,
-            uid: 0,
-            gid: 0,
-            size: 5,
-            oid: arks_oid::Oid::from_hex("b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0").unwrap(),
-            flags: 11,
-            flags_extended: None,
-            path: "tracked.txt".into(),
-        };
-        // Entry with mtime == index_mtime is racily clean -> must return false.
-        assert!(!index_stat_matches_clean(
-            &entry,
-            &meta,
-            Some((mtime_sec, mtime_nsec))
-        ));
-        // Entry with mtime > index_mtime is also racily clean -> must return false.
-        assert!(!index_stat_matches_clean(
-            &entry,
-            &meta,
-            Some((mtime_sec.saturating_sub(1), 0))
-        ));
     }
 }

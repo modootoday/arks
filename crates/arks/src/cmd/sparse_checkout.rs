@@ -3,7 +3,8 @@
 //!
 //! Primary: <https://git-scm.com/docs/git-sparse-checkout>
 
-use crate::cmd::shared::{file_times, index_stat_matches};
+use crate::cmd::shared::file_times;
+use crate::cmd::switch_tree::worktree_clean;
 use crate::error::{CliError, CliResult};
 use crate::util::{
     expand_index_if_sparse, expand_sparse_entries_matching, open_repo, read_index_raw, work_tree,
@@ -191,6 +192,7 @@ fn sparse_set(pats: &[String], cone: bool, sparse_index: Option<bool>) -> CliRes
     fs::create_dir_all(&info)?;
     fs::write(info.join("sparse-checkout"), lines.join("\n") + "\n")?;
     let work = work_tree(&repo)?;
+    let records = crate::cmd::file_record::FileRecords::load(&repo)?;
     let had_index_file = repo.index_path().is_file();
     let mut index = read_index_raw(&repo)?;
     // Before modifying cones on an already-sparse index, expand only sparse dirs
@@ -227,7 +229,7 @@ fn sparse_set(pats: &[String], cone: bool, sparse_index: Option<bool>) -> CliRes
                 continue;
             }
             // Files with local changes stay (git warns and leaves them).
-            if is_worktree_entry_dirty(&repo, &work, &eol_cfg, entry, &abs) {
+            if is_worktree_entry_dirty(&repo, &work, &eol_cfg, records, entry, &abs) {
                 continue;
             }
             set_skip_worktree(entry, true);
@@ -317,6 +319,7 @@ fn restore_sparsity_in(repo: &arks_repo::Repository) -> CliResult<()> {
     let dirs: Vec<&str> = dirs.iter().map(String::as_str).collect();
     let lines: Vec<String> = text.lines().map(String::from).collect();
     let _lock = crate::index_lock::hold(repo)?;
+    let records = crate::cmd::file_record::FileRecords::load(repo)?;
     let mut index = read_index_raw(repo)?;
     let unmerged: HashSet<String> = index
         .entries
@@ -346,7 +349,7 @@ fn restore_sparsity_in(repo: &arks_repo::Repository) -> CliResult<()> {
         let abs = work.join(&entry.path);
         let present = fs::symlink_metadata(&abs)
             .is_ok_and(|m| m.file_type().is_file() || m.file_type().is_symlink());
-        if present && is_worktree_entry_dirty(repo, &work, &eol_cfg, entry, &abs) {
+        if present && is_worktree_entry_dirty(repo, &work, &eol_cfg, records, entry, &abs) {
             continue;
         }
         set_skip_worktree(entry, true);
@@ -447,42 +450,15 @@ fn is_worktree_entry_dirty(
     repo: &arks_repo::Repository,
     work: &Path,
     eol_cfg: &crate::cmd::attr::EolConfig,
+    records: crate::cmd::file_record::FileRecords,
     entry: &IndexEntry,
     abs: &Path,
 ) -> bool {
     let Ok(meta) = fs::symlink_metadata(abs) else {
         return false;
     };
-    let ft = meta.file_type();
-    if !ft.is_file() && !ft.is_symlink() {
-        return false;
-    }
-    let is_link = ft.is_symlink();
-    let stands_for_a_link = crate::cmd::entry_mode::stands_for_a_link(repo, entry, &meta);
-    if is_link != (entry.mode == 0o120000) && !stands_for_a_link {
-        return true;
-    }
-    if !is_link && index_stat_matches(entry, &meta) {
-        return false;
-    }
-    if is_link {
-        let Ok(bytes) = crate::cmd::shared::read_link_git_bytes(abs) else {
-            return false;
-        };
-        RawObject::new(ObjectKind::Blob, bytes)
-            .oid(repo.object_format())
-            .ok()
-            != Some(entry.oid)
-    } else {
-        let bytes = match fs::read(abs) {
-            Ok(b) => b,
-            Err(_) => return false,
-        };
-        eol_cfg
-            .worktree_blob_oid(repo, work, &entry.path, Some(&entry.oid), &bytes)
-            .ok()
-            != Some(entry.oid)
-    }
+    (meta.is_file() || meta.file_type().is_symlink())
+        && !worktree_clean(repo, work, eol_cfg, records, &entry.path, Some(entry)).unwrap_or(false)
 }
 
 fn materialize_entry(

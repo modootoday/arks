@@ -35,6 +35,17 @@ pub(crate) fn keep_after_reading(repo: &Repository) -> CliResult<IndexLockGuard>
     )?)
 }
 
+/// An index that cannot be read counts before a lock of another command.
+pub(crate) fn first_readable(
+    repo: &Repository,
+    lock: CliResult<IndexLockGuard>,
+) -> CliResult<IndexLockGuard> {
+    if lock.is_err() {
+        crate::util::read_index(repo)?;
+    }
+    lock
+}
+
 /// A process that is ended by a signal, or by a panic that aborts it, leaves no lock.
 pub(crate) fn end_with_the_process() {
     static ONCE: Once = Once::new();

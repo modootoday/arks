@@ -2,9 +2,7 @@
 
 use super::apply_clean_filter;
 use crate::cmd::entry_mode::mode_before;
-use crate::cmd::shared::{
-    TrustedModes, effective_file_mode, file_times, index_file_mtime, index_stat_matches_clean,
-};
+use crate::cmd::shared::{TrustedModes, effective_file_mode, file_times};
 use crate::error::{CliError, CliResult};
 use crate::util::{
     cwd, expand_sparse_entries_matching, open_repo, read_index_raw, work_tree, write_index,
@@ -138,6 +136,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     // Two `add` runs cannot start from the same index and drop each other's entry (#1015). As in
     // git, a dry run takes the lock too.
     let _lock = crate::index_lock::hold(&repo)?;
+    let records = crate::cmd::file_record::FileRecords::load(&repo)?;
     let mut index = read_index_raw(&repo)?;
 
     // Globs and pathspec magic are resolved to the literal paths they select
@@ -457,7 +456,6 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     // short-circuit; gitformat-index). Uses relative paths when cwd == work.
     if !tracked_idxs.is_empty() {
         let entries = &index.entries;
-        let index_mtime = index_file_mtime(&repo);
         let workers = parallel_workers(tracked_idxs.len());
         let classify_slice = |slice: &[usize]| -> (Vec<String>, Vec<String>) {
             let mut local_dirty = Vec::new();
@@ -496,9 +494,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
                     } else {
                         effective_file_mode(&meta, Some(existing.mode), trusted, None)
                     };
-                    if existing.mode == expected_mode
-                        && index_stat_matches_clean(existing, &meta, index_mtime)
-                    {
+                    if existing.mode == expected_mode && records.hold(existing, &meta) {
                         continue;
                     }
                 }

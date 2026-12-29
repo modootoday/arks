@@ -8,7 +8,7 @@
 //! <https://git-scm.com/docs/git>; the words are those of git 2.56.1.
 
 use crate::cmd::opt_parse::Parsed;
-use crate::cmd::shared::committer_signature;
+use crate::cmd::person::log_identity;
 use crate::error::{CliError, CliResult};
 use crate::reflog::kept::KeptLogs;
 use crate::reflog::{append_line, append_reflog, log_line, log_path_for_ref};
@@ -117,7 +117,7 @@ impl Mover {
         Ok(Self {
             logs: Repository::open(repo.git_dir()).map_err(|e| CliError::Msg(e.to_string()))?,
             kept: KeptLogs::of(repo)?,
-            who: committer_signature().ok(),
+            who: log_identity().ok(),
         })
     }
 

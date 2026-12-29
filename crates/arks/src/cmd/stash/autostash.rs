@@ -6,12 +6,11 @@ use super::cannot_save::NO_INDEX_TREE;
 use super::entry::Says;
 use super::{PushOpts, create_stash, entry, list, stash_drop};
 use crate::cmd::marked::Refusal;
-use crate::cmd::shared::{abbrev_hex, committer_signature, ident_date};
+use crate::cmd::person::log_identity;
+use crate::cmd::shared::abbrev_hex;
 use crate::error::{CliError, CliResult};
 use crate::index_lock::{as_error, keep};
 use crate::util::{open_repo, work_tree};
-use arks_config::{ConfigSet, IdentRole};
-use arks_object::Signature;
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::path::Path;
@@ -68,34 +67,11 @@ fn refused(why: CliError) -> CliError {
 /// Make edits that were set aside the newest entry of the stash. As in git, what was stopped ends
 /// also when `refs/stash` is locked; then only the commit has the edits, and its name is told.
 pub(crate) fn autostash_put(repo: &Repository, edits: Oid) -> bool {
-    let stored = writer().is_ok_and(|who| list::add_as(repo, &edits, "autostash", &who).is_ok());
+    let stored = log_identity().is_ok_and(|who| list::add(repo, &edits, "autostash", &who).is_ok());
     if !stored {
         eprintln!("error: cannot store {}", edits.to_hex());
     }
     stored
-}
-
-/// Who stands in the reflog for such an entry. The commit with the edits is made already, so the
-/// entry does not fail for want of a name: `git stash` stands for what is not set.
-fn writer() -> CliResult<Signature> {
-    let role = IdentRole::Committer;
-    committer_signature().or_else(|_| {
-        let (timestamp, timezone) = ident_date(role)?;
-        let cfg = ConfigSet::load_discovered(&std::env::current_dir()?);
-        let set = |part: &str| {
-            std::env::var(format!("GIT_COMMITTER_{}", part.to_uppercase()))
-                .ok()
-                .or_else(|| cfg.get(&format!("committer.{part}")))
-                .or_else(|| cfg.get(&format!("user.{part}")))
-                .filter(|text| !text.trim().is_empty())
-        };
-        Ok(Signature {
-            name: set("name").unwrap_or_else(|| "git stash".into()),
-            email: set("email").unwrap_or_else(|| "git@stash".into()),
-            timestamp,
-            timezone,
-        })
-    })
 }
 
 /// Bring back edits that were set aside. They become an entry only when they do not apply.

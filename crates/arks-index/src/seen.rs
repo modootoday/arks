@@ -25,6 +25,48 @@ thread_local! {
     /// Index files as this thread has read them first since [`forget_seen_indexes`], or written
     /// them.
     static SEEN: RefCell<Vec<(PathBuf, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
+
+    /// Index files that this thread may put back, each with whether another process has changed
+    /// the entries since.
+    static SAVED: RefCell<Vec<(PathBuf, bool)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// This thread may put `bytes` back.
+pub(crate) fn save(path: &Path, bytes: Vec<u8>) {
+    let_go(path);
+    SAVED.with_borrow_mut(|saved| saved.push((path.to_path_buf(), false)));
+    see(path, bytes);
+}
+
+/// It does not put the index at `path` back any more.
+pub(crate) fn let_go(path: &Path) {
+    SAVED.with_borrow_mut(|saved| saved.retain(|(p, _)| p != path));
+}
+
+/// Fails when another process has changed the entries at `path` since [`save`], also when this
+/// thread has written the index after that.
+pub(crate) fn refuse_put_back(path: &Path) -> Result<(), IndexError> {
+    if SAVED.with_borrow(|saved| saved.iter().any(|(p, changed)| p == path && *changed)) {
+        return Err(IndexError::Changed);
+    }
+    refuse_changed(path)
+}
+
+/// The lock of the index at `path` was taken: the file counts as it is now, and what another
+/// process has changed before is remembered for [`refuse_put_back`].
+pub(crate) fn start_again(path: &Path) {
+    let changed = refuse_changed(path) == Err(IndexError::Changed);
+    forget(path);
+    let is_saved = SAVED.with_borrow_mut(|saved| {
+        let entry = saved.iter_mut().find(|(p, _)| p == path);
+        entry.is_some_and(|(_, known)| {
+            *known |= changed;
+            true
+        })
+    });
+    if let (true, Ok(bytes)) = (is_saved, bytes_of(path)) {
+        see(path, bytes);
+    }
 }
 
 /// Forget what was read: another program had its turn, such as a hook, and what it has changed

@@ -43,6 +43,7 @@ pub(crate) use autostash::{
 };
 
 use crate::cmd::marked::{self, Refusal};
+use crate::cmd::person::log_identity;
 use crate::cmd::shared::{abbrev_hex, commit_signature, committer_signature};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
@@ -185,7 +186,7 @@ pub fn cmd_stash(args: &[String]) -> CliResult<()> {
             let msg = p
                 .value("message")
                 .unwrap_or_else(|| "Created via \"git stash store\".".into());
-            list::add(&repo, &oid, &msg).map_err(|why| {
+            list::add(&repo, &oid, &msg, &log_identity()?).map_err(|why| {
                 let failed = "update_ref failed for ref 'refs/stash'";
                 let oid = oid.to_hex();
                 let text = format!("error: {failed}: {why}\nCannot update refs/stash with {oid}");
@@ -263,6 +264,7 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
         .head_oid()
         .map_err(|_| CliError::fatal("You do not have the initial commit yet"))?;
     let work = work_tree(repo)?;
+    let records = crate::cmd::file_record::FileRecords::load(repo)?;
     let mut index = read_index(repo)?;
     marked::look_at_present_files(repo, &work, &mut index.entries);
     let head_map = commit_entry_map(repo, &head)?;
@@ -308,7 +310,7 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
             w_entries.push(e.clone());
             continue;
         }
-        let found = work_tree_entry(repo, &work, e, staged_change, &eol_cfg, flags)?;
+        let found = work_tree_entry(repo, &work, e, staged_change, &eol_cfg, records, flags)?;
         if found.changed {
             beside += usize::from(found.beside);
             tracked.push(e.path.clone());
@@ -388,10 +390,8 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
 }
 
 fn stash_repo_flags(repo: &Repository) -> (bool, bool) {
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
-    let check_filemode = cfg!(unix) && cfg.get_bool("core.filemode").unwrap_or(true);
-    let check_symlinks = cfg!(unix) && cfg.get_bool("core.symlinks").unwrap_or(true);
-    (check_filemode, check_symlinks)
+    let trusted = crate::cmd::shared::TrustedModes::of(repo);
+    (trusted.execute, cfg!(unix) && trusted.links)
 }
 
 /// Write `oid` (or remove the file when `None`) at `path` and return the
@@ -467,7 +467,8 @@ fn stash_push(o: &PushOpts) -> CliResult<()> {
         }
         return Ok(());
     };
-    list::add(&repo, &c.commit, &c.message).map_err(|why| not_saved(why, o.refused(), o.quiet))?;
+    list::add(&repo, &c.commit, &c.message, &list::saver()?)
+        .map_err(|why| not_saved(why, o.refused(), o.quiet))?;
     if !o.quiet {
         println!("Saved working directory and index state {}", c.message);
     }

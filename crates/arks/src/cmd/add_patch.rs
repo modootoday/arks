@@ -1106,10 +1106,6 @@ fn set_index(repo: &mut Repository, work: &Path, path: &str, side: &Side) -> Cli
     if let Some((mode, bytes)) = side {
         let oid = put_blob(repo, bytes)?;
         let meta = fs::symlink_metadata(work.join(path)).ok();
-        let times = meta
-            .as_ref()
-            .map(crate::cmd::shared::file_times)
-            .unwrap_or((0, 0, 0, 0));
         let mut e = old.unwrap_or(IndexEntry {
             ctime_sec: 0,
             ctime_nsec: 0,
@@ -1126,13 +1122,11 @@ fn set_index(repo: &mut Repository, work: &Path, path: &str, side: &Side) -> Cli
             flags_extended: None,
             path: path.to_string(),
         });
-        e.ctime_sec = times.0;
-        e.ctime_nsec = times.1;
-        e.mtime_sec = times.2;
-        e.mtime_nsec = times.3;
+        if let Some(meta) = &meta {
+            e = e.recorded(meta);
+        }
         e.oid = oid;
         e.mode = *mode;
-        e.size = bytes.len().min(u32::MAX as usize) as u32;
         let same_as_worktree =
             read_worktree(work, path, Some(*mode), trusted).is_some_and(|(_, w)| &w == bytes);
         if !same_as_worktree {

@@ -44,9 +44,19 @@ impl DryRunIndex {
     }
 
     pub(super) fn new(repo: &Repository) -> CliResult<Self> {
-        let index = repo.index_path();
         remove_left_behind(repo.git_dir());
-        let name = format!("{PREFIX}{}", std::process::id());
+        Self::named(repo, &format!("{PREFIX}{}", std::process::id()))
+    }
+
+    /// The one for the hooks of a commit of some paths, with the name that git gives it.
+    pub(super) fn of_paths(repo: &Repository) -> CliResult<Self> {
+        let this = Self::named(repo, &format!("next-index-{}.lock", std::process::id()))?;
+        arks_index::remove_with_index_locks(this.copy.clone());
+        Ok(this)
+    }
+
+    fn named(repo: &Repository, name: &str) -> CliResult<Self> {
+        let index = repo.index_path();
         let copy = repo.git_dir().join(name);
         let _ = fs::remove_file(&copy);
         let this = Self {

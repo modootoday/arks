@@ -34,7 +34,31 @@ pub fn has_wrong_checksum(index: &[u8], hash_kind: OidKind) -> bool {
         && hash_container_bytes(object_format(hash_kind), content).as_bytes() != checksum
 }
 
-pub(crate) fn append_checksum(buf: &mut Vec<u8>, hash_kind: OidKind) {
+/// The checksum at the end of an index that is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Checksum {
+    OfTheContent,
+    /// Zeros: none is computed. A command that asks for the checksum of an index takes them for
+    /// that, see [`has_wrong_checksum`].
+    /// Cite: <https://git-scm.com/docs/git-config#Documentation/git-config.txt-indexskipHash>
+    LeftOut,
+}
+
+impl Checksum {
+    pub fn left_out_if(is_left_out: bool) -> Self {
+        if is_left_out {
+            Self::LeftOut
+        } else {
+            Self::OfTheContent
+        }
+    }
+}
+
+pub(crate) fn append_checksum(buf: &mut Vec<u8>, hash_kind: OidKind, checksum: Checksum) {
+    if checksum == Checksum::LeftOut {
+        buf.resize(buf.len() + checksum_len(hash_kind), 0);
+        return;
+    }
     let digest = hash_container_bytes(object_format(hash_kind), buf);
     buf.extend_from_slice(digest.as_bytes());
 }

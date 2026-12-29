@@ -8,9 +8,11 @@
 //! Cite: `.spec/sot/cloud-agent-dropin.sot.md` §O.
 
 use crate::cmd::entry_mode::{stands_for_a_link, write_link};
+use crate::cmd::file_record::FileRecords;
 use crate::cmd::in_the_way::{InTheWay, edited_below};
 use crate::cmd::replay_room::Room;
-use crate::cmd::shared::{file_mode, file_times, index_stat_matches};
+use crate::cmd::shared::file_mode;
+use crate::cmd::written_file::entry_of_written;
 use crate::error::{CliError, CliResult};
 use crate::util::{read_index, write_index};
 use arks_index::{Index, IndexEntry, sort_entries};
@@ -279,6 +281,7 @@ pub(crate) fn two_way_switch(
     };
     let to_tree = tree_oid_of(repo, to)?;
     let _lock = crate::index_lock::keep(repo)?;
+    let records = FileRecords::load(repo)?;
     let mut index = read_index(repo)?;
     if index.entries.iter().any(|e| e.stage() != 0) {
         return Err(CliError::Msg(
@@ -353,14 +356,14 @@ pub(crate) fn two_way_switch(
             continue;
         }
         if !index_matches(hv) {
-            if index_matches(tv) && worktree_clean(repo, work, &eol_cfg, p, iv)? {
+            if index_matches(tv) && worktree_clean(repo, work, &eol_cfg, records, p, iv)? {
                 continue; // index already holds the target content
             }
             index_matches_to = false;
             conflicts.push(p.to_owned());
             continue;
         }
-        if iv.is_some() && !worktree_clean(repo, work, &eol_cfg, p, iv)? {
+        if iv.is_some() && !worktree_clean(repo, work, &eol_cfg, records, p, iv)? {
             index_matches_to = false;
             conflicts.push(p.to_owned());
             continue;
@@ -445,39 +448,11 @@ pub(crate) fn two_way_switch(
                 fs::set_permissions(&abs, fs::Permissions::from_mode(perm))?;
             }
         }
-        let meta = fs::symlink_metadata(&abs)?;
-        let (ctime_sec, ctime_nsec, mtime_sec, mtime_nsec) = file_times(&meta);
-        #[cfg(unix)]
-        let (dev, ino, uid, gid) = {
-            use std::os::unix::fs::MetadataExt;
-            (meta.dev() as u32, meta.ino() as u32, meta.uid(), meta.gid())
+        let mode = match f.mode {
+            0o120000 | 0o100755 | 0o100644 => f.mode,
+            _ => file_mode(&fs::symlink_metadata(&abs)?),
         };
-        #[cfg(not(unix))]
-        let (dev, ino, uid, gid) = (0, 0, 0, 0);
-        let mut new_entry = IndexEntry {
-            ctime_sec,
-            ctime_nsec,
-            mtime_sec,
-            mtime_nsec,
-            dev,
-            ino,
-            mode: if f.mode == 0o120000 || f.mode == 0o100755 || f.mode == 0o100644 {
-                f.mode
-            } else {
-                file_mode(&meta)
-            },
-            uid,
-            gid,
-            size: if f.mode == 0o120000 {
-                blob.payload.len().min(u32::MAX as usize) as u32
-            } else {
-                meta.len().min(u32::MAX as u64) as u32
-            },
-            oid: f.oid,
-            flags: (p.len().min(0x0fff)) as u16,
-            flags_extended: None,
-            path: p.clone(),
-        };
+        let mut new_entry = entry_of_written(work, &p, f.oid, mode)?;
         if let Ok(pos) = index
             .entries
             .binary_search_by(|e| e.path.as_bytes().cmp(p.as_bytes()))
@@ -521,14 +496,21 @@ pub(crate) fn two_way_switch(
         let carried = if crate::util::quiet() {
             Vec::new()
         } else {
-            carried_worktree_only(repo, work, &eol_cfg, cwd_is_work, &index.entries)?
+            carried_worktree_only(repo, work, &eol_cfg, records, cwd_is_work, &index.entries)?
         };
         let ct = crate::write_tree::build_cache_tree_from_tree(repo, &to_tree, String::new())?;
         (carried, Some(ct))
     } else {
         let t = commit_files(repo, to)?;
-        let (carried, has_staged_diff) =
-            carried_changes_full(repo, work, &eol_cfg, cwd_is_work, &t, &index.entries)?;
+        let (carried, has_staged_diff) = carried_changes_full(
+            repo,
+            work,
+            &eol_cfg,
+            records,
+            cwd_is_work,
+            &t,
+            &index.entries,
+        )?;
         let ct = if !has_staged_diff && !has_intent {
             Some(crate::write_tree::build_cache_tree_from_tree(
                 repo,
@@ -635,21 +617,23 @@ pub(crate) fn ensure_safe_parent_dir(work: &Path, rel: &str) -> CliResult<()> {
     Ok(())
 }
 
-/// Working-tree file matches the index entry (stat shortcut, else content hash).
+/// Working-tree file matches the index entry: by what the index says of it, else by content.
 pub(crate) fn worktree_clean(
     repo: &Repository,
     work: &Path,
     eol_cfg: &crate::cmd::attr::EolConfig,
+    records: FileRecords,
     p: &str,
     entry: Option<&IndexEntry>,
 ) -> CliResult<bool> {
-    worktree_clean_at(repo, work, eol_cfg, false, p, entry)
+    worktree_clean_at(repo, work, eol_cfg, records, false, p, entry)
 }
 
 fn worktree_clean_at(
     repo: &Repository,
     work: &Path,
     eol_cfg: &crate::cmd::attr::EolConfig,
+    records: FileRecords,
     cwd_is_work: bool,
     p: &str,
     entry: Option<&IndexEntry>,
@@ -693,7 +677,7 @@ fn worktree_clean_at(
     if crate::cmd::merge_helpers::executable_bit_changed(repo, e, &meta) {
         return Ok(false);
     }
-    if index_stat_matches(e, &meta) {
+    if records.hold(e, &meta) {
         return Ok(true);
     }
     let abs = if cwd_is_work {
@@ -705,7 +689,10 @@ fn worktree_clean_at(
         let bytes = crate::cmd::shared::read_link_git_bytes(&abs)?;
         Ok(RawObject::new(ObjectKind::Blob, bytes).oid(repo.object_format())? == e.oid)
     } else {
-        let raw = fs::read(&abs)?;
+        // A file that cannot be read is not known to be the same.
+        let Ok(raw) = fs::read(&abs) else {
+            return Ok(false);
+        };
         Ok(eol_cfg.worktree_blob_oid(repo, work, p, Some(&e.oid), &raw)? == e.oid)
     }
 }
@@ -715,13 +702,14 @@ fn carried_worktree_only(
     repo: &Repository,
     work: &Path,
     eol_cfg: &crate::cmd::attr::EolConfig,
+    records: FileRecords,
     cwd_is_work: bool,
     entries: &[IndexEntry],
 ) -> CliResult<Vec<String>> {
     if entries.len() < 256 {
         let mut out = Vec::new();
         for e in entries {
-            if !worktree_clean_at(repo, work, eol_cfg, cwd_is_work, &e.path, Some(e))? {
+            if !worktree_clean_at(repo, work, eol_cfg, records, cwd_is_work, &e.path, Some(e))? {
                 out.push(format!("M\t{}", e.path));
             }
         }
@@ -739,7 +727,15 @@ fn carried_worktree_only(
             handles.push(s.spawn(move || -> CliResult<Vec<String>> {
                 let mut local = Vec::new();
                 for e in chunk {
-                    if !worktree_clean_at(repo, work, eol_cfg, cwd_is_work, &e.path, Some(e))? {
+                    if !worktree_clean_at(
+                        repo,
+                        work,
+                        eol_cfg,
+                        records,
+                        cwd_is_work,
+                        &e.path,
+                        Some(e),
+                    )? {
                         local.push(format!("M\t{}", e.path));
                     }
                 }
@@ -761,6 +757,7 @@ fn carried_changes_full(
     repo: &Repository,
     work: &Path,
     eol_cfg: &crate::cmd::attr::EolConfig,
+    records: FileRecords,
     cwd_is_work: bool,
     t: &HashMap<String, TreeFile>,
     entries: &[IndexEntry],
@@ -805,7 +802,15 @@ fn carried_changes_full(
                 handles.push(s.spawn(move || -> CliResult<Vec<String>> {
                     let mut local = Vec::new();
                     for &(k, e) in chunk {
-                        if !worktree_clean_at(repo, work, eol_cfg, cwd_is_work, k, Some(e))? {
+                        if !worktree_clean_at(
+                            repo,
+                            work,
+                            eol_cfg,
+                            records,
+                            cwd_is_work,
+                            k,
+                            Some(e),
+                        )? {
                             local.push(format!("M\t{k}"));
                         }
                     }
@@ -822,7 +827,7 @@ fn carried_changes_full(
         out.sort_by(|a, b| a[2..].cmp(&b[2..]));
     } else {
         for (k, e) in check_wt {
-            if !worktree_clean_at(repo, work, eol_cfg, cwd_is_work, k, Some(e))? {
+            if !worktree_clean_at(repo, work, eol_cfg, records, cwd_is_work, k, Some(e))? {
                 out.push(format!("M\t{k}"));
             }
         }

@@ -304,17 +304,18 @@ fn commands_at_the_same_time_lose_no_change() {
                     &["remote", "set-branches", "--add", "w", &spec],
                     &["remote", "set-url", "--push", &name, &value],
                 ] {
-                    loop {
+                    for turn in 1.. {
                         let (code, _, why) = run(ARKS, root, args);
                         if code == 0 {
                             break;
                         }
                         // Windows also refuses a name that is about to go.
-                        // `remote` writes the file in place: who looks for the remote just then
-                        // finds an empty file.
+                        // `remote` writes the file in place: who reads it just then finds an
+                        // empty file, or one that ends within a line.
                         let busy = why.contains("could not lock config file")
-                            || why.contains("No such remote");
-                        assert!(busy, "{args:?}: {code} {why}");
+                            || why.contains("No such remote")
+                            || why.contains("bad config line");
+                        assert!(busy && turn < 5000, "{args:?}: {code} {why}");
                     }
                 }
             });

@@ -31,7 +31,8 @@ use arks_oid::Oid;
 
 /// One commit's patch text plus the pieces the matching step needs.
 pub struct PatchText {
-    pub text: String,
+    /// Bytes, because the files of a commit may be in any encoding.
+    pub text: Vec<u8>,
     /// Byte offset where the file diffs start (after metadata, message and
     /// notes): two commits whose diffs are equal match exactly.
     pub diff_offset: usize,
@@ -41,7 +42,7 @@ pub struct PatchText {
 }
 
 impl PatchText {
-    pub fn diff(&self) -> &str {
+    pub fn diff(&self) -> &[u8] {
         &self.text[self.diff_offset..]
     }
 }
@@ -120,7 +121,8 @@ pub fn build(
         specs,
     )?;
     diffcore::transform(content, inner, &mut pairs)?;
-    let mut sections: Vec<String> = Vec::new();
+    let mut text = text.into_bytes();
+    let mut sections: Vec<Vec<u8>> = Vec::new();
     for p in &pairs {
         if p.status() == 'T' {
             sections.push(file_section(
@@ -137,9 +139,12 @@ pub fn build(
             sections.push(file_section(content, inner, p)?);
         }
     }
-    let diff = sections.join("\n");
-    let diff_size = diff.lines().filter(|l| !l.is_empty()).count();
-    text.push_str(&diff);
+    let diff = sections.join(&b'\n');
+    let diff_size = diff
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .count();
+    text.extend(diff);
     Ok(PatchText {
         text,
         diff_offset,
@@ -163,7 +168,7 @@ fn default_funcname(l: &[u8]) -> Option<&[u8]> {
 }
 
 /// One file's part of the patch text.
-fn file_section(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<String> {
+fn file_section(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<Vec<u8>> {
     let old_path = p.old_path().to_string();
     let new_path = p.path().to_string();
     let mut head = match (&p.old, &p.new) {
@@ -177,7 +182,7 @@ fn file_section(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<String>
     {
         head.push_str(&format!(" (mode change {:06o} => {:06o})", a.mode, b.mode));
     }
-    let mut out = format!(" ## {head} ##\n");
+    let mut out = format!(" ## {head} ##\n").into_bytes();
     let a = side_bytes(c, p.old.as_ref())?;
     let b = side_bytes(c, p.new.as_ref())?;
     if p.old.is_some() && p.new.is_some() && a == b {
@@ -195,7 +200,7 @@ fn file_section(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<String>
             "/dev/null"
         };
         // Lines that are not part of a hunk carry a leading space.
-        out.push_str(&format!(" Binary files {an} and {bn} differ\n"));
+        out.extend(format!(" Binary files {an} and {bn} differ\n").bytes());
         return Ok(out);
     }
     let al = xdiff::split_lines(&a);
@@ -209,14 +214,13 @@ fn file_section(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<String>
     let none = |_: usize, _: usize| false;
     let hunks = xdiff::hunks(&ops, &al, ho, &none, &diffcore::emit::is_funcname);
     let pos = xdiff::positions(&ops);
-    let mut bytes: Vec<u8> = Vec::new();
     for h in hunks {
-        bytes.extend_from_slice(b"@@");
+        out.extend_from_slice(b"@@");
         if let Some(f) = diffcore::emit::funcname_by(&al, h.a0, &default_funcname) {
-            bytes.extend_from_slice(format!(" {new_path}: ").as_bytes());
-            bytes.extend_from_slice(f);
+            out.extend_from_slice(format!(" {new_path}: ").as_bytes());
+            out.extend_from_slice(f);
         }
-        bytes.push(b'\n');
+        out.push(b'\n');
         for (i, op) in ops.iter().enumerate().take(h.end).skip(h.start) {
             let (ai, bi) = pos[i];
             let (mark, line) = match op {
@@ -224,14 +228,13 @@ fn file_section(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<String>
                 Op::Del => (b'-', al[ai]),
                 Op::Ins => (b'+', bl[bi]),
             };
-            bytes.push(mark);
-            bytes.extend_from_slice(line);
+            out.push(mark);
+            out.extend_from_slice(line);
             if !line.ends_with(b"\n") {
-                bytes.extend_from_slice(b"\n \\ No newline at end of file\n");
+                out.extend_from_slice(b"\n \\ No newline at end of file\n");
             }
         }
     }
-    out.push_str(&String::from_utf8_lossy(&bytes));
     Ok(out)
 }
 

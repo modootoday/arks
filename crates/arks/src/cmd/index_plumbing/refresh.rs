@@ -4,11 +4,12 @@
 
 use super::unread::Known;
 use super::{CE_INTENT_TO_ADD, CE_SKIP_WORKTREE, Ui, entry_from_stat, has_ext};
-use crate::cmd::shared::{TrustedModes, effective_file_mode, read_link_git_bytes};
+use crate::cmd::attr::EolConfig;
+use crate::cmd::shared::{TrustedModes, effective_file_mode};
 use crate::cmd::submodule_state::open_submodule_repo;
+use crate::cmd::switch_tree::worktree_clean;
 use crate::error::CliResult;
 use arks_index::{CE_VALID, IndexEntry};
-use arks_object::{ObjectKind, RawObject};
 use arks_repo::Repository;
 use std::collections::BTreeSet;
 use std::fs;
@@ -28,6 +29,7 @@ enum Found {
 impl Ui<'_> {
     pub(super) fn refresh(&mut self, really: bool) -> CliResult<()> {
         let trusted = TrustedModes::of(self.repo);
+        let eol_cfg = EolConfig::load(self.repo.common_dir());
         let mut lines = Vec::new();
         let mut unmerged = BTreeSet::new();
         for e in &mut self.index.entries {
@@ -47,11 +49,10 @@ impl Ui<'_> {
             {
                 continue;
             }
-            let file = self.work.join(&e.path);
             let found = if is_submodule {
-                find_submodule(e, &file)
+                find_submodule(e, &self.work.join(&e.path))
             } else {
-                find_file(self.repo, self.known, trusted, e, &file)?
+                find_file(self.repo, &self.work, &eol_cfg, self.known, trusted, e)
             };
             match found {
                 Found::Same => continue,
@@ -94,38 +95,36 @@ fn find_submodule(e: &IndexEntry, dir: &Path) -> Found {
 
 fn find_file(
     repo: &Repository,
+    work: &Path,
+    eol_cfg: &EolConfig,
     known: Known,
     trusted: TrustedModes,
     e: &IndexEntry,
-    file: &Path,
-) -> CliResult<Found> {
-    let Ok(meta) = fs::symlink_metadata(file) else {
-        return Ok(Found::Missing);
+) -> Found {
+    let Ok(meta) = fs::symlink_metadata(work.join(&e.path)) else {
+        return Found::Missing;
     };
     if meta.is_dir() || has_ext(e, CE_INTENT_TO_ADD) {
-        return Ok(Found::Other);
+        return Found::Other;
     }
     if known.is_unchanged(repo, e, &meta) {
-        return Ok(Found::Same);
+        return Found::Same;
     }
-    let (mode, bytes) = if meta.file_type().is_symlink() {
-        (0o120000, read_link_git_bytes(file))
+    let mode = if meta.file_type().is_symlink() {
+        0o120000
     } else {
-        let mode = effective_file_mode(&meta, Some(e.mode), trusted, None);
-        (mode, fs::read(file))
+        effective_file_mode(&meta, Some(e.mode), trusted, None)
     };
     // A file that cannot be read is not known to be the same.
-    let Ok(bytes) = bytes else {
-        return Ok(Found::Other);
-    };
-    let oid = RawObject::new(ObjectKind::Blob, bytes).oid(repo.object_format())?;
-    if (oid, mode) != (e.oid, e.mode) {
-        return Ok(Found::Other);
+    if mode != e.mode
+        || !worktree_clean(repo, work, eol_cfg, known.records, &e.path, Some(e)).unwrap_or(false)
+    {
+        return Found::Other;
     }
-    Ok(Found::Touched(IndexEntry {
+    Found::Touched(IndexEntry {
         mode,
         flags: e.flags,
         flags_extended: e.flags_extended,
-        ..entry_from_stat(&e.path, oid, &meta)
-    }))
+        ..entry_from_stat(&e.path, e.oid, &meta)
+    })
 }

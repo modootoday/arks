@@ -1347,7 +1347,9 @@ pub(crate) fn sync_index_to_tree(
         2
     };
     if existing_index.as_ref().is_some_and(|ex| {
-        ex.version == version && ex.extensions.is_empty() && ex.entries == entries
+        (ex.version == version || ex.version == 4)
+            && ex.extensions.is_empty()
+            && ex.entries == entries
     }) {
         return Ok(());
     }
@@ -1357,8 +1359,11 @@ pub(crate) fn sync_index_to_tree(
         extensions: Vec::new(),
     };
     let unchanged = |e: &IndexEntry| no_hidden_edit(repo, work_tree, e);
+    let settings = repo.index_settings()?;
+    let checksum = arks_index::Checksum::left_out_if(settings.leaves_out_checksum());
+    let form = arks_index::IndexForm::at(&index_path, checksum, || settings.new_version());
     index
-        .write_path_checked(&index_path, oid_kind, None, &unchanged)
+        .write_path_checked(&index_path, form, oid_kind, None, &unchanged)
         .map_err(not_synced)?;
     note_index(&index_path);
     Ok(())

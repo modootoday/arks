@@ -11,7 +11,7 @@ use crate::cmd::replay::{
 };
 use crate::cmd::replay_room::{Room, would_be_overwritten};
 use crate::cmd::replay_undo::Before;
-use crate::cmd::shared::resolve_rev;
+use crate::cmd::shared::{is_ancestor, resolve_rev};
 use crate::cmd::stash::autostash_set_aside;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree};
@@ -177,6 +177,10 @@ pub(crate) fn rebase_onto(upstream_rev: &str, aside: Option<&Aside>) -> CliResul
             "Successfully rebased."
         }
     );
+    let repo = open_repo()?;
+    if commits.is_empty() && is_ancestor(&repo, &head, &upstream)? {
+        crate::cmd::hook_points::post_merge(&repo, false);
+    }
     Ok(())
 }
 

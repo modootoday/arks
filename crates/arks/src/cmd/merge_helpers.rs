@@ -496,6 +496,7 @@ pub(crate) fn trivial_merge(
     let t = tree_sides(repo, theirs)?;
     let work = work_tree(repo)?;
     let _lock = crate::index_lock::hold(repo)?;
+    let records = super::file_record::FileRecords::load(repo)?;
     let index = read_index(repo)?;
     let mut keys: Vec<&String> = b.keys().chain(o.keys()).chain(t.keys()).collect();
     keys.sort();
@@ -542,8 +543,9 @@ pub(crate) fn trivial_merge(
             }
         }
     }
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     for (path, _) in &writes {
-        if !worktree_matches_index(repo, &work, &index.entries, path) {
+        if !worktree_matches_index(repo, &work, &eol_cfg, &index.entries, records, path) {
             return Err(CliError::Exit(
                 2,
                 format!("error: Entry '{path}' not uptodate. Cannot merge."),
@@ -592,34 +594,13 @@ pub(crate) fn executable_bit_changed(
 pub(crate) fn worktree_matches_index(
     repo: &Repository,
     work: &Path,
+    eol_cfg: &crate::cmd::attr::EolConfig,
     entries: &[IndexEntry],
+    records: super::file_record::FileRecords,
     path: &str,
 ) -> bool {
-    let abs = work.join(path);
     let entry = entries.iter().find(|e| e.path == path && e.stage() == 0);
-    match (entry, fs::symlink_metadata(&abs)) {
-        (None, Err(_)) => true,
-        (None, Ok(_)) => false,
-        // No file by design (sparse checkout): nothing local to lose.
-        (Some(e), Err(_)) => e.is_skip_worktree(),
-        (Some(e), Ok(meta)) => {
-            if executable_bit_changed(repo, e, &meta) {
-                return false;
-            }
-            if meta.is_file() && crate::cmd::shared::index_stat_matches(e, &meta) {
-                return true;
-            }
-            let bytes = if meta.file_type().is_symlink() {
-                crate::cmd::shared::read_link_git_bytes(&abs).unwrap_or_default()
-            } else {
-                fs::read(&abs).unwrap_or_default()
-            };
-            RawObject::new(ObjectKind::Blob, bytes)
-                .oid(repo.object_format())
-                .ok()
-                == Some(e.oid)
-        }
-    }
+    super::switch_tree::worktree_clean(repo, work, eol_cfg, records, path, entry).unwrap_or(false)
 }
 
 /// Run the in-process one-file merge over every unmerged path (merge-index

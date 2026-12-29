@@ -130,8 +130,5 @@ pub(crate) fn edited(repo: &Repository, work: &Path, e: &IndexEntry) -> CliResul
 
 /// Does the mode of a work-tree file count (`core.fileMode`)?
 pub(crate) fn mode_counts(repo: &Repository) -> bool {
-    cfg!(unix)
-        && arks_config::ConfigSet::load(Some(repo.common_dir()))
-            .get_bool("core.filemode")
-            .unwrap_or(true)
+    crate::cmd::shared::trust_filemode(repo)
 }

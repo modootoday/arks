@@ -18,7 +18,7 @@ pub use renames::RenameChoice;
 
 use crate::cmd::shared::{
     collapse_untracked_dirs_sorted, collect_untracked_sorted, commit_tree_fast, file_mode,
-    index_contains_path, index_file_mtime, index_stat_matches_clean, tree_entry_at,
+    index_contains_path, tree_entry_at,
 };
 use crate::cmd::submodule_state::{
     IgnoreSubmodules, SubmoduleIgnoreConfig, SubmoduleState, inspect_submodule,
@@ -115,9 +115,9 @@ struct WorktreeCheckCtx<'a> {
     eol_cfg: &'a crate::cmd::attr::EolConfig,
     cwd_is_work: bool,
     format: arks_store::ObjectFormat,
+    records: crate::cmd::file_record::FileRecords,
     check_filemode: bool,
     check_symlinks: bool,
-    index_mtime: Option<(u32, u32)>,
     sub_ignore: &'a SubmoduleIgnoreConfig,
     cli_ignore_submodules: Option<IgnoreSubmodules>,
     depth: u8,
@@ -165,13 +165,16 @@ fn check_worktree_entry(
         return Ok((Some((e.path.clone(), 'M')), None));
     }
     // Skip re-hash when index stat cache matches and entry is not racily clean.
-    if index_stat_matches_clean(e, &meta, ctx.index_mtime) {
+    if ctx.records.hold(e, &meta) {
         return Ok((None, None));
     }
     let bytes = if is_link {
         crate::cmd::shared::read_link_git_bytes(abs)?
     } else {
-        let raw = fs::read(abs)?;
+        // A file that cannot be read is not known to be the same.
+        let Ok(raw) = fs::read(abs) else {
+            return Ok((Some((e.path.clone(), 'M')), None));
+        };
         ctx.eol_cfg
             .normalize_checkin_for_entry(ctx.repo, ctx.work, &e.path, Some(&e.oid), &raw)
             .into_owned()
@@ -454,13 +457,14 @@ pub(crate) fn collect_inner(
     let work = work_tree(repo)?;
     let cwd_opt = crate::util::cwd().ok();
     let cwd_is_work = cwd_opt.as_deref() == Some(work.as_path());
+    let records = crate::cmd::file_record::FileRecords::load(repo)?;
     let index = read_index_raw(repo)?;
     let common_dir = repo.common_dir().to_path_buf();
     let eol_cfg = crate::cmd::attr::EolConfig::load(&common_dir);
     let repo_cfg = arks_config::ConfigSet::load(Some(&common_dir));
     let sub_ignore = SubmoduleIgnoreConfig::load(&work, &repo_cfg);
-    let check_filemode = cfg!(unix) && repo_cfg.get_bool("core.filemode").unwrap_or(true);
-    let check_symlinks = repo_cfg.get_bool("core.symlinks").unwrap_or(true);
+    let trusted = crate::cmd::shared::TrustedModes::of(repo);
+    let (check_filemode, check_symlinks) = (trusted.execute, trusted.links);
     let (branch, head_abbrev) = match crate::cmd::unreadable_refs::head(repo)? {
         None => (None, None),
         Some(RefTarget::Symbolic(s)) => (
@@ -585,9 +589,9 @@ pub(crate) fn collect_inner(
         eol_cfg: &eol_cfg,
         cwd_is_work,
         format,
+        records,
         check_filemode,
         check_symlinks,
-        index_mtime: index_file_mtime(repo),
         sub_ignore: &sub_ignore,
         cli_ignore_submodules,
         depth,
@@ -1097,7 +1101,7 @@ mod tests {
             format: arks_store::ObjectFormat::Sha1,
             check_filemode: false,
             check_symlinks: true,
-            index_mtime: None,
+            records: crate::cmd::file_record::FileRecords::load(&repo).unwrap(),
             sub_ignore: &sub_ignore,
             cli_ignore_submodules: None,
             depth: 0,

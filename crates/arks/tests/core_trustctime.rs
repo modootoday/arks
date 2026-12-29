@@ -17,6 +17,7 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -228,9 +229,23 @@ fn touch_ctime(cases: &[&Case]) {
     // Out of the second the index was written in, so no entry is racily clean.
     std::thread::sleep(std::time::Duration::from_millis(1100));
     for c in cases {
-        let third = c.shared.with_extension("third");
-        fs::hard_link(&c.shared, &third).unwrap();
+        new_ctime(&c.shared);
+    }
+}
+
+/// Make and remove a third name until the ctime is in a later second: a clock that is set back
+/// during the wait leaves it in the same one.
+fn new_ctime(shared: &Path) {
+    let ctime = || fs::metadata(shared).unwrap().ctime();
+    let before = ctime();
+    let third = shared.with_extension("third");
+    loop {
+        fs::hard_link(shared, &third).unwrap();
         fs::remove_file(&third).unwrap();
+        if ctime() > before {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
 
@@ -346,7 +361,8 @@ fn matches_stock_git_oracle() {
 /// the common config, then that worktree's own `config.worktree`, not the main
 /// worktree's (git-config(1) `--worktree`; measured: stock git 2.43.0, host, advisory).
 /// `read-tree -m -u` shows it: a hard-linked `a.txt` whose ctime alone changed. Each
-/// scenario runs in its own repository. (`diff` still reads `core.filemode` and the
+/// scenario runs in its own repository. `core.checkStat=minimal` leaves the ctime out as
+/// well and is read in the same place. (`diff` still reads `core.filemode` and the
 /// end-of-line settings from the common directory, as on `v2.0`; that scope is a
 /// separate issue.)
 #[test]
@@ -380,10 +396,20 @@ fn linked_worktree_reads_its_own_config_worktree() {
         "GIT_CONFIG_COUNT",
         "include",
     ];
-    for (&tool, ext) in tools.iter().flat_map(|t| exts.map(|e| (t, e))) {
+    let ctime = "trustctime = false";
+    let settings = exts.map(|ext| (ext, ctime, &scenarios[..]));
+    let stat = ["true", "false"].map(|ext| (ext, "checkStat = minimal", &scenarios[3..]));
+    let settings = settings.iter().chain(&stat);
+    for (&tool, &(ext, setting, scenarios)) in
+        settings.flat_map(|s| tools.iter().map(move |t| (t, s)))
+    {
         for (i, (holder, at, refused)) in scenarios.iter().enumerate() {
             let refused = &(*refused || ext != "true");
-            let base = root.join(format!("{tool:?}{}{i}", ext.trim_start_matches('-')));
+            let base = root.join(format!(
+                "{tool:?}{}{}{i}",
+                &setting[..5],
+                ext.trim_start_matches('-')
+            ));
             fs::create_dir_all(&base).unwrap();
             let m = base.join("m");
             run_ok(tool, &base, &["init", "-q", "-b", "main", "m"]);
@@ -417,7 +443,7 @@ fn linked_worktree_reads_its_own_config_worktree() {
             };
             if ext == "include" {
                 let included = base.join("trustctime.inc");
-                fs::write(&included, "[core]\n\ttrustctime = false\n").unwrap();
+                fs::write(&included, format!("[core]\n\t{setting}\n")).unwrap();
                 fs::write(
                     admin.join("config.worktree"),
                     format!("[include]\n\tpath = {}\n", included.display()),
@@ -426,19 +452,18 @@ fn linked_worktree_reads_its_own_config_worktree() {
             } else {
                 fs::write(
                     admin.join("config.worktree"),
-                    "[core]\n\ttrustctime = false\n",
+                    format!("[core]\n\t{setting}\n"),
                 )
                 .unwrap();
             }
             std::thread::sleep(std::time::Duration::from_millis(1100));
             for w in ["m", "lw"] {
-                let shared = base.join(format!("{w}.shared"));
-                let third = shared.with_extension("third");
-                fs::hard_link(&shared, &third).unwrap();
-                fs::remove_file(&third).unwrap();
+                new_ctime(&base.join(format!("{w}.shared")));
             }
             let dir = base.join(at);
-            let what = format!("{tool:?}: extension {ext}, config.worktree of {holder}, in {at}");
+            let what = format!(
+                "{tool:?}: {setting}, extension {ext}, config.worktree of {holder}, in {at}"
+            );
             let global = base.join("global.gitconfig");
             fs::write(&global, "[extensions]\n\tworktreeConfig = true\n").unwrap();
             let mut cmd = tool_cmd(tool, &dir, (ext == "global").then_some(global.as_path()));

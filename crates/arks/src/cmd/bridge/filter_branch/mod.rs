@@ -21,6 +21,7 @@ mod tree;
 use super::proc::sq;
 use crate::cmd::revwalk::{self, Order, RevOpts};
 use crate::cmd::shared::resolve_rev;
+use crate::cmd::switch_tree::worktree_clean;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index};
 use arks_object::{Commit, ObjectKind, RawObject, Signature};
@@ -197,6 +198,8 @@ fn abs(base: &Path, p: &str) -> PathBuf {
 
 /// git's `require_clean_work_tree` for "rewrite branches".
 fn require_clean(repo: &Repository, top: &Path) -> CliResult<()> {
+    let records = crate::cmd::file_record::FileRecords::load(repo)?;
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     let index = read_index(repo)?;
     let head: HashMap<String, (Oid, u32)> = match repo.head_oid() {
         Ok(h) => crate::cmd::switch_tree::commit_files(repo, &h)?
@@ -215,26 +218,11 @@ fn require_clean(repo: &Repository, top: &Path) -> CliResult<()> {
         staged = true;
     }
     let mut unstaged = false;
-    let ctime = crate::cmd::shared::CtimeCheck::load(repo)?;
     for e in &stage0 {
         if e.mode == 0o160000 {
             continue;
         }
-        let abs = top.join(&e.path);
-        let Ok(meta) = fs::symlink_metadata(&abs) else {
-            unstaged = true;
-            break;
-        };
-        if crate::cmd::diffcore::sources::stat_clean(e, &meta, ctime) {
-            continue;
-        }
-        let bytes = if meta.file_type().is_symlink() {
-            crate::cmd::shared::read_link_git_bytes(&abs)?
-        } else {
-            fs::read(&abs)?
-        };
-        let oid = RawObject::new(ObjectKind::Blob, bytes).oid(repo.object_format())?;
-        if oid != e.oid || crate::cmd::shared::file_mode(&meta) != e.mode && e.mode != 0o120000 {
+        if !worktree_clean(repo, top, &eol_cfg, records, &e.path, Some(e))? {
             unstaged = true;
             break;
         }

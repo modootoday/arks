@@ -289,6 +289,7 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
         let cwd_is_work = crate::util::cwd().ok().is_some_and(|c| {
             diffcore::normalize_for_prefix(&c) == diffcore::normalize_for_prefix(&work)
         });
+        let wt_ctx = DiffWorktreeCtx::load_with_opts(&repo, &work, o.ignore_submodules)?;
         let entries = read_index(&repo)?.entries;
         let mut unmerged = BTreeSet::new();
         let mut stage0 = Vec::with_capacity(entries.len());
@@ -301,7 +302,6 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
                 stage0.push(e);
             }
         }
-        let wt_ctx = DiffWorktreeCtx::load_with_opts(&repo, &work, o.ignore_submodules)?;
         let pairs = if stage0.len() >= 256 {
             let workers = std::thread::available_parallelism()
                 .map(|n| n.get())
@@ -359,6 +359,7 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
         };
         (pairs, Vec::new(), unmerged)
     } else {
+        let wt_ctx = DiffWorktreeCtx::load_with_opts(&repo, &work, o.ignore_submodules)?;
         let (index, unmerged) = index_entries(&repo)?;
         let index_map = || -> BTreeMap<String, Side> {
             index
@@ -367,7 +368,6 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
                 .collect()
         };
         let worktree_map = || -> CliResult<BTreeMap<String, Side>> {
-            let wt_ctx = DiffWorktreeCtx::load_with_opts(&repo, &work, o.ignore_submodules)?;
             let mut m = BTreeMap::new();
             for (p, e) in &index {
                 if let Some(s) = worktree_side_with_ctx(&repo, &work, &wt_ctx, e, true)? {

@@ -4,7 +4,7 @@
 //! Cite: <https://git-scm.com/docs/gitformat-index>
 
 use crate::error::IndexError;
-use crate::seen::{end_first, forget, refuse_changed};
+use crate::seen::{end_first, refuse_changed, start_again};
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -181,7 +181,7 @@ fn guard(index_path: &Path, stays: bool) -> Result<IndexLockGuard, IndexError> {
     let lock = index_lock_path(index_path);
     let made = take(lock.clone(), stays)?;
     if made {
-        forget(index_path);
+        start_again(index_path);
     }
     Ok(IndexLockGuard {
         lock: made.then_some(lock),

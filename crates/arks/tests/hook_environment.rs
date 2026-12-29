@@ -1,4 +1,5 @@
-//! What the hook of a user finds in its environment (#1166, #1187).
+//! What the hook of a user finds in its environment (#1166, #1187), and an empty `GIT_DIR`
+//! or `GIT_WORK_TREE` (#1188).
 //!
 //! Git behaviour: githooks(5) and git(1); the values and messages are those of git 2.43.0
 //! and 2.56.1. The hooks are scripts with modes, so these tests are for Unix only.
@@ -366,5 +367,41 @@ fn a_hook_that_refuses_has_said_why() {
         fs::write(&file, text).unwrap();
         let out = place.command("r", &[], commit);
         assert_eq!((out.status.code(), err(&out)), (Some(code), said), "{text}");
+    }
+}
+
+#[test]
+fn an_empty_name_is_no_repository_and_no_work_tree() {
+    let place = Place::new();
+    let no_dir = "fatal: not a git repository: ''\n";
+    let no_tree = "fatal: The empty string is not a valid path\n";
+    let none = "fatal: not a git repository (or any of the parent directories): .git\n";
+    let (dir, tree) = (("GIT_DIR", ""), ("GIT_WORK_TREE", ""));
+    #[rustfmt::skip]
+    let rows: Vec<(&str, Vars, &str, i32, &str)> = vec![
+        ("r", vec![dir], "rev-parse --git-dir", 128, no_dir),
+        ("r", vec![dir], "status -s", 128, no_dir),
+        ("r", vec![dir, tree], "status -s", 128, no_dir),
+        ("r", vec![], "--git-dir= status -s", 128, no_dir),
+        ("r", vec![tree], "rev-parse --show-toplevel", 128, no_tree),
+        ("r", vec![tree], "log -1", 128, no_tree),
+        ("r", vec![tree], "diff", 128, no_tree),
+        ("r/.git", vec![tree], "rev-parse HEAD", 128, no_tree),
+        ("r", vec![("GIT_DIR", ".git"), tree], "status -s", 128, no_tree),
+        ("r", vec![], "--work-tree= status -s", 128, no_tree),
+        (".", vec![tree], "status", 128, none),
+        ("r", vec![dir], "config core.bare", 1, ""),
+        ("r", vec![dir], "hash-object a", 0, ""),
+        ("r", vec![dir], "check-ref-format refs/heads/x", 0, ""),
+        ("r", vec![dir], "shortlog", 0, ""),
+        ("r", vec![dir, tree], "shortlog -s", 0, ""),
+        ("r", vec![dir], "log -1", 128, no_dir),
+        ("r", vec![tree], "version", 0, ""),
+    ];
+    for (cwd, envs, line, code, said) in rows {
+        let out = place.command(cwd, &envs, line);
+        let seen = (out.status.code(), err(&out));
+        let what = format!("{cwd} {envs:?} {line}");
+        assert_eq!(seen, (Some(code), said.to_string()), "{what}");
     }
 }

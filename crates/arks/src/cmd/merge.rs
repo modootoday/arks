@@ -7,7 +7,9 @@
 use crate::cmd::hook_points;
 use crate::cmd::in_the_way::refuse_ignored;
 use crate::cmd::merge_autostash::{after_a_squash, around, bring_back, forget, keep_as_entry};
+use crate::cmd::merge_message::{MessageRules, leave_open, message_of_merge};
 use crate::cmd::merge_options::Ff;
+use crate::cmd::merge_options::makes_a_commit;
 use crate::cmd::shared::{commit_signature, current_branch_name, is_ancestor, resolve_rev};
 use crate::cmd::switch_tree::{of_a_merge, two_way_switch};
 use crate::error::{CliError, CliResult};
@@ -22,6 +24,8 @@ use arks_store::ObjectStore;
 #[derive(Clone)]
 struct MergeOpts {
     ff: Ff,
+    /// The strategy does not count for this one. It matters where there is no commit yet.
+    no_ff_given: bool,
     commit: bool,
     squash: bool,
     stat: bool,
@@ -155,7 +159,12 @@ pub(crate) fn merge_after(
         ),
     };
     let o = MergeOpts {
-        ff,
+        no_ff_given: ff == Ff::Never,
+        ff: if makes_a_commit(&strategies) {
+            Ff::Never
+        } else {
+            ff
+        },
         commit,
         squash,
         stat,
@@ -206,6 +215,18 @@ fn wants_autostash(p: &crate::cmd::opt_parse::Parsed) -> bool {
     })
 }
 
+impl MergeOpts {
+    fn rules(&self) -> MessageRules {
+        MessageRules {
+            no_verify: self.no_verify,
+            signoff: self.signoff,
+            edit: self.edit,
+            cleanup: self.cleanup,
+            no_ff: self.ff == Ff::Never,
+        }
+    }
+}
+
 /// Merge one name or several.
 fn merge_named(positional: &[String], o: &MergeOpts) -> CliResult<()> {
     if positional.len() > 1 {
@@ -221,6 +242,7 @@ fn merge_named(positional: &[String], o: &MergeOpts) -> CliResult<()> {
             into_name: o.into_name.clone(),
             log: o.log,
             autostash: o.autostash,
+            rules: o.rules(),
         };
         return match crate::cmd::merge_many::merge_heads(positional, &many)? {
             crate::cmd::merge_many::ManyOutcome::Single(one) => merge_one(&one, o),
@@ -350,21 +372,6 @@ fn tell(line: String) {
     println!("{line}");
 }
 
-/// The files of a merge that goes on with the next `commit`.
-fn leave_open(
-    repo: &arks_repo::Repository,
-    theirs: &arks_oid::Oid,
-    message: &str,
-    o: &MergeOpts,
-) -> CliResult<()> {
-    let mode = if o.ff == Ff::Never { "no-ff" } else { "" };
-    let git_dir = repo.git_dir();
-    std::fs::write(git_dir.join("MERGE_HEAD"), format!("{}\n", theirs.to_hex()))?;
-    std::fs::write(git_dir.join("MERGE_MSG"), message)?;
-    std::fs::write(git_dir.join("MERGE_MODE"), mode)?;
-    Ok(())
-}
-
 /// Take the work tree and the index of a fast-forward along. Only there git reads
 /// `--no-overwrite-ignore`.
 fn move_to(
@@ -417,11 +424,11 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
         name,
     )?;
     let Some(head) = crate::cmd::pull::head_if_born(&repo)? else {
-        return match (o.squash, o.ff) {
+        return match (o.squash, o.no_ff_given) {
             (true, _) => Err(CliError::fatal(
                 "Squash commit into empty head not supported yet",
             )),
-            (_, Ff::Never) => Err(CliError::fatal(
+            (_, true) => Err(CliError::fatal(
                 "Non-fast-forward commit does not make sense into an empty head",
             )),
             _ => crate::cmd::pull::start_branch(&repo, &theirs),
@@ -452,7 +459,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
         plain.autostash = false;
         return around(o.squash && !fast_forward, || merge_one(name, &plain));
     }
-    if fast_forward && o.strategy.as_deref() != Some("ours") {
+    if fast_forward {
         // Fast-forward keeps non-conflicting local changes (two-way switch).
         let work = work_tree(&repo)?;
         let lock = hold_to_move(&repo, &head, &theirs, o.quiet)?;
@@ -462,7 +469,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
         let (from, to) = (hex(&head), hex(&theirs));
         say(format!("Updating {from}..{to}\nFast-forward"));
         if o.squash {
-            say("Squash commit -- not updating HEAD".to_string());
+            println!("Squash commit -- not updating HEAD");
             write_squash_msg(&repo, &head, &theirs)?;
         } else {
             match repo.head_target()? {
@@ -587,7 +594,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
                 let conflicts_only = msg[msg.find("\n# Conflicts:").unwrap_or(0)..].to_string();
                 std::fs::write(repo.git_dir().join("MERGE_MSG"), conflicts_only)?;
             } else {
-                leave_open(&repo, &theirs, &msg, o)?;
+                leave_open(&repo, &msg, &[theirs], o.ff == Ff::Never)?;
             }
             // A conflicted path with no common-ancestor stage was added on
             // both sides: `CONFLICT (add/add)`.
@@ -637,7 +644,8 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
             }
             crate::cmd::rerere::auto_rerere(&repo, None)?;
             if o.squash {
-                say("Squash commit -- not updating HEAD".to_string());
+                drop(lock);
+                hook_points::end_of_squash(&repo);
             }
             tell("Automatic merge failed; fix conflicts and then commit the result.".to_string());
             return Err(CliError::silent(1));
@@ -649,13 +657,11 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     drop(lock);
     if o.squash {
         write_squash_msg(&repo, &head, &theirs)?;
-        say("Squash commit -- not updating HEAD".to_string());
-        if !o.quiet {
-            eprintln!("Automatic merge went well; stopped before committing as requested");
-        }
+        hook_points::end_of_squash(&repo);
+        eprintln!("Automatic merge went well; stopped before committing as requested");
         return Ok(());
     }
-    let mut msg = match &o.message {
+    let msg = match &o.message {
         Some(m) => {
             let mut m = m.clone();
             if !m.ends_with('\n') && o.cleanup != crate::cmd::trailers::Cleanup::Verbatim {
@@ -666,44 +672,15 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
         None => default_merge_message(&repo, name, &head, &theirs, o)?,
     };
     if !o.commit {
-        leave_open(&repo, &theirs, &msg, o)?;
-        if !o.quiet {
-            eprintln!("Automatic merge went well; stopped before committing as requested");
-        }
+        leave_open(&repo, &msg, &[theirs], o.ff == Ff::Never)?;
+        eprintln!("Automatic merge went well; stopped before committing as requested");
         return Ok(());
     }
-    hook_points::before_merge_commit(&repo, o.no_verify, &mut msg, &theirs, o.ff == Ff::Never)?;
-    if o.signoff {
-        msg = crate::cmd::core::add_signoff(&msg, false);
-    }
-    if o.edit {
-        let path = repo.git_dir().join("MERGE_MSG");
-        std::fs::write(&path, &msg)?;
-        if let Some(editor) = ["ARKS_EDITOR", "GIT_EDITOR", "EDITOR"]
-            .iter()
-            .find_map(|v| std::env::var(v).ok().filter(|s| !s.is_empty()))
-        {
-            let ok = crate::cmd::hooks::shell_command()
-                .arg("-c")
-                .arg(format!("{editor} \"$@\""))
-                .arg(&editor)
-                .arg(crate::cmd::hooks::shell_path_arg(&path))
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if !ok {
-                return Err(CliError::Exit(1, "error: editor failed".into()));
-            }
-        }
-        msg = std::fs::read_to_string(&path)?;
-        let _ = std::fs::remove_file(&path);
-    }
-    let mut msg = crate::cmd::trailers::cleanup(&msg, o.cleanup, o.edit);
-    hook_points::message_of_merge(&repo, o.no_verify, &mut msg, &theirs, o.ff == Ff::Never)?;
+    let msg = message_of_merge(&repo, &msg, &[theirs], o.rules())?;
     let author = match commit_signature() {
         Ok(author) => author,
         Err(e) => {
-            leave_open(&repo, &theirs, &msg, o)?;
+            leave_open(&repo, &msg, &[theirs], o.ff == Ff::Never)?;
             return Err(crate::cmd::merge_options::unknown(e));
         }
     };
@@ -719,7 +696,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     let (do_sign, key) = crate::cmd::sign::want_sign_commit(&o.sign_args, &repo)?;
     if do_sign && let Err(e) = crate::cmd::sign::sign_commit(&repo, &mut commit, key.as_deref()) {
         // git leaves the merge in progress when the commit cannot be signed.
-        leave_open(&repo, &theirs, &commit.message, o)?;
+        leave_open(&repo, &commit.message, &[theirs], o.ff == Ff::Never)?;
         eprintln!("{e}");
         return Err(CliError::fatal("failed to write commit object"));
     }
@@ -802,6 +779,7 @@ fn refuse_dirty_tracked(
     touched: &std::collections::HashSet<String>,
 ) -> CliResult<()> {
     let head = crate::cmd::switch_tree::commit_files(repo, &repo.head_oid()?)?;
+    let records = crate::cmd::file_record::FileRecords::load(repo)?;
     let index = crate::util::read_index(repo)?;
     let work = work_tree(repo)?;
     let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
@@ -818,6 +796,7 @@ fn refuse_dirty_tracked(
                     repo,
                     &work,
                     &eol_cfg,
+                    records,
                     &e.path,
                     Some(e),
                 )?

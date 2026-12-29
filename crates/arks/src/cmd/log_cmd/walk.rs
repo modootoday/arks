@@ -21,7 +21,7 @@ pub(super) fn line_log_select(
     opts: &LogOpts,
     paths: &[String],
     list: &mut Vec<Walked>,
-) -> CliResult<HashMap<Oid, String>> {
+) -> CliResult<HashMap<Oid, Vec<u8>>> {
     if !paths.is_empty() {
         return Err(CliError::fatal(
             "-L<range>:<file> cannot be used with pathspec",
@@ -56,7 +56,7 @@ pub(super) fn line_log_select(
     let mut all: Vec<Option<Walked>> = list.drain(..).map(Some).collect();
     for s in shown {
         if let Some(w) = all[s.index].take() {
-            patches.insert(w.oid, format!("\n{}", s.patch.unwrap_or_default()));
+            patches.insert(w.oid, [b"\n", &s.patch.unwrap_or_default()[..]].concat());
             keep.push(w);
         }
     }

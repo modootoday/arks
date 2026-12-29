@@ -531,6 +531,7 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
     };
     let lock = hold_to_pick(&repo, op, o)?;
     // The index must match HEAD unless the result is not committed.
+    let records = crate::cmd::file_record::FileRecords::load(&repo)?;
     let index = read_index(&repo)?;
     let head_map = commit_files(&repo, &head)?;
     let staged = |e: &arks_index::IndexEntry| {
@@ -583,8 +584,9 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
         // The merge itself refuses to write over a file without an entry.
         let sides = (base_map.get(*p), head_map.get(*p), theirs_map.get(*p));
         let moves = crate::cmd::switch_tree::moves_submodule(sides.0, sides.1, sides.2);
-        let worktree_dirty =
-            entry.is_some() && !moves && !worktree_clean(&repo, &work, &eol_cfg, p, entry)?;
+        let worktree_dirty = entry.is_some()
+            && !moves
+            && !worktree_clean(&repo, &work, &eol_cfg, records, p, entry)?;
         let index_dirty = o.no_commit && entry.map_or_else(|| head_map.contains_key(*p), staged);
         if worktree_dirty || index_dirty {
             dirty.push((*p).clone());

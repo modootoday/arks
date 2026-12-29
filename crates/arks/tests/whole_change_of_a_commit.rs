@@ -392,3 +392,73 @@ fn patch_id_counts_the_names_of_a_binary_file() {
         }
     }
 }
+
+#[test]
+fn format_patch_leaves_out_what_upstream_has() {
+    let dir = TempDir::new().unwrap();
+    for (name, upstream, topic) in pairs_of_changes() {
+        let root = history(&dir, name, &upstream, &topic);
+        let subjects = |program: &str| -> Vec<String> {
+            let args = [
+                "format-patch",
+                "--stdout",
+                "--ignore-if-in-upstream",
+                "upstream..topic",
+            ];
+            let out = run(program, &root, &args);
+            assert!(out.status.success(), "{name} {program}");
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|line| line.starts_with("Subject: "))
+                .map(str::to_string)
+                .collect()
+        };
+        assert_eq!(subjects(ARKS), subjects("git"), "{name}");
+    }
+}
+
+#[test]
+fn patch_id_has_the_hash_of_the_repository() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("r");
+    fs::create_dir(&root).unwrap();
+    git(
+        &root,
+        &["init", "-q", "-b", "main", "--object-format=sha256"],
+    );
+    for (name, bytes) in [("one", b"1\n".as_slice()), ("one", b"2\n"), ("bin", FIRST)] {
+        fs::write(root.join(name), bytes).unwrap();
+        git(&root, &["add", name]);
+        git(&root, &["commit", "-q", "-m", name]);
+    }
+    let patch = dir.path().join("patch");
+    fs::write(&patch, run("git", &root, &["log", "-p"]).stdout).unwrap();
+    let text_alone = dir.path().join("alone");
+    fs::write(&text_alone, run("git", &root, &["diff", "HEAD~2"]).stdout).unwrap();
+    for form in ["--stable", "--unstable"] {
+        for (input, count) in [(&patch, 3), (&text_alone, 1)] {
+            // Outside of a repository the ids have the length of SHA-1.
+            for place in [root.as_path(), dir.path()] {
+                let theirs = patch_id("git", place, form, input);
+                assert_eq!(theirs.lines().count(), count);
+                assert_eq!(patch_id(ARKS, place, form, input), theirs, "{form}");
+            }
+        }
+    }
+    let args = [
+        "format-patch",
+        "--stdout",
+        "-1",
+        "--base=HEAD~2",
+        "--signature=x",
+    ];
+    let ids = |program: &str| -> Vec<String> {
+        String::from_utf8_lossy(&run(program, &root, &args).stdout)
+            .lines()
+            .filter(|line| line.contains("patch-id"))
+            .map(str::to_string)
+            .collect()
+    };
+    assert_eq!(ids("git").len(), 1);
+    assert_eq!(ids(ARKS), ids("git"));
+}

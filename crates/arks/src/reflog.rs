@@ -4,7 +4,7 @@
 //! `oldhex newhex Name <email> timestamp tz\tmessage\n`
 //! Cite: git-update-ref(1) / gitrepository-layout `logs/`.
 
-use crate::cmd::shared::committer_signature;
+use crate::cmd::person::log_identity;
 use crate::error::{CliError, CliResult};
 use arks_object::Signature;
 use arks_oid::Oid;
@@ -171,7 +171,7 @@ pub fn append_reflog(
     new: &Oid,
     message: &str,
 ) -> CliResult<()> {
-    let sig = committer_signature()?;
+    let sig = log_identity()?;
     append_reflog_with_sig(repo, refname, old, new, &sig, message)
 }
 

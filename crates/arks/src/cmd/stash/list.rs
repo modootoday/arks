@@ -10,9 +10,11 @@
 //! are those of git 2.56.1.
 
 use super::Entry;
-use crate::cmd::shared::committer_signature;
+use crate::cmd::person::identity_or;
+use crate::error::CliResult;
 use crate::reflog::{log_line, log_path_for_ref, reflog_lock_path};
 use crate::util::open_repo;
+use arks_config::IdentRole;
 use arks_object::Signature;
 use arks_oid::Oid;
 use arks_refs::{RefTarget, RefsError, ref_lock_path};
@@ -50,14 +52,13 @@ pub(super) fn entries(repo: &Repository) -> Vec<(Oid, String)> {
     entries.unwrap_or_default()
 }
 
-/// Make `commit` the newest entry. An error says why, in git's words.
-pub(super) fn add(repo: &Repository, commit: &Oid, message: &str) -> Result<(), String> {
-    let who = committer_signature().map_err(|e| e.to_string())?;
-    add_as(repo, commit, message, &who)
+/// Who stands in the log of an entry that `push` and `save` make.
+pub(super) fn saver() -> CliResult<Signature> {
+    identity_or(IdentRole::Committer, "git stash", "git@stash")
 }
 
-/// The same, with `who` in the reflog.
-pub(super) fn add_as(
+/// Make `commit` the newest entry, `who` stands in the log. An error says why, in git's words.
+pub(super) fn add(
     repo: &Repository,
     commit: &Oid,
     message: &str,

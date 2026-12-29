@@ -101,7 +101,7 @@ fn the_message_of_a_squash_is_used() {
     let (code, out, err) = sh(dir, ARKS, "clean", &script);
     assert_eq!(code, Some(0), "{err}");
     assert!(
-        out.starts_with("Squashed commit of the following:\n"),
+        out.starts_with("Squash commit -- not updating HEAD\nSquashed commit of the following:\n"),
         "{out}"
     );
     assert!(!out.contains("SQUASH_MSG"), "{out}");

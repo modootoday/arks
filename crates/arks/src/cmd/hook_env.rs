@@ -51,6 +51,8 @@ pub(crate) struct HookPlace {
     prefix: OsString,
     /// The repository is the one that the command was called in.
     own: bool,
+    /// `GIT_DIR` and `GIT_WORK_TREE` that are not set here are taken away: they name another one.
+    alone: bool,
 }
 
 fn real(path: &Path) -> PathBuf {
@@ -89,7 +91,21 @@ impl HookPlace {
             work_tree: top,
             prefix: OsString::new(),
             own: false,
+            alone: false,
         })
+    }
+
+    /// The work tree `top` that the command has made. The hook finds the repository there.
+    pub(crate) fn of_new_work_tree(top: &Path) -> Self {
+        let called = crate::util::open_repo().map(|repo| Self::of(&repo));
+        Self {
+            dir: top.to_path_buf(),
+            git_dir: None,
+            work_tree: None,
+            prefix: called.map(|place| place.prefix).unwrap_or_default(),
+            own: false,
+            alone: true,
+        }
     }
 
     /// `None` when `repo` is another repository, such as the one of a submodule or a lane.
@@ -112,6 +128,7 @@ impl HookPlace {
                 work_tree: None,
                 prefix: OsString::new(),
                 own: true,
+                alone: false,
             });
         };
         let (from, to) = (real(&called_in), real(top));
@@ -150,6 +167,7 @@ impl HookPlace {
             work_tree: named.then(|| PathBuf::from(".")),
             prefix,
             own: true,
+            alone: false,
         })
     }
 
@@ -169,8 +187,17 @@ impl HookPlace {
         path.to_string_lossy().into_owned()
     }
 
-    /// Let `hook` start here, with the variables that git sets.
+    /// Let the hook `name` start here, with the variables that git sets.
     pub(crate) fn apply(&self, hook: &mut Command, name: &str) {
+        self.set(hook, WITH_INDEX.contains(&name));
+    }
+
+    /// The same for the editor of a commit message, which is told of the index too.
+    pub(crate) fn apply_to_editor(&self, editor: &mut Command) {
+        self.set(editor, true);
+    }
+
+    fn set(&self, hook: &mut Command, index: bool) {
         hook.current_dir(&self.dir).env("GIT_PREFIX", &self.prefix);
         if let Some(dir) = &self.git_dir {
             hook.env("GIT_DIR", hook_env_path(dir));
@@ -178,7 +205,10 @@ impl HookPlace {
         if let Some(dir) = &self.work_tree {
             hook.env("GIT_WORK_TREE", hook_env_path(dir));
         }
-        if !self.own || !WITH_INDEX.contains(&name) {
+        if self.alone {
+            hook.env_remove("GIT_DIR").env_remove("GIT_WORK_TREE");
+        }
+        if !self.own || !index {
             return;
         }
         let other = INDEX.lock().unwrap_or_else(|e| e.into_inner()).clone();

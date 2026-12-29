@@ -14,10 +14,10 @@ mod selected;
 
 use crate::cmd::attr::{AttrValue, Attributes};
 use crate::cmd::ignore::Ignore;
+use crate::cmd::switch_tree::worktree_clean;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, read_index_raw, work_tree_or_here};
 use arks_index::IndexEntry;
-use arks_object::{ObjectKind, RawObject};
 use arks_repo::Repository;
 use selected::Selected;
 use std::collections::HashSet;
@@ -483,7 +483,7 @@ pub fn cmd_ls_files(args: &[String]) -> CliResult<()> {
         && cwd_is_work
         && !o.dedup
     {
-        let idx_path = repo.index_path();
+        let idx_path = crate::util::index_to_visit(&repo)?;
         let term = if o.nul { b'\0' } else { b'\n' };
         let mut buf: Vec<u8> = Vec::with_capacity(512 * 1024);
         match arks_index::Index::visit_paths_v2_v3(
@@ -515,6 +515,8 @@ pub fn cmd_ls_files(args: &[String]) -> CliResult<()> {
             Err(e) => return Err(e.into()),
         }
     }
+    let records = crate::cmd::file_record::FileRecords::load(&repo)?;
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     let mut index = if o.sparse {
         read_index_raw(&repo)?
     } else {
@@ -759,15 +761,8 @@ pub fn cmd_ls_files(args: &[String]) -> CliResult<()> {
             if o.modified {
                 let changed = gone
                     || unmerged
-                    || match &meta {
-                        Some(m) if m.is_file() => {
-                            !crate::cmd::shared::index_stat_matches(e, m)
-                                && RawObject::new(ObjectKind::Blob, fs::read(&abs)?)
-                                    .oid(repo.object_format())?
-                                    != e.oid
-                        }
-                        _ => false,
-                    };
+                    || e.mode != 0o160000
+                        && !worktree_clean(&repo, &work, &eol_cfg, records, &e.path, Some(e))?;
                 if changed && selected.entry(e) && show_name(&e.path, &mut last_shown) {
                     ctx.entry_line(&mut out, "C", e)?;
                 }

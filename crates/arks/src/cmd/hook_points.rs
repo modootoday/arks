@@ -2,15 +2,15 @@
 //!
 //! Cite: <https://git-scm.com/docs/githooks>.
 
+use crate::cmd::hook_env::HookPlace;
 use crate::cmd::hooks::{
-    run_commit_msg_hook, run_post_commit_hook_best_effort, run_prepare_commit_msg_hook_with_env,
-    run_sync_hook_with_args, status_of_hook,
+    run_post_commit_hook_best_effort, run_sync_hook_with_args, status_of_hook, status_of_hook_at,
 };
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
 use arks_oid::Oid;
 use arks_repo::Repository;
-use std::fs;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Set while a `checkout` works in path mode (`checkout [<tree-ish>] -- <paths>`).
@@ -51,56 +51,18 @@ pub(super) fn with_post_checkout(inner: impl FnOnce() -> CliResult<()>) -> CliRe
     }
 }
 
-/// `pre-merge-commit` gates the merge commit (skipped by `--no-verify`);
-/// `prepare-commit-msg` then sees the message with the source `merge`. When either
-/// refuses, the merge stays in progress, as in git.
-pub(super) fn before_merge_commit(
-    repo: &Repository,
-    no_verify: bool,
-    msg: &mut String,
-    theirs: &Oid,
-    no_ff: bool,
-) -> CliResult<()> {
-    let hooks = run_sync_hook_with_args(repo, no_verify, "pre-merge-commit", &[], None)
-        .and_then(|()| run_prepare_commit_msg_hook_with_env(repo, false, msg, "merge", None, &[]));
-    stay_in_merge_when(hooks, repo, msg, theirs, no_ff)
-}
-
-/// `commit-msg` for the message of a merge commit. The merge stays in progress when it refuses.
-pub(super) fn message_of_merge(
-    repo: &Repository,
-    no_verify: bool,
-    msg: &mut String,
-    theirs: &Oid,
-    no_ff: bool,
-) -> CliResult<()> {
-    let hook = run_commit_msg_hook(repo, no_verify, msg);
-    stay_in_merge_when(hook, repo, msg, theirs, no_ff)
-}
-
-fn stay_in_merge_when(
-    hooks: CliResult<()>,
-    repo: &Repository,
-    msg: &str,
-    theirs: &Oid,
-    no_ff: bool,
-) -> CliResult<()> {
-    if hooks.is_err() {
-        fs::write(
-            repo.git_dir().join("MERGE_HEAD"),
-            format!("{}\n", theirs.to_hex()),
-        )?;
-        fs::write(repo.git_dir().join("MERGE_MSG"), msg)?;
-        fs::write(
-            repo.git_dir().join("MERGE_MODE"),
-            if no_ff { "no-ff" } else { "" },
-        )?;
-        return Err(CliError::Exit(
-            1,
-            "Not committing merge; use 'git commit' to complete the merge.".into(),
-        ));
+/// `post-checkout` in the new work tree `top`, whose old commit is all zeros. Its exit status
+/// becomes the one of `worktree add`.
+pub(super) fn after_worktree_add(linked: &Repository, top: &Path, new: &Oid) -> CliResult<()> {
+    let zeros = "0".repeat(linked.oid_kind().hex_len());
+    let args = [zeros.as_str(), &new.to_hex(), "1"];
+    let place = HookPlace::of_new_work_tree(top);
+    // A relative `core.hooksPath` counts from where the command works.
+    let caller = open_repo()?;
+    match status_of_hook_at(&place, &caller, linked, "post-checkout", &args)? {
+        0 => Ok(()),
+        code => Err(CliError::silent(code.clamp(1, 255) as u8)),
     }
-    Ok(())
 }
 
 /// `post-merge <squash>`: after a merge that updated the work tree; its exit
@@ -113,6 +75,12 @@ pub(super) fn post_merge(repo: &Repository, squash: bool) {
         &[if squash { "1" } else { "0" }],
         None,
     );
+}
+
+/// The files of a `--squash` are there, with or without a conflict.
+pub(super) fn end_of_squash(repo: &Repository) {
+    println!("Squash commit -- not updating HEAD");
+    post_merge(repo, true);
 }
 
 /// `pre-rebase <upstream> [<branch>]`, before anything is touched. `false`: it refuses.

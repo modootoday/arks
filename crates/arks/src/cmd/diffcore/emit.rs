@@ -13,6 +13,7 @@
 use super::exit_status::{BAD_WHITESPACE, FOUND, note};
 use super::ignored::{hunk_options, left_over, run_ignorable, shown_counts};
 use super::options::{DiffOptions, DirstatMode, MAX_SCORE, SubmoduleFormat, WordDiff};
+use super::quote::ended;
 use super::xdiff::{self, Op};
 use super::{Content, MODE_GITLINK, Pair, Side};
 use crate::error::CliResult;
@@ -226,7 +227,8 @@ fn pair_stat(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<Stat> {
     let old_side = p.old.as_ref().filter(|s| !s.is_tree());
     let new_side = p.new.as_ref().filter(|s| !s.is_tree());
     match (old_side, new_side) {
-        (Some(os), Some(ns)) if os.mode == MODE_GITLINK && ns.mode == MODE_GITLINK => {
+        // Git does not count a submodule at the same commit, whatever is changed in it.
+        (Some(os), Some(ns)) if (os.mode, os.oid) == (MODE_GITLINK, ns.oid) => {
             Ok(Stat::Lines(0, 0))
         }
         (None, None) => Ok(Stat::Lines(0, 0)),
@@ -258,7 +260,8 @@ fn pair_stat(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<Stat> {
             // Diffstat decides binary-ness from the attribute and the
             // content (`-a` is ignored).
             if pair_is_binary(c, p, &a, &b) {
-                return Ok(Stat::Binary(a.len(), b.len()));
+                let (a, b) = if a == b { (0, 0) } else { (a.len(), b.len()) };
+                return Ok(Stat::Binary(a, b));
             }
             if a.as_slice() == b.as_slice() {
                 return Ok(Stat::Lines(0, 0));
@@ -773,6 +776,10 @@ fn write_stat<W: Write>(
                 }
                 out.raw(b"\n")?;
             }
+            // Equal contents, as after a rename or a change of the mode.
+            Stat::Binary(0, 0) => {
+                out.line("", &format!("{lead} {:>number_width$}", "Bin"))?;
+            }
             Stat::Binary(a, b) => {
                 let bin = format!("{:>number_width$}", "Bin");
                 if out.color {
@@ -1003,11 +1010,8 @@ fn check<W: Write>(
                             "",
                             &format!("{}:{bi}: {}.", quote_path(p.path()), errs.join(", ")),
                         )?;
-                        let mut l = String::from("+");
-                        l.push_str(&String::from_utf8_lossy(
-                            line.strip_suffix(b"\n").unwrap_or(line),
-                        ));
-                        out.line("", &l)?;
+                        let text = line.strip_suffix(b"\n").unwrap_or(line);
+                        out.raw(&[out.prefix.as_bytes(), b"+", text, b"\n"].concat())?;
                     } else if conflict {
                         bad = true;
                         out.line(
@@ -1290,7 +1294,7 @@ fn write_patch<W: Write>(
         out.line(
             META,
             &if p.old.is_some() {
-                format!("--- {}", q(sp, old_name))
+                format!("--- {}", ended(&q(sp, old_name)))
             } else {
                 "--- /dev/null".into()
             },
@@ -1298,7 +1302,7 @@ fn write_patch<W: Write>(
         out.line(
             META,
             &if p.new.is_some() {
-                format!("+++ {}", q(dp, new_name))
+                format!("+++ {}", ended(&q(dp, new_name)))
             } else {
                 "+++ /dev/null".into()
             },
@@ -1371,8 +1375,8 @@ fn write_patch<W: Write>(
         // Only whitespace / ignorable changes: git prints the header only.
         return Ok(());
     }
-    out.line(META, &format!("--- {a_name}"))?;
-    out.line(META, &format!("+++ {b_name}"))?;
+    out.line(META, &format!("--- {}", ended(&a_name)))?;
+    out.line(META, &format!("+++ {}", ended(&b_name)))?;
     let pos = xdiff::positions(&ops);
     for h in hunks {
         let range = |s: usize, l: usize| -> String {

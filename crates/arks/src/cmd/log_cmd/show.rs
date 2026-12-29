@@ -212,7 +212,7 @@ fn show_commit(
         let diff = if opts.diff.no_output {
             RecordDiff::None
         } else {
-            RecordDiff::Text(format!("\n{t}"))
+            RecordDiff::Text([b"\n", &t[..]].concat())
         };
         return printer.commit(out, oid, c, mark, None, &diff, false);
     }

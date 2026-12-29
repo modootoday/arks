@@ -4,10 +4,10 @@
 //! Line hunks use a simple LCS split (not byte-identical to git's xdiff).
 
 use crate::cmd::add_patch::{self, PatchMode};
+use crate::cmd::attr::EolConfig;
 use crate::cmd::core::cmd_add;
-use crate::cmd::shared::{
-    TrustedModes, collect_untracked, effective_file_mode, index_stat_matches,
-};
+use crate::cmd::file_record::FileRecords;
+use crate::cmd::shared::{TrustedModes, collect_untracked, effective_file_mode};
 use crate::cmd::stash::holds_another_blob;
 use crate::cmd::written_file::entry_of_file;
 use crate::error::{CliError, CliResult};
@@ -53,6 +53,8 @@ pub struct HunkLine {
 
 /// Collect dirty tracked + untracked file changes (WT vs index for tracked).
 pub fn collect_file_changes(repo: &Repository, work: &Path) -> CliResult<Vec<FileChange>> {
+    let records = FileRecords::load(repo)?;
+    let eol_cfg = EolConfig::load(repo.common_dir());
     let index = read_index(repo)?;
     let mut out = Vec::new();
     let stage0: HashMap<&str, &IndexEntry> = index
@@ -74,10 +76,13 @@ pub fn collect_file_changes(repo: &Repository, work: &Path) -> CliResult<Vec<Fil
             continue;
         }
         let meta = fs::metadata(&abs)?;
-        if index_stat_matches(entry, &meta) {
+        if records.hold(entry, &meta) {
             continue;
         }
-        let new = fs::read(&abs)?;
+        let raw = fs::read(&abs)?;
+        let new = eol_cfg
+            .normalize_checkin_for_entry(repo, work, path, Some(&entry.oid), &raw)
+            .into_owned();
         let old = repo.get_object(&entry.oid)?.payload;
         if old == new {
             continue;
@@ -607,6 +612,8 @@ fn numstat_cell(old: &[u8], new: &[u8]) -> String {
 fn status_rows(specs: &[String]) -> CliResult<Vec<(String, String, String)>> {
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
+    let records = FileRecords::load(&repo)?;
+    let eol_cfg = EolConfig::load(repo.common_dir());
     let index = read_index(&repo)?;
     let mut head: Vec<IndexEntry> = Vec::new();
     if let Ok(h) = repo.head_oid() {
@@ -650,11 +657,18 @@ fn status_rows(specs: &[String]) -> CliResult<Vec<(String, String, String)>> {
             Some(e) => {
                 let abs = work.join(path);
                 match fs::metadata(&abs) {
-                    Ok(m) if index_stat_matches(e, &m) => "nothing".to_string(),
+                    Ok(m) if records.hold(e, &m) => "nothing".to_string(),
                     Ok(m) if m.is_file() => {
-                        let now = fs::read(&abs)?;
+                        let raw = fs::read(&abs)?;
+                        let now = eol_cfg.normalize_checkin_for_entry(
+                            &repo,
+                            &work,
+                            path,
+                            Some(&e.oid),
+                            &raw,
+                        );
                         let old = blob(Some(&e.oid))?;
-                        if now == old {
+                        if *now == *old {
                             "nothing".to_string()
                         } else {
                             numstat_cell(&old, &now)
