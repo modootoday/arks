@@ -324,3 +324,46 @@ fn a_new_file_inside_gets_its_place() {
         assert!(!left.contains("= 0\n"), "{command}: {left}");
     }
 }
+
+/// `out/f` came back outside of the patterns. `reset` takes it out of the work tree again when
+/// the index has a record of it, and leaves it when not.
+#[test]
+fn a_file_that_came_back_outside_goes_when_it_is_known() {
+    let entry = "id=$(git rev-parse :out/f); git update-index --force-remove out/f
+git update-index --add --cacheinfo 100644,$id,out/f";
+    let record = "git update-index --no-skip-worktree out/f; git update-index -q --refresh";
+    for (index, stays) in [(record, false), (entry, true)] {
+        for command in [
+            "reset -q --keep",
+            "reset -q --merge",
+            "reset -q --keep HEAD~1",
+        ] {
+            let left = same(&format!(
+                "git sparse-checkout set in; mkdir -p out; echo one > out/f\n{index}\nset +e\n$P {command}"
+            ));
+            assert!(left.starts_with("= 0\n"), "{command}: {left}");
+            assert_eq!(left.contains("out/f: one"), stays, "{command}: {left}");
+        }
+    }
+}
+
+/// The index has no record of `out/f`, which counts as edited: what is staged stays.
+#[test]
+fn a_reset_over_a_file_without_a_record_is_refused() {
+    for sparse in [
+        "true",
+        "git sparse-checkout set in; mkdir -p out; echo one > out/f",
+    ] {
+        let left = same(&format!(
+            "git switch -q -c gone; git rm -q out/f; git commit -qm gone; git switch -q main; {sparse}
+id=$(git rev-parse :out/f); git update-index --force-remove out/f
+git update-index --add --cacheinfo 100644,$id,out/f; git update-index --add --cacheinfo 100644,$id,out/n
+set +e; $P reset -q --merge gone"
+        ));
+        assert!(left.starts_with("= 128\n"), "{left}");
+        assert!(
+            left.contains("\tout/n\n") && left.contains("out/f: one"),
+            "{left}"
+        );
+    }
+}
