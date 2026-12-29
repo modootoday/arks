@@ -347,3 +347,32 @@ fn an_abort_over_a_file_without_a_record_keeps_what_is_staged() {
         assert_eq!(fs::read(dir.join("mode")).unwrap(), b"topic\n", "{program}");
     }
 }
+
+/// `read-tree HEAD` leaves entries without a record. `checkout-index` takes no such file as up to
+/// date, records what it writes with `-u`, and leaves the index alone when it ends with an error.
+#[test]
+fn checkout_index_records_what_it_writes() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let outer = TempDir::new().unwrap();
+    let rows: [(&[&str], i32, bool); 5] = [
+        (&["c"], 1, false),
+        (&["-u", "c"], 1, false),
+        (&["-f", "c"], 0, false),
+        (&["-f", "-u", "c"], 0, true),
+        (&["-f", "-u", "c", "missing"], 1, false),
+    ];
+    for (i, (args, code, is_recorded)) in rows.into_iter().enumerate() {
+        for (program, name) in [("git", "g"), (ARKS, "a")] {
+            let dir = repo(&outer.path().join(format!("{name}{i}")));
+            git(&dir, &["read-tree", "HEAD"]);
+            let args = [&["checkout-index"][..], args].concat();
+            let out = output(program, &dir, &args);
+            assert_eq!(out.status.code(), Some(code), "{program} {args:?}: {out:?}");
+            let changed = git(&dir, &["diff-files", "--name-only"]);
+            let has_record = !changed.lines().any(|path| path == "c");
+            assert_eq!(has_record, is_recorded, "{program} {args:?}: {changed}");
+        }
+    }
+}
