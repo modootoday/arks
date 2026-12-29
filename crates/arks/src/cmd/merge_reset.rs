@@ -2,7 +2,7 @@
 //! with them.
 
 use crate::cmd::file_record::FileRecords;
-use crate::cmd::marked::new_outside;
+use crate::cmd::marked::{is_marked, new_outside};
 use crate::cmd::merge_engine::{
     edited, ignored_in_the_way, in_the_place_of, mode_counts, untracked_in_the_way,
 };
@@ -87,7 +87,7 @@ pub(crate) fn keep_or_merge_check(
                 Ok(m) if e.mode == 0o160000 && t.is_none_or(|t| t.1 == 0o160000) => {
                     m.is_dir() || m.is_file()
                 }
-                Ok(_) if !keep && never_statted(e) => !edited(repo, work, e)?,
+                Ok(_) if !keep && !is_marked(e) && never_statted(e) => !edited(repo, work, e)?,
                 Ok(m) => {
                     looks_the_same(e, &m, records, mode_counts)
                         && (records.is_older(e) || !edited(repo, work, e)?)
@@ -131,7 +131,7 @@ pub(crate) fn keep_or_merge_check(
 
 /// An entry that a command, such as a merge, put into the index without
 /// looking at the file: there are no stat data to compare.
-fn never_statted(e: &IndexEntry) -> bool {
+pub(crate) fn never_statted(e: &IndexEntry) -> bool {
     e.ctime_sec == 0 || e.mtime_sec == 0 || (cfg!(unix) && e.ino == 0)
 }
 

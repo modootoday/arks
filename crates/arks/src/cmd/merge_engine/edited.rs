@@ -45,7 +45,8 @@ pub(super) fn refuse_edited(
         if e.stage() == 0
             && changed.contains(&e.path)
             && !stays(e)
-            && touched(repo, work, e, files)?
+            && (crate::cmd::marked::is_assumed_and_touched(repo, work, e)
+                || touched(repo, work, e, files)?)
         {
             list.push_str(&format!("\t{}\n", e.path));
         }
