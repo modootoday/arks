@@ -13,7 +13,7 @@ use crate::cmd::kinetic::ws::refuse_existing;
 use crate::cmd::kinetic::ws_submodules::cleanup_workspace_submodule_keeps;
 use crate::cmd::kinetic::{
     build_revset_ctx, colocated, default_actor, flatten_tree_local, load_view_and_dag,
-    resolve_single_rev, restack_mutable_descendants, ws_directory,
+    resolve_single_rev, restack_mutable_descendants, ws_add_rules, ws_directory,
 };
 use crate::cmd::mcp::protocol::{
     query_conflict_list, query_diff, query_lane_list, query_lane_status, query_lease_check,
@@ -791,6 +791,7 @@ fn tool_sandbox_write(ctx: &McpContext, args: &Map<String, Value>) -> Result<Val
             )));
         }
     };
+    ws_add_rules::note_written(&repo, &mut rec, &norm).map_err(exec_err)?;
     if let Some(mut mem) = rec.in_memory.take() {
         ws_directory::note(&repo, &rec, &mut mem);
         mem.write_file(&norm, content.as_bytes().to_vec(), TreeMode::File)

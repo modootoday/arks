@@ -1218,8 +1218,7 @@ fn cmd_ws_remove(args: &[String]) -> CliResult<()> {
         ws_changes::refuse(&repo, &ws_id, dir.map(Path::new), &way)?;
     }
     if let Some(rec) = rec.as_ref().filter(|_| !force) {
-        let commit = format!("run `arks sandbox commit {ws_id} -m <message>` first");
-        ws_directory::refuse_overlay(rec, &format!("{commit}, or use --force to delete them"))?;
+        ws_directory::refuse_remove(&repo, rec, keep_files)?;
     }
     ws_submodules::cleanup_workspace_submodule_keeps(&repo, &ws_id);
     colocated::unregister_linked_worktree_for_workspace(&repo, &ws_id)?;

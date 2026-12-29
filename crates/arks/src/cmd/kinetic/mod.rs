@@ -32,6 +32,7 @@ pub mod ui;
 pub mod undo_op;
 pub mod user_staging;
 pub mod ws;
+pub(crate) mod ws_add_rules;
 mod ws_changes;
 pub(crate) mod ws_directory;
 pub(crate) mod ws_submodules;

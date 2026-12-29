@@ -14,6 +14,7 @@
 use crate::cmd::kinetic::sandbox_confinement::{
     ConfinementMode, ConfinementOptions, DEFAULT_EVAL_TIMEOUT_SECS, execute_confined,
 };
+use crate::cmd::kinetic::ws_add_rules::{self, AddRules};
 use crate::cmd::kinetic::ws_submodules::{self, SubmoduleSpawnMode, SubmoduleSpawnOutcome};
 use crate::cmd::kinetic::{
     colocated, default_actor, default_signature, emit_kinetic_disabled_notice, flatten_tree_local,
@@ -673,6 +674,7 @@ fn cmd_sandbox_write(args: &[String]) -> CliResult<()> {
             "sandbox `{id}` has no storage backing"
         )));
     }
+    ws_add_rules::note_written(&repo, &mut rec, &norm)?;
     if let Some(mut mem) = rec.in_memory.take() {
         ws_directory::note(&repo, &rec, &mut mem);
         mem.write_file(&norm, body.as_bytes().to_vec(), TreeMode::File)
@@ -824,7 +826,8 @@ fn cmd_sandbox_commit(args: &[String]) -> CliResult<()> {
         let root = Path::new(root);
         let _index = colocated::hold_workspace_index(&repo, id)?;
         let (parent_oid, outside) = ws_directory::prepare(&repo, &rec, root, beside.as_ref())?;
-        let new_tree = write_dir_to_tree(&mut repo, root, &parent_oid, id, &outside)?;
+        let overlay = beside.as_ref();
+        let new_tree = write_dir_to_tree(&mut repo, root, &parent_oid, id, &outside, overlay)?;
         let uid = ChangeUid::generate();
         let formatted_msg = if msg.ends_with('\n') {
             msg
@@ -1800,6 +1803,7 @@ fn write_dir_to_tree(
     base_commit: &Oid,
     sandbox_id: &str,
     outside: &BTreeSet<String>,
+    overlay: Option<&InMemoryWorkspace>,
 ) -> CliResult<Oid> {
     let raw = repo.get_object(base_commit)?;
     let commit = Commit::decode(&raw.payload)?;
@@ -1807,7 +1811,17 @@ fn write_dir_to_tree(
     let managed_links =
         collect_managed_link_paths_for_worktree(repo.common_dir(), root, Some(sandbox_id));
     let mut flat = BTreeMap::new();
-    collect_dir_blobs(repo, root, "", Some(&base_flat), &managed_links, &mut flat)?;
+    let mut rules = AddRules::new(repo, sandbox_id, root, base_flat.keys(), overlay)?;
+    collect_dir_blobs(
+        repo,
+        root,
+        "",
+        &base_flat,
+        &managed_links,
+        &mut rules,
+        &mut flat,
+    )?;
+    rules.check()?;
     for (path, entry) in base_flat {
         if outside.contains(&path) {
             flat.entry(path).or_insert(entry);
@@ -1821,8 +1835,9 @@ fn collect_dir_blobs(
     repo: &mut Repository,
     dir: &Path,
     prefix: &str,
-    base_flat: Option<&BTreeMap<String, (TreeMode, Oid)>>,
+    base_flat: &BTreeMap<String, (TreeMode, Oid)>,
     managed_links: &BTreeSet<String>,
+    rules: &mut AddRules,
     out: &mut BTreeMap<String, (TreeMode, Oid)>,
 ) -> CliResult<()> {
     use arks_store::ObjectStore as _;
@@ -1842,8 +1857,11 @@ fn collect_dir_blobs(
         // Use symlink_metadata (lstat) so symlinks are preserved verbatim and symlink loops never recurse.
         let meta = fs::symlink_metadata(&path)?;
         let ftype = meta.file_type();
+        if rules.leave_out(&rel, ftype.is_dir()) {
+            continue;
+        }
         if ftype.is_symlink() {
-            if managed_links.contains(&rel) && base_flat.is_none_or(|bf| !bf.contains_key(&rel)) {
+            if managed_links.contains(&rel) && !base_flat.contains_key(&rel) {
                 continue;
             }
             let target = fs::read_link(&path)?;
@@ -1862,16 +1880,14 @@ fn collect_dir_blobs(
             if managed_links.contains(&rel) {
                 // A bound cache directory materialized as a real directory of links.
                 let dir_prefix = format!("{rel}/");
-                let tracked = base_flat.is_some_and(|bf| {
-                    bf.range(dir_prefix.clone()..)
-                        .next()
-                        .is_some_and(|(k, _)| k.starts_with(&dir_prefix))
-                });
+                let mut after = base_flat.range(dir_prefix.clone()..);
+                let next = after.next();
+                let tracked = next.is_some_and(|(k, _)| k.starts_with(&dir_prefix));
                 if !tracked {
                     continue;
                 }
             }
-            let base_gitlink = match base_flat.and_then(|bf| bf.get(&rel)) {
+            let base_gitlink = match base_flat.get(&rel) {
                 Some(&(TreeMode::Gitlink, oid)) => Some(oid),
                 _ => None,
             };
@@ -1884,10 +1900,11 @@ fn collect_dir_blobs(
                     out.insert(rel, (TreeMode::Gitlink, gitlink_oid));
                 }
             } else {
-                collect_dir_blobs(repo, &path, &rel, base_flat, managed_links, out)?;
+                collect_dir_blobs(repo, &path, &rel, base_flat, managed_links, rules, out)?;
             }
         } else if ftype.is_file() {
-            let bytes = fs::read(&path)?;
+            let old = base_flat.get(&rel).map(|(_, oid)| oid);
+            let bytes = rules.stored(repo, &rel, old, fs::read(&path)?);
             let oid = repo
                 .store_mut()
                 .put(fmt, &arks_object::RawObject::new(ObjectKind::Blob, bytes))?;

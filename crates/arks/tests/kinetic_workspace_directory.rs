@@ -126,6 +126,178 @@ fn a_file_outside_of_a_sparse_checkout_is_not_deleted() {
     assert!(!tree.join("out").exists());
 }
 
+/// The repository of [`repository`] with files that `.gitignore` names. `kept.log` and
+/// `build/kept` are tracked.
+fn repository_with_ignored_files(dir: &Path) {
+    repository(dir);
+    fs::create_dir(dir.join("build")).unwrap();
+    for name in ["kept.log", "build/kept"] {
+        fs::write(dir.join(name), "1\n").unwrap();
+    }
+    fs::write(dir.join(".gitignore"), "*.log\n!all.log\nbuild/\n").unwrap();
+    fs::write(dir.join("in/.gitignore"), "*.tmp\n").unwrap();
+    ok(dir, &["add", "."]);
+    ok(dir, &["add", "-f", "kept.log", "build/kept"]);
+    ok(dir, &["commit", "-q", "-m", "two"]);
+}
+
+#[test]
+fn ignored_files_stay_out_of_the_commit() {
+    for after_exec in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("a");
+        repository_with_ignored_files(&repo);
+        let tree = tmp.path().join("a.w");
+        let place = tree.to_str().unwrap();
+        ok(&repo, &["ws", "spawn", "w", "--cow", "--dir", place]);
+        if after_exec {
+            let write = ["ws", "exec", "w", "--write", "g", "--content", "2\n"];
+            ok(&repo, &write);
+        }
+        fs::create_dir(tree.join("in/build")).unwrap();
+        let left_out = ["a.log", "in/a.log", "in/a.tmp", "build/new", "in/build/f"];
+        let taken = ["all.log", "a.tmp", "kept.log", "build/kept"];
+        for name in left_out.iter().chain(&taken) {
+            fs::write(tree.join(name), "3\n").unwrap();
+        }
+        ok(&repo, &["sandbox", "commit", "w", "-m", "y"]);
+        let files = ".gitignore\na.tmp\nall.log\nbuild/kept\ng\nin/.gitignore\nin/f\nkept.log\n\
+                     out/f\n";
+        assert_eq!(ok(&tree, &FILES), files, "{after_exec}");
+        for name in ["kept.log", "build/kept"] {
+            assert_eq!(ok(&tree, &["show", &format!("HEAD:{name}")]), "3\n");
+        }
+        assert_eq!(ok(&tree, &["status", "--porcelain"]), "");
+        for name in left_out {
+            assert!(tree.join(name).exists(), "{name}");
+        }
+        ok(&repo, &["sandbox", "promote", "w"]);
+        assert_eq!(ok(&repo, &FILES), files, "{after_exec}");
+    }
+}
+
+/// Such a file is not deleted without a word either.
+#[test]
+fn an_ignored_file_that_was_named_is_not_dropped() {
+    for over_mcp in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("a");
+        repository_with_ignored_files(&repo);
+        let tree = tmp.path().join("a.w");
+        let place = tree.to_str().unwrap();
+        ok(&repo, &["ws", "spawn", "w", "--cow", "--dir", place]);
+        let name = serde_json::json!({ "name": "w" });
+        if over_mcp {
+            let write = serde_json::json!({ "name": "w", "path": "a.log", "content": "1\n" });
+            let reply = tool(&repo, "arks_sandbox_write", write);
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+            fs::write(tree.join("a.log"), "2\n").unwrap();
+            let reply = tool(&repo, "arks_sandbox_promote", name.clone());
+            assert_eq!(reply["result"]["isError"], true, "{reply}");
+            assert!(reply.to_string().contains("a.log"), "{reply}");
+        } else {
+            let write = ["sandbox", "write", "w", "a.log", "--content", "2\n"];
+            ok(&repo, &write);
+            for command in [["sandbox", "promote", "w"], ["ws", "remove", "w"]] {
+                let error = refused(&repo, &command);
+                assert!(error.contains("\n  a.log"), "{error}");
+            }
+        }
+        assert_eq!(fs::read_to_string(tree.join("a.log")).unwrap(), "2\n");
+        ok(&repo, &["sandbox", "commit", "w", "-m", "y"]);
+        assert_eq!(ok(&tree, &["show", "HEAD:a.log"]), "2\n");
+        if over_mcp {
+            let reply = tool(&repo, "arks_sandbox_promote", name);
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+        } else {
+            ok(&repo, &["sandbox", "promote", "w"]);
+        }
+        assert_eq!(ok(&repo, &["show", "HEAD:a.log"]), "2\n");
+        assert!(!tree.exists());
+    }
+}
+
+/// `--force` deletes it, and one that was deleted in the directory holds nothing up.
+#[test]
+fn an_ignored_file_goes_with_force() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("a");
+    repository_with_ignored_files(&repo);
+    for id in ["v", "w", "x"] {
+        let tree = tmp.path().join(id);
+        let place = tree.to_str().unwrap();
+        ok(&repo, &["ws", "spawn", id, "--cow", "--dir", place]);
+        let write = ["sandbox", "write", id, "a.log", "--content", "2\n"];
+        ok(&repo, &write);
+    }
+    fs::remove_file(tmp.path().join("x").join("a.log")).unwrap();
+    ok(&repo, &["ws", "remove", "x"]);
+    ok(&repo, &["ws", "remove", "v", "--force"]);
+    ok(&repo, &["sandbox", "promote", "w", "--force"]);
+    let named = ["ls-tree", "--name-only", "HEAD", "a.log"];
+    assert_eq!(ok(&repo, &named), "");
+}
+
+/// `rm --cached` takes an ignored file out of the commit and leaves it in the directory.
+#[test]
+fn an_ignored_file_that_is_no_longer_tracked_leaves_the_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("a");
+    repository_with_ignored_files(&repo);
+    let tree = workspace(&repo);
+    ok(&tree, &["rm", "-q", "--cached", "kept.log"]);
+    ok(&repo, &["sandbox", "commit", "w", "-m", "y"]);
+    let named = ["ls-tree", "--name-only", "HEAD", "kept.log", "g"];
+    assert_eq!(ok(&tree, &named), "g\n");
+    assert!(tree.join("kept.log").exists());
+}
+
+/// With `core.autocrlf` the commit has the line ends that `add` stores.
+#[test]
+fn line_ends_are_stored_as_add_stores_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("a");
+    repository(&repo);
+    fs::write(repo.join("crlf"), "1\r\n").unwrap();
+    ok(&repo, &["add", "crlf"]);
+    ok(&repo, &["commit", "-q", "-m", "two"]);
+    ok(&repo, &["config", "core.autocrlf", "true"]);
+    let tree = workspace(&repo);
+    for name in ["g", "new", "crlf"] {
+        fs::write(tree.join(name), "3\r\n4\r\n").unwrap();
+    }
+    ok(&repo, &["sandbox", "commit", "w", "-m", "y"]);
+    assert_eq!(ok(&tree, &["show", "HEAD:g"]), "3\n4\n");
+    assert_eq!(ok(&tree, &["show", "HEAD:new"]), "3\n4\n");
+    // A file that was committed with CR LF keeps it.
+    assert_eq!(ok(&tree, &["show", "HEAD:crlf"]), "3\r\n4\r\n");
+    assert_eq!(ok(&tree, &["status", "--porcelain"]), "");
+}
+
+/// As with `add -f`: a file that was named is committed.
+#[test]
+fn an_ignored_file_that_was_named_is_in_the_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("a");
+    repository_with_ignored_files(&repo);
+    let tree = tmp.path().join("a.w");
+    let place = tree.to_str().unwrap();
+    ok(&repo, &["ws", "spawn", "w", "--cow", "--dir", place]);
+    let write = ["sandbox", "write", "w", "a.log", "--content", "1\n"];
+    ok(&repo, &write);
+    fs::write(tree.join("b.log"), "1\n").unwrap();
+    fs::write(tree.join("c.log"), "1\n").unwrap();
+    ok(&tree, &["add", "-f", "b.log"]);
+    ok(&repo, &["sandbox", "commit", "w", "-m", "y"]);
+    let named = ["ls-tree", "--name-only", "HEAD", "a.log", "b.log", "c.log"];
+    assert_eq!(ok(&tree, &named), "a.log\nb.log\n");
+    let write = ["ws", "exec", "w", "--write", "d.log", "--content", "1\n"];
+    ok(&repo, &write);
+    ok(&repo, &["sandbox", "commit", "w", "-m", "z"]);
+    assert_eq!(ok(&tree, &["show", "HEAD:d.log"]), "1\n");
+    assert_eq!(ok(&tree, &named), "a.log\nb.log\n");
+}
+
 /// A workspace without a directory commits what was written into it.
 #[test]
 fn a_workspace_in_memory_commits_its_own_files() {

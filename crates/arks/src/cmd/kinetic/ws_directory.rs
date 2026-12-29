@@ -2,10 +2,11 @@
 
 use super::ws::{ensure_within_workspace_root, refuse_existing, refuse_non_empty_target_dir};
 use super::{colocated, ws_changes};
+use crate::cmd::ignore::Ignore;
 use crate::cmd::shared::is_ancestor;
 use crate::error::{CliError, CliResult};
 use crate::util::work_tree;
-use arks_index::CE_SKIP_WORKTREE;
+use arks_index::{CE_SKIP_WORKTREE, IndexEntry};
 use arks_kinetic::{InMemoryWorkspace, OverlayEdit, SparseProfile, WorkspaceRecord};
 use arks_oid::Oid;
 use arks_repo::Repository;
@@ -48,7 +49,7 @@ pub(super) fn reserve(
 }
 
 /// The commit that the directory is at.
-fn head(repo: &Repository, id: &str) -> Option<Oid> {
+pub(super) fn head(repo: &Repository, id: &str) -> Option<Oid> {
     let info = colocated::linked_worktree_info_for_workspace(repo, id)?;
     Oid::from_hex(&info.head_oid?).ok()
 }
@@ -151,12 +152,44 @@ pub(super) fn prepare(
 
 /// Refuse when the overlay of a workspace has edits that are in no commit and in no directory.
 /// `way` is what the user can do.
-pub(super) fn refuse_overlay(rec: &WorkspaceRecord, way: &str) -> CliResult<()> {
+fn refuse_overlay(rec: &WorkspaceRecord, way: &str) -> CliResult<()> {
     let edits: Vec<_> = match (&rec.in_memory, rec.directory()) {
         (Some(mem), Some(root)) => unsaved(mem, root).into_iter().map(|e| e.0).collect(),
         (Some(mem), None) => mem.overlay.keys().collect(),
         (None, _) => Vec::new(),
     };
+    refuse_edits(rec, edits, way)
+}
+
+/// Refuse when the directory has a file that `ws exec` or `sandbox write` was given by name, that
+/// `.gitignore` names, and that is not in the commit of the directory. `status` does not show it.
+fn refuse_ignored(repo: &Repository, rec: &WorkspaceRecord, way: &str) -> CliResult<()> {
+    let root = rec.directory().filter(|root| root.exists());
+    let (Some(mem), Some(root)) = (&rec.in_memory, root) else {
+        return Ok(());
+    };
+    let recorded = Oid::from_hex(&rec.current_commit_oid)?;
+    let commit = head(repo, &rec.workspace_id).unwrap_or(recorded);
+    let commit = InMemoryWorkspace::spawn(repo, &rec.workspace_id, commit);
+    let commit = commit.map_err(|e| CliError::Msg(e.to_string()))?;
+    let mut ignore = Ignore::new(root);
+    let mut edits = Vec::new();
+    for path in mem.overlay.keys() {
+        let rule = ignore.matching_with_parents(path, false);
+        if !rule.is_some_and(|rule| rule.excluded) {
+            continue;
+        }
+        let old = commit.read_file(repo, path);
+        let old = old.map_err(|e| CliError::Msg(e.to_string()))?;
+        if !content(root, path).is_ok_and(|now| now.is_none() || now == old) {
+            edits.push(path);
+        }
+    }
+    ignore.check()?;
+    refuse_edits(rec, edits, way)
+}
+
+fn refuse_edits(rec: &WorkspaceRecord, edits: Vec<&String>, way: &str) -> CliResult<()> {
     if edits.is_empty() {
         return Ok(());
     }
@@ -166,6 +199,24 @@ pub(super) fn refuse_overlay(rec: &WorkspaceRecord, way: &str) -> CliResult<()> 
         rec.workspace_id,
         edits.join("\n  ")
     )))
+}
+
+/// Refuse to remove a workspace whose record names edits that would be deleted with it.
+pub(super) fn refuse_remove(
+    repo: &Repository,
+    rec: &WorkspaceRecord,
+    keep_files: bool,
+) -> CliResult<()> {
+    let commit = format!(
+        "run `arks sandbox commit {} -m <message>` first",
+        rec.workspace_id
+    );
+    let way = format!("{commit}, or use --force to delete them");
+    refuse_overlay(rec, &way)?;
+    match keep_files {
+        true => Ok(()),
+        false => refuse_ignored(repo, rec, &way),
+    }
 }
 
 /// Refuse to promote a workspace that has something that the promoted commit does not have, in its
@@ -190,6 +241,7 @@ pub(crate) fn refuse_promote(
     // The promotion over MCP commits the overlay of a workspace without a directory itself.
     if can_force || rec.directory().is_some() {
         refuse_overlay(rec, changed)?;
+        refuse_ignored(repo, rec, changed)?;
     }
     let promoted = Oid::from_hex(&rec.current_commit_oid)?;
     if let Some(head) = head(repo, id)
@@ -207,15 +259,20 @@ pub(crate) fn refuse_promote(
 /// The paths that the index marks as not in the directory: outside of a sparse profile or
 /// checkout. A commit of the directory does not delete them.
 fn outside(repo: &Repository, id: &str) -> CliResult<BTreeSet<String>> {
-    let index = colocated::linked_worktree_admin_dir(repo, id).join("index");
-    if !index.exists() {
-        return Ok(BTreeSet::new());
-    }
-    let (_lock, index) = arks_kinetic::lock_and_read_index(&index, repo.oid_kind())?;
     let is_marked = |flags: Option<u16>| flags.is_some_and(|f| f & CE_SKIP_WORKTREE != 0);
-    let entries = index.into_iter().flat_map(|index| index.entries);
-    let marked = entries.filter(|entry| is_marked(entry.flags_extended));
+    let marked = entries(repo, id)?.into_iter().flatten();
+    let marked = marked.filter(|entry| is_marked(entry.flags_extended));
     Ok(marked.map(|entry| entry.path).collect())
+}
+
+/// The entries of the index of the workspace, `None` when it has no index.
+pub(super) fn entries(repo: &Repository, id: &str) -> CliResult<Option<Vec<IndexEntry>>> {
+    let index = colocated::linked_worktree_admin_dir(repo, id).join("index");
+    let index = match index.exists() {
+        true => arks_kinetic::lock_and_read_index(&index, repo.oid_kind())?.1,
+        false => None,
+    };
+    Ok(index.map(|index| index.entries))
 }
 
 /// Move the branch or the `HEAD` of the workspace from the commit `from` to `to`, and its index
