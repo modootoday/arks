@@ -16,11 +16,11 @@ use std::path::{Path, PathBuf};
 const NOTE: &str = "autostash";
 
 /// Set the edits aside, if there are any. Returns the state directory then, with nothing else
-/// in it. Otherwise there is none.
+/// in it. Otherwise there is none, unless the edits are recorded and stay where they are.
 pub(super) fn set_aside(dir: &Path) -> CliResult<Option<PathBuf>> {
     fs::create_dir_all(dir)?;
     let edited = autostash_set_aside(&dir.join(NOTE), || Ok(()));
-    if !matches!(edited, Ok(true)) {
+    if !matches!(edited, Ok(true)) && !dir.join(NOTE).exists() {
         let _ = fs::remove_dir_all(dir);
     }
     Ok(edited?.then(|| dir.to_path_buf()))
@@ -63,12 +63,17 @@ fn warn_if_unreadable(repo: &Repository, note: &Path) {
     if let Err(e) = fs::read(note)
         && e.kind() != ErrorKind::NotFound
     {
-        let dir = Some(repo.git_dir()).filter(|dir| dir.ends_with(".git"));
-        let top = dir.and_then(Path::parent);
-        let short = top.and_then(|top| note.strip_prefix(top).ok());
-        let place = short.unwrap_or(note).display();
-        eprintln!("warning: could not read '{place}': {}", plain_io(&e));
+        warn_of_unreadable(repo, note, &e);
     }
+}
+
+/// Git's words for a file of the state directory that it cannot read.
+pub(super) fn warn_of_unreadable(repo: &Repository, file: &Path, e: &std::io::Error) {
+    let dir = Some(repo.git_dir()).filter(|dir| dir.ends_with(".git"));
+    let top = dir.and_then(Path::parent);
+    let short = top.and_then(|top| file.strip_prefix(top).ok());
+    let place = short.unwrap_or(file).display();
+    eprintln!("warning: could not read '{place}': {}", plain_io(e));
 }
 
 fn is_empty(note: &Path) -> bool {
