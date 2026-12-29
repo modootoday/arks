@@ -37,14 +37,19 @@ pub struct EmitCtx {
 
 /// git `quote_c_style` for path output (core.quotePath=true).
 pub fn quote_path(p: &str) -> String {
-    let needs = p
-        .bytes()
-        .any(|b| b < 0x20 || b == b'"' || b == b'\\' || b >= 0x80 || b == 0x7f);
-    if !needs {
-        return p.to_string();
+    quote_bytes(p.as_bytes())
+}
+
+/// [`quote_path`] of a name that need not be UTF-8.
+pub(crate) fn quote_bytes(name: &[u8]) -> String {
+    let plain = |b: &u8| (0x20..0x7f).contains(b) && !matches!(b, b'"' | b'\\');
+    let mut s = String::new();
+    if name.iter().all(plain) {
+        s.extend(name.iter().map(|&b| char::from(b)));
+        return s;
     }
-    let mut s = String::from("\"");
-    for b in p.bytes() {
+    s.push('"');
+    for &b in name {
         match b {
             b'"' => s.push_str("\\\""),
             b'\\' => s.push_str("\\\\"),

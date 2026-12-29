@@ -574,9 +574,10 @@ pub(crate) fn update_index(args: &[String]) -> CliResult<()> {
     let mut repo = open_repo()?;
     let lock = lock_for(&repo)?;
     let work = work_tree(&repo)?;
+    // Before the index: another command can write it in between when this one has no lock.
+    let known = Known::load(&repo)?;
     let index = read_index(&repo)?;
     let disk_version = index.version;
-    let known = Known::load(&repo)?;
     let mut ui = Ui {
         repo: &mut repo,
         work: work.clone(),
@@ -1385,17 +1386,6 @@ pub(crate) fn checkout_index(args: &[String]) -> CliResult<()> {
     }
     let mut repo = open_repo()?;
     let work = work_tree(&repo)?;
-    // M20 Cx-6 MISC-020: an occupied --prefix export target is refused (parallel
-    // checkout-index prefix collision class).
-    if !prefix.is_empty() && !force {
-        let dest = Path::new(&prefix);
-        if dest.is_dir() && fs::read_dir(dest)?.next().is_some() {
-            return Err(CliError::Msg(format!(
-                "checkout-index --prefix '{}' occupied (MISC-020 — parallel checkout-index prefix collision refuse)",
-                dest.display()
-            )));
-        }
-    }
     let _lock = match update_stat {
         true => Some(crate::index_lock::hold(&repo)?),
         false => None,
@@ -1403,10 +1393,11 @@ pub(crate) fn checkout_index(args: &[String]) -> CliResult<()> {
     let records = FileRecords::load(&repo)?;
     let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     let mut index = read_index(&repo)?;
-    let mut names = paths
-        .iter()
-        .map(|p| index_path(&work, p))
-        .collect::<CliResult<Vec<String>>>()?;
+    let start = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| crate::cmd::diffcore::relative_work_path(&cwd, &work))
+        .map(|start| start.trim_end_matches('/').to_string());
+    let mut typed = paths;
     if stdin {
         let mut input = Vec::new();
         io::stdin().read_to_end(&mut input)?;
@@ -1415,34 +1406,57 @@ pub(crate) fn checkout_index(args: &[String]) -> CliResult<()> {
             let p = String::from_utf8_lossy(rec);
             let p = p.trim_end_matches('\r');
             if !p.is_empty() {
-                names.push(index_path(&work, p)?);
+                typed.push(p.to_string());
             }
         }
     }
+    // The paths before one that git refuses are still written.
+    let (mut names, refused) = crate::cmd::pathspec_args::plain_paths(&work, &typed)?;
+    let start = start.unwrap_or_default();
     if all {
+        // `--all` is about the directory it was started in and what is below.
+        let below = if start.is_empty() {
+            String::new()
+        } else {
+            format!("{start}/")
+        };
         let mut seen = BTreeSet::new();
         for e in &index.entries {
-            if seen.insert(e.path.clone()) {
+            if e.path.starts_with(&below) && seen.insert(e.path.clone()) {
                 names.push(e.path.clone());
             }
+        }
+    }
+    // M20 Cx-6 MISC-020: an occupied --prefix export target is refused (parallel
+    // checkout-index prefix collision class). When no file would come there, nothing collides.
+    if !prefix.is_empty() && !force {
+        let asked = all || stdin || !typed.is_empty();
+        let comes = |e: &IndexEntry| {
+            stage.is_none_or(|s| e.stage() == s)
+                && names.contains(&e.path)
+                && (create
+                    || fs::symlink_metadata(work.join(format!("{prefix}{}", e.path))).is_ok())
+        };
+        let dest = work.join(&prefix);
+        if dest.is_dir()
+            && fs::read_dir(&dest)?.next().is_some()
+            && (!asked || index.entries.iter().any(comes))
+        {
+            return Err(CliError::Msg(format!(
+                "checkout-index --prefix '{}' occupied (MISC-020 — parallel checkout-index prefix collision refuse)",
+                dest.display()
+            )));
         }
     }
     let mut failed = false;
     let mut out = String::new();
     let mut changed = false;
-    let base = if prefix.is_empty() {
-        work.clone()
-    } else {
-        std::env::current_dir()?.join(&prefix)
-    };
     for name in &names {
         let picks: Vec<usize> = index
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| {
-                e.path == *name && stage.is_none_or(|s| e.stage() == s || (all && e.stage() == 0))
-            })
+            .filter(|(_, e)| e.path == *name && stage.is_none_or(|s| e.stage() == s))
             .map(|(i, _)| i)
             .collect();
         let picks: Vec<usize> = if stage.is_none() {
@@ -1470,14 +1484,11 @@ pub(crate) fn checkout_index(args: &[String]) -> CliResult<()> {
             }
             continue;
         }
-        if all && stage == Some(0) && index.entries[picks[0]].stage() != 0 {
-            continue;
-        }
         if temp {
             let mut cols: Vec<String> = vec![".".into(); 3];
             for &i in &picks {
                 let e = &index.entries[i];
-                let tmp = temp_name(&std::env::current_dir()?);
+                let tmp = temp_name(&work);
                 let blob = repo.get_object(&e.oid)?;
                 fs::write(&tmp, &blob.payload)?;
                 let shown = tmp
@@ -1491,6 +1502,7 @@ pub(crate) fn checkout_index(args: &[String]) -> CliResult<()> {
                 }
             }
             let term = if nul { '\0' } else { '\n' };
+            let name = crate::cmd::ls_files::from_start(&start, name);
             if stage.is_none() {
                 out.push_str(&format!(
                     "{} {} {}\t{name}{term}",
@@ -1506,12 +1518,9 @@ pub(crate) fn checkout_index(args: &[String]) -> CliResult<()> {
         if has_ext(&e, CE_SKIP_WORKTREE) && !ignore_skip {
             continue;
         }
-        // `--prefix` is prepended as a string (`--prefix=pre-` → `pre-<path>`).
-        let abs = if prefix.is_empty() {
-            base.join(&e.path)
-        } else {
-            std::env::current_dir()?.join(format!("{prefix}{}", e.path))
-        };
+        // `--prefix` is prepended as a string (`--prefix=pre-` → `pre-<path>`),
+        // to the path from the top of the work tree.
+        let abs = work.join(format!("{prefix}{}", e.path));
         if e.mode == 0o160000 {
             if !crate::cmd::submodule_state::write_gitlink_dir(&abs, &e.oid, force, create)? {
                 if !quiet {
@@ -1557,6 +1566,9 @@ pub(crate) fn checkout_index(args: &[String]) -> CliResult<()> {
     }
     let _ = &mut repo;
     io::stdout().write_all(out.as_bytes())?;
+    if let Some(refused) = refused {
+        return Err(refused);
+    }
     if failed {
         return Err(CliError::silent(1));
     }

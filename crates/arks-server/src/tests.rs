@@ -111,6 +111,7 @@ fn smart_http_info_refs_upload() {
     let req = HttpRequest {
         method: "GET".into(),
         path: "/repo.git/info/refs".into(),
+        repo_path: String::new(),
         query: "service=git-upload-pack".into(),
         body: Vec::new(),
         git_protocol: None,
@@ -138,6 +139,7 @@ fn smart_http_basic_auth_challenge_and_accept() {
     let denied = HttpRequest {
         method: "GET".into(),
         path: "/info/refs".into(),
+        repo_path: String::new(),
         query: "service=git-upload-pack".into(),
         body: Vec::new(),
         git_protocol: None,
@@ -161,6 +163,7 @@ fn smart_http_basic_auth_challenge_and_accept() {
     let ok = HttpRequest {
         method: "GET".into(),
         path: "/info/refs".into(),
+        repo_path: String::new(),
         query: "service=git-upload-pack".into(),
         body: Vec::new(),
         git_protocol: None,

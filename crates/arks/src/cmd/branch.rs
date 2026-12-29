@@ -24,9 +24,10 @@ use for_branches::{
     is_for_branches, refuse_merge_with_force, refuse_no_commit, refuse_path_options,
     refuse_without_paths,
 };
-pub(crate) use guess::guess_config;
+pub(crate) use guess::{guess_config, guess_for_worktree};
 use guess::{guess_for_checkout, guess_remote_branch};
-use start_name::{branch_after_remote, full_start, is_of_a_remote, upstream_of};
+use start_name::{branch_after_remote, upstream_of};
+pub(crate) use start_name::{full_start, is_of_a_remote};
 use std::collections::HashMap;
 use std::fs;
 

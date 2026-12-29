@@ -316,3 +316,87 @@ fn rename_keeps_a_ref_that_is_in_the_way() {
         );
     }
 }
+
+/// As git 2.56.1: all refs of the remote stay, and its section with them. The branches do not
+/// follow it any more. 2.43.0 keeps the section too, and deletes the refs that are not locked.
+#[test]
+fn remove_keeps_the_section_when_a_ref_is_locked() {
+    let own = "refs/remotes/o/main";
+    let head = "refs/remotes/o/HEAD";
+    for (packed, lock) in [
+        (false, own),
+        (true, own),
+        (false, head),
+        (false, "packed-refs"),
+        (true, "packed-refs"),
+    ] {
+        let config = format!("{O}[branch \"m\"]\n\tremote = o\n\tmerge = refs/heads/m\n");
+        let repo = Repo::new(config.as_bytes(), &[REFS[0], "refs/remotes/o/a", REFS[1]]);
+        if packed {
+            repo.git(&["pack-refs", "--all"]);
+        }
+        let path = repo.dir.path().join(format!(".git/{lock}.lock"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "").unwrap();
+        let before = repo.refs();
+        let (code, out, err, config, _, after) = repo.after(ARKS, &["remote", "remove", "o"]);
+        assert_eq!((code, out.as_str()), (1, ""), "{lock}: {err}");
+        assert!(
+            err.starts_with("error: could not delete references: "),
+            "{err}"
+        );
+        let named = err.replace('\\', "/");
+        assert!(
+            named.contains(&format!("{lock}.lock': File exists")),
+            "{err}"
+        );
+        assert_eq!(after, before, "{lock}");
+        let config = String::from_utf8(config).unwrap();
+        assert!(config.ends_with(O), "{lock}: {config}");
+
+        // The same command does the rest when the lock is gone.
+        fs::remove_file(&path).unwrap();
+        let (code, _, err, config, _, after) = repo.after(ARKS, &["remote", "remove", "o"]);
+        assert_eq!((code, err.as_str()), (0, ""), "{lock}");
+        assert_eq!(after, "refs/heads/main \n", "{lock}");
+        assert!(!String::from_utf8(config).unwrap().contains("[remote"));
+    }
+}
+
+/// The branches that stay are named also when a ref cannot go, and git 2.56.1 names a ref that
+/// is the only one.
+#[test]
+fn remove_names_the_branches_that_stay() {
+    let both = "[remote \"o\"]\n\turl = u\n\tfetch = +refs/heads/*:refs/remotes/o/*\n\
+                \tfetch = +refs/heads/*:refs/heads/*\n";
+    let note = "Note: A branch outside the refs/remotes/ hierarchy was not removed;\n\
+                to delete it, use:\n  git branch -d main\n";
+    as_git(both.as_bytes(), "remote remove o");
+    let repo = Repo::new(both.as_bytes(), &[REFS[0]]);
+    let lock = repo.dir.path().join(".git/refs/remotes/o/main.lock");
+    fs::write(lock, "").unwrap();
+    let (code, _, err, ..) = repo.after(ARKS, &["remote", "remove", "o"]);
+    assert_eq!(code, 1, "{err}");
+    let start = "error: could not delete reference refs/remotes/o/main: cannot lock ref ";
+    assert!(err.starts_with(start) && err.ends_with(note), "{err}");
+}
+
+/// More refs than a process may have files open, loose and packed.
+#[cfg(unix)]
+#[test]
+fn a_remote_with_many_refs_is_removed() {
+    for packed in [false, true] {
+        let repo = Repo::new(O.as_bytes(), &[]);
+        let refs = "h=$(git rev-parse HEAD) && i=0 && while [ $i -lt 400 ]; do \
+                    echo \"create refs/remotes/o/b$i $h\"; i=$((i+1)); done | git update-ref --stdin";
+        let out = repo.command("sh", &["-ec", refs]);
+        assert!(out.status.success(), "{out:?}");
+        if packed {
+            repo.git(&["pack-refs", "--all"]);
+        }
+        let remove = "ulimit -n 100; exec \"$0\" remote remove o";
+        let out = repo.command("sh", &["-ec", remove, ARKS]);
+        assert!(out.status.success(), "packed {packed}: {out:?}");
+        assert_eq!(repo.refs(), "refs/heads/main \n", "packed {packed}");
+    }
+}

@@ -326,7 +326,7 @@ pub fn handle_lfs(
 
     if req.method == "POST" && sub == "objects/batch" {
         let host = req.host.as_deref().unwrap_or("127.0.0.1");
-        let base_lfs = format!("{scheme}://{host}{repo_prefix}/info/lfs");
+        let base_lfs = format!("{scheme}://{host}{}{repo_prefix}/info/lfs", req.repo_path);
         let env_s3 = S3PresignConfig::from_env();
         return handle_lfs_batch_with_s3(repo, req, &base_lfs, env_s3.as_ref());
     }
@@ -605,6 +605,7 @@ mod tests {
                 let req = HttpRequest {
                     method: "PUT".into(),
                     path: format!("/info/lfs/objects/{o}"),
+                    repo_path: String::new(),
                     query: String::new(),
                     body,
                     git_protocol: None,

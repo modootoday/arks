@@ -56,6 +56,14 @@ pub fn read_packed_refs(path: &Path) -> Result<HashMap<String, Oid>, RefsError> 
 /// any immediately following `^<peeled_oid>` (or legacy `<oid>^{}`) line.
 /// Returns `(rewritten_contents, removed_any)`.
 pub fn filter_out_packed_ref(data: &str, name: &str) -> Result<(String, bool), RefsError> {
+    filter_out_packed_refs(data, |refname| refname == name)
+}
+
+/// The same for every ref whose name is `gone`.
+pub fn filter_out_packed_refs(
+    data: &str,
+    gone: impl Fn(&str) -> bool,
+) -> Result<(String, bool), RefsError> {
     let mut out = String::with_capacity(data.len());
     let mut removed = false;
     let mut skip_peeled = false;
@@ -103,7 +111,7 @@ pub fn filter_out_packed_ref(data: &str, name: &str) -> Result<(String, bool), R
         Oid::from_hex(oid_hex)
             .map_err(|e| RefsError::Corrupt(format!("packed-refs bad oid: {e}")))?;
 
-        if refname == name {
+        if gone(refname) {
             removed = true;
             skip_peeled = true;
             continue;

@@ -18,7 +18,7 @@ pub(super) fn branch_after_remote(start: &str) -> Option<&str> {
 
 /// The full name of the ref that `start` means, with the branch for `HEAD`. What is no ref stays
 /// as it is.
-pub(super) fn full_start(repo: &Repository, start: &str) -> String {
+pub(crate) fn full_start(repo: &Repository, start: &str) -> String {
     if matches!(start, "HEAD" | "@") {
         return match repo.head_target() {
             Ok(RefTarget::Symbolic(name)) => name,
@@ -58,7 +58,7 @@ pub(super) fn upstream_of(repo: &Repository, start: &str) -> CliResult<(String, 
 }
 
 /// Whether a new branch at `full` follows it without being asked to.
-pub(super) fn is_of_a_remote(repo: &Repository, full: &str) -> bool {
+pub(crate) fn is_of_a_remote(repo: &Repository, full: &str) -> bool {
     let is_local = full == "HEAD" || full.starts_with("refs/heads/");
     !is_local && (full.starts_with("refs/remotes/") || fetched_from(repo, full).is_some())
 }
