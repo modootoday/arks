@@ -584,8 +584,11 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
         // The merge itself refuses to write over a file without an entry.
         let sides = (base_map.get(*p), head_map.get(*p), theirs_map.get(*p));
         let moves = crate::cmd::switch_tree::moves_submodule(sides.0, sides.1, sides.2);
+        let sides = [&base_map, &head_map, &theirs_map];
+        // Where both sides changed the lines, the merge itself looks for an edit.
         let worktree_dirty = entry.is_some()
             && !moves
+            && !crate::cmd::merge_engine::is_merged_by_lines(p, sides)
             && !worktree_clean(&repo, &work, &eol_cfg, records, p, entry)?;
         let index_dirty = o.no_commit && entry.map_or_else(|| head_map.contains_key(*p), staged);
         if worktree_dirty || index_dirty {
