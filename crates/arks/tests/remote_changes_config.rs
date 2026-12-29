@@ -345,7 +345,11 @@ fn remove_keeps_the_section_when_a_ref_is_locked() {
             err.starts_with("error: could not delete references: "),
             "{err}"
         );
-        assert!(err.contains(&format!("{lock}.lock': File exists")), "{err}");
+        let named = err.replace('\\', "/");
+        assert!(
+            named.contains(&format!("{lock}.lock': File exists")),
+            "{err}"
+        );
         assert_eq!(after, before, "{lock}");
         let config = String::from_utf8(config).unwrap();
         assert!(config.ends_with(O), "{lock}: {config}");
