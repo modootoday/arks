@@ -807,13 +807,14 @@ pub(crate) fn restore_paths_mode(
                     if *mode == 0o120000 {
                         crate::cmd::index_plumbing::write_worktree_file(&repo, &abs, oid, *mode)?;
                     } else {
-                        if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
-                            fs::remove_file(&abs)?;
-                        }
                         let payload =
                             arks_remote::smudge_worktree_blob(&repo, &work, &rel, &blob.payload)?;
                         let payload =
                             eol_cfg.normalize_checkout(&work, repo.git_dir(), &rel, &payload);
+                        // As in git, a new file: the record of the old one does not fit it.
+                        if fs::symlink_metadata(&abs).is_ok_and(|m| !m.is_dir()) {
+                            fs::remove_file(&abs)?;
+                        }
                         fs::write(&abs, payload.as_ref())?;
                         #[cfg(unix)]
                         {
