@@ -96,11 +96,16 @@ pub(crate) fn with_notes(seed: &str, cleanup: Cleanup) -> String {
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
+    // Lines with `#` stay in the message here, so the notes stand below the line that ends it.
+    if cleanup == Cleanup::Scissors {
+        text.push('\n');
+        text.push_str(trailers::SCISSORS);
+        text.push_str("\n# Do not modify or remove the line above.\n");
+        text.push_str("# Everything below it will be ignored.\n");
+        return text;
+    }
     text.push_str("\n# Please enter the commit message for your changes.");
-    if matches!(
-        cleanup,
-        Cleanup::Strip | Cleanup::Default | Cleanup::Scissors
-    ) {
+    if matches!(cleanup, Cleanup::Strip | Cleanup::Default) {
         text.push_str(" Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n");
     } else {
         text.push_str(" Lines starting\n# with '#' will be kept; you may remove them yourself if you want to.\n# An empty message aborts the commit.\n");

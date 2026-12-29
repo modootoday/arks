@@ -447,7 +447,7 @@ pub fn cmd_unpack_objects(args: &[String]) -> CliResult<()> {
         .map_err(|e| CliError::fatal(format!("{e}")))?;
     if !dry {
         for obj in &decoded.objects {
-            if !repo.store().exists(&obj.oid).unwrap_or(false) {
+            if !repo.store().is_stored(&obj.oid).unwrap_or(false) {
                 repo.store_mut().put(format, &obj.object)?;
             }
         }

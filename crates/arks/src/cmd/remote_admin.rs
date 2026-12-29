@@ -280,16 +280,17 @@ fn remote_remove(args: &[String]) -> CliResult<()> {
     for follower in Follower::all(&cfg, name) {
         follower.remove(&mut cf);
     }
+    if let Err(why) = delete_followed(&mut repo, &cfg, name) {
+        // The section of the remote stays with its refs, so that the command can run again.
+        cf.save_changes()?;
+        return Err(why);
+    }
     // It is not there if the remote stands in the `config.worktree`. The refs go also then.
     let there = cf.edit_section(&format!("remote.{name}"), None);
     cf.save_changes()?;
-    let note = delete_followed(&mut repo, &cfg, name)?;
     if !there {
         let why = format!("error: Could not remove config section 'remote.{name}'");
         return Err(CliError::Exit(1, why));
-    }
-    if let Some(note) = note {
-        eprintln!("{note}");
     }
     Ok(())
 }

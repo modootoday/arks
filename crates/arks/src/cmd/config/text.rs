@@ -436,17 +436,23 @@ pub(crate) fn unset(text: &str, k: &Key, filter: Option<&ValueMatch>) -> (String
     (remove_ranges(text, &sp, &selected), selected.len())
 }
 
-/// `text` with the name `new` for the section `old`, or without the section. `None` if there is
-/// no such section.
-pub(crate) fn edit_section(text: &str, old: &str, new: Option<&str>) -> Option<String> {
-    let split = |name: &str| match name.split_once('.') {
-        Some((section, sub)) => (section.to_string(), Some(sub.to_string())),
-        None => (name.to_string(), None),
-    };
-    let sp = spans(text);
-    let (osec, osub) = split(old);
-    // Measured: the case of the letters counts here, also in the form `[section.sub]`.
-    let matches = |span: &Span| match span {
+fn section_and_sub(name: &str) -> (&str, Option<&str>) {
+    match name.split_once('.') {
+        Some((section, sub)) => (section, Some(sub)),
+        None => (name, None),
+    }
+}
+
+/// The header line of the section `name`, as `branch.main`.
+fn header_of(name: &str) -> String {
+    let (section, sub) = section_and_sub(name);
+    header_text(section, sub)
+}
+
+/// Whether `span` is a header of the section `name`. Measured: the case of the letters counts
+/// here, also in the form `[section.sub]`.
+fn is_header_of(text: &str, span: &Span, name: &str) -> bool {
+    match span {
         Span::Header {
             start,
             end,
@@ -454,20 +460,55 @@ pub(crate) fn edit_section(text: &str, old: &str, new: Option<&str>) -> Option<S
             ..
         } => {
             let header = text[*start..*end].trim_start();
-            header[1..header.len() - 1] == *old
+            header[1..header.len() - 1] == *name
         }
-        Span::Header { section, sub, .. } => *section == osec && *sub == osub,
+        Span::Header { section, sub, .. } => {
+            (section.as_str(), sub.as_deref()) == section_and_sub(name)
+        }
         Span::Entry { .. } => false,
+    }
+}
+
+/// Where the first header of `spans` begins, or the end of `text`.
+fn next_header(text: &str, spans: &[Span]) -> usize {
+    let start = |span: &Span| match span {
+        Span::Header { start, .. } => Some(*start),
+        Span::Entry { .. } => None,
     };
-    let new_hdr = new.map(|new| {
-        let (section, sub) = split(new);
-        header_text(&section, sub.as_deref())
-    });
+    spans.iter().find_map(start).unwrap_or(text.len())
+}
+
+/// `text` with a copy of each section `old` behind it, with the name `new`. Measured: the copy
+/// has the lines below the header, not what stands beside it. `None` if there is no such section.
+pub(crate) fn copy_section(text: &str, old: &str, new: &str) -> Option<String> {
+    let sp = spans(text);
+    let mut out = String::new();
+    let mut at = 0;
+    for (i, span) in sp.iter().enumerate() {
+        if let Span::Header { line_end, .. } = span
+            && is_header_of(text, span, old)
+        {
+            let next = next_header(text, &sp[i + 1..]);
+            out.push_str(&text[at..next]);
+            out.push_str(&header_of(new));
+            out.push_str(&text[*line_end..next]);
+            at = next;
+        }
+    }
+    out.push_str(&text[at..]);
+    (at > 0).then_some(out)
+}
+
+/// `text` with the name `new` for the section `old`, or without the section. `None` if there is
+/// no such section.
+pub(crate) fn edit_section(text: &str, old: &str, new: Option<&str>) -> Option<String> {
+    let sp = spans(text);
+    let new_hdr = new.map(header_of);
     let mut out = String::new();
     let mut at = 0;
     let mut found = false;
     for (i, s) in sp.iter().enumerate() {
-        if !matches(s) {
+        if !is_header_of(text, s, old) {
             continue;
         }
         let Span::Header {
@@ -494,14 +535,7 @@ pub(crate) fn edit_section(text: &str, old: &str, new: Option<&str>) -> Option<S
             }
             None => {
                 // Drop the section through the next header.
-                let next = sp[i + 1..]
-                    .iter()
-                    .find_map(|s| match s {
-                        Span::Header { start, .. } => Some(*start),
-                        _ => None,
-                    })
-                    .unwrap_or(text.len());
-                at = next;
+                at = next_header(text, &sp[i + 1..]);
             }
         }
     }

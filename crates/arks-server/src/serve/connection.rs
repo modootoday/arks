@@ -635,6 +635,7 @@ fn handle_connection_io<S: HttpStream>(
         let mut req = HttpRequest {
             method,
             path: path.clone(),
+            repo_path: String::new(),
             query: query.clone(),
             body,
             git_protocol,

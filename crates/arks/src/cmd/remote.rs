@@ -1,5 +1,7 @@
 //! Helpers shared by the remote family (fetch / push / clone).
 
+use crate::cmd::configured_upstreams::merged_from;
+use crate::cmd::remote_local::checked_out_branch;
 use crate::error::{CliError, CliResult};
 use std::fs;
 use std::path::PathBuf;
@@ -22,31 +24,19 @@ pub(crate) fn write_fetch_head(
     }
     if wanted.is_empty() && asked_tags.is_empty() {
         let cfg = crate::util::settings(repo);
-        let upstream = match repo.head_target() {
-            Ok(arks_refs::RefTarget::Symbolic(s)) => {
-                let b = s.trim_start_matches("refs/heads/").to_string();
-                match (
-                    cfg.get(&format!("branch.{b}.remote")),
-                    cfg.get(&format!("branch.{b}.merge")),
-                ) {
-                    (Some(r), Some(m)) if r == remote_name => {
-                        Some(m.trim_start_matches("refs/heads/").to_string())
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
+        let current = checked_out_branch(repo);
+        let merged = merged_from(&cfg, current.as_deref(), remote_name);
+        let is_merged = |name: &str| merged.iter().any(|b| name.strip_prefix(&prefix) == Some(b));
         let mut refs = repo.refs().list_refs(&prefix)?;
         refs.sort_by(|a, b| a.0.cmp(&b.0));
-        // for-merge line first, as git orders it.
-        refs.sort_by_key(|(n, _)| Some(n.trim_start_matches(&prefix).to_string()) != upstream);
+        // for-merge lines first, as git orders them.
+        refs.sort_by_key(|(name, _)| !is_merged(name));
         for (name, oid) in refs {
             let b = name.trim_start_matches(&prefix);
             if b == "HEAD" {
                 continue;
             }
-            let tag = if Some(b.to_string()) == upstream {
+            let tag = if is_merged(&name) {
                 ""
             } else {
                 "not-for-merge"

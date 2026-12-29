@@ -10,6 +10,8 @@ use arks_oid::Oid;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
+mod delete_all;
+
 const RESOLVE_MAX: usize = 32;
 
 /// Refs rooted at `git_dir` (`HEAD`, `refs/`, `packed-refs`).

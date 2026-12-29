@@ -4,7 +4,7 @@
 //! Cite: <https://git-scm.com/docs/api-lockfile>
 
 use crate::RefsError;
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -40,7 +40,6 @@ fn lock_path(ref_path: &Path) -> PathBuf {
 pub(crate) struct RefLock {
     ref_path: PathBuf,
     lock_path: PathBuf,
-    file: Option<File>,
     committed: bool,
 }
 
@@ -64,10 +63,9 @@ impl RefLock {
         }
         let lock = lock_path(ref_path);
         match OpenOptions::new().write(true).create_new(true).open(&lock) {
-            Ok(file) => Ok(Some(Self {
+            Ok(_) => Ok(Some(Self {
                 ref_path: ref_path.to_path_buf(),
                 lock_path: lock,
-                file: Some(file),
                 committed: false,
             })),
             Err(e)
@@ -93,11 +91,10 @@ impl RefLock {
 
         loop {
             match OpenOptions::new().write(true).create_new(true).open(&lock) {
-                Ok(file) => {
+                Ok(_) => {
                     return Ok(Self {
                         ref_path: ref_path.to_path_buf(),
                         lock_path: lock,
-                        file: Some(file),
                         committed: false,
                     });
                 }
@@ -139,10 +136,13 @@ impl RefLock {
             let message = format!("{} is a directory", self.ref_path.display());
             return Err(RefsError::Io(message));
         }
-        let mut f = self
-            .file
-            .take()
-            .ok_or_else(|| RefsError::Io("ref lockfile handle already consumed".into()))?;
+        // Only the lock file is held, not a handle to it: a command that has the locks of many
+        // refs would have too many files open.
+        let mut f = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&self.lock_path)
+            .map_err(|e| RefsError::Io(e.to_string()))?;
         f.write_all(payload)
             .map_err(|e| RefsError::Io(e.to_string()))?;
         if sync {
@@ -157,7 +157,6 @@ impl RefLock {
 
     /// Explicitly release and unlink the lockfile without committing.
     pub(crate) fn release(mut self) -> Result<(), RefsError> {
-        self.file.take();
         self.committed = true;
         match std::fs::remove_file(&self.lock_path) {
             Ok(()) => Ok(()),
@@ -169,7 +168,6 @@ impl RefLock {
 
 impl Drop for RefLock {
     fn drop(&mut self) {
-        self.file.take();
         if !self.committed {
             let _ = std::fs::remove_file(&self.lock_path);
         }

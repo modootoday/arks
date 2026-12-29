@@ -12,6 +12,8 @@
 //!
 //! Partial: `--column` keeps one branch per line (non-terminal output).
 
+mod rename;
+
 use crate::cmd::branch::branch_ref;
 use crate::cmd::shared::{abbrev_hex, is_ancestor, resolve_rev};
 use crate::error::{CliError, CliResult};
@@ -301,7 +303,7 @@ pub fn cmd_branch(args: &[String]) -> CliResult<()> {
         return delete_branches(&positional, delete == 2 || force, lo.remotes, quiet);
     }
     if rename || copy {
-        return rename_branch(&positional, force, copy);
+        return rename::rename_branch(&positional, force, copy);
     }
     if list || positional.is_empty() {
         if let Some(f) = p.value("format") {
@@ -380,7 +382,7 @@ fn set_upstream_cmd(
             }
         },
     };
-    if repo.refs().resolve(&branch_ref(&name)).is_err() {
+    if repo.refs().resolve(&named(&name)).is_err() {
         return Err(CliError::fatal(format!("branch '{name}' does not exist")));
     }
     let up = upstream.trim_start_matches("refs/heads/");
@@ -446,7 +448,7 @@ fn edit_description(repo: &Repository, branch: Option<&str>) -> CliResult<()> {
             }
         },
     };
-    if repo.refs().resolve(&branch_ref(&name)).is_err() {
+    if repo.refs().resolve(&named(&name)).is_err() {
         return Err(CliError::fatal(format!("No branch named '{name}'.")));
     }
     let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
@@ -694,7 +696,7 @@ fn delete_branches(names: &[String], force: bool, remotes: bool, quiet: bool) ->
         let full = if remotes {
             format!("refs/remotes/{name}")
         } else {
-            branch_ref(name)
+            named(name)
         };
         let Ok(oid) = repo.refs().resolve(&full) else {
             errors.push(if remotes {
@@ -704,9 +706,10 @@ fn delete_branches(names: &[String], force: bool, remotes: bool, quiet: bool) ->
             });
             continue;
         };
-        if !remotes && let Some(at) = worktree_with(&repo, &full)? {
+        if !remotes && let Some((at, bisected)) = worktree_with(&repo, &full)? {
+            let why = if bisected { " for bisect" } else { "" };
             errors.push(format!(
-                "error: cannot delete branch '{name}' used by worktree at '{}'",
+                "error: cannot delete branch '{name}' used by worktree at '{}'{why}",
                 at.display()
             ));
             continue;
@@ -728,6 +731,9 @@ fn delete_branches(names: &[String], force: bool, remotes: bool, quiet: bool) ->
         }
         repo.refs_mut().delete(&full, Some(&oid))?;
         let _ = std::fs::remove_file(repo.common_dir().join("logs").join(&full));
+        if !remotes {
+            crate::cmd::config::remove_branch_settings(&repo, name);
+        }
         if !quiet {
             if remotes {
                 println!(
@@ -762,95 +768,11 @@ fn upstream_oid(repo: &Repository, branch: &str) -> Option<Oid> {
     repo.refs().resolve(&full).ok()
 }
 
-/// `-m`/`-M` rename, or with `copy` the `-c`/`-C` copy (old branch, HEAD
-/// and the old reflog stay; the new branch gets a copy of the reflog).
-fn rename_branch(pos: &[String], force: bool, copy: bool) -> CliResult<()> {
-    let mut repo = open_repo()?;
-    let cur = match repo.head_target()? {
-        RefTarget::Symbolic(s) => Some(s),
-        RefTarget::Direct(_) => None,
-    };
-    let (old, new) = match pos {
-        [new] => (
-            cur.clone().ok_or_else(|| {
-                CliError::fatal(if copy {
-                    "cannot copy the current branch while not on any"
-                } else {
-                    "cannot rename the current branch while not on any"
-                })
-            })?,
-            branch_ref(new),
-        ),
-        [old, new] => (branch_ref(old), branch_ref(new)),
-        _ => return Err(CliError::fatal("too many arguments for a rename operation")),
-    };
-    let new_short = new.trim_start_matches("refs/heads/");
-    if !arks_refs::is_valid_refname(&new) {
-        return Err(CliError::fatal(format!(
-            "'{new_short}' is not a valid branch name"
-        )));
-    }
-    let old_short = old.trim_start_matches("refs/heads/").to_string();
-    let oid = match repo.refs().resolve(&old) {
-        Ok(o) => o,
-        Err(_) if cur.as_deref() == Some(old.as_str()) && !copy => {
-            // Unborn current branch: only HEAD moves.
-            repo.refs_mut().set_symbolic("HEAD", &new)?;
-            return Ok(());
-        }
-        Err(_) => {
-            return Err(CliError::fatal(format!("no branch named '{old_short}'")));
-        }
-    };
-    if old != new && !force && repo.refs().resolve(&new).is_ok() {
-        return Err(CliError::fatal(format!(
-            "a branch named '{new_short}' already exists"
-        )));
-    }
-    if old != new && repo.refs().resolve(&new).is_ok() {
-        refuse_update_of_a_checked_out_branch(&repo, &new)?;
-    }
-    if old != new
-        && !copy
-        && let Some((at, what)) = crate::cmd::worktree::branch_in_progress_at(&repo, &old)?
-    {
-        return Err(CliError::fatal(format!(
-            "branch {old} is being {what} at {}",
-            at.display()
-        )));
-    }
-    repo.refs_mut().update(&new, &oid, None)?;
-    if copy {
-        let logs = repo.common_dir().join("logs");
-        if old != new && logs.join(&old).is_file() {
-            if let Some(parent) = logs.join(&new).parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::copy(logs.join(&old), logs.join(&new));
-        }
-        return Ok(());
-    }
-    if old != new {
-        repo.refs_mut().delete(&old, Some(&oid))?;
-        let logs = repo.common_dir().join("logs");
-        if logs.join(&old).is_file() {
-            if let Some(parent) = logs.join(&new).parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::rename(logs.join(&old), logs.join(&new));
-        }
-    }
-    if cur.as_deref() == Some(old.as_str()) {
-        repo.refs_mut().set_symbolic("HEAD", &new)?;
-    }
-    Ok(())
-}
-
 /// Refuse to replace a branch that this or another worktree has checked out: its files and
 /// its index would stay those of the old commit (git-branch(1), `-f` and `-M`).
 fn refuse_update_of_a_checked_out_branch(repo: &Repository, full: &str) -> CliResult<()> {
     match worktree_with(repo, full)? {
-        Some(at) => Err(CliError::fatal(format!(
+        Some((at, _)) => Err(CliError::fatal(format!(
             "cannot force update the branch '{}' used by worktree at '{}'",
             full.trim_start_matches("refs/heads/"),
             at.display()
@@ -860,17 +782,20 @@ fn refuse_update_of_a_checked_out_branch(repo: &Repository, full: &str) -> CliRe
 }
 
 /// The path of the worktree, this one included, that has `full` checked out, or rebases or
-/// bisects it. A repository without a work tree has none.
-fn worktree_with(repo: &Repository, full: &str) -> CliResult<Option<std::path::PathBuf>> {
+/// bisects it, and whether it is the last of these. A repository without a work tree has none.
+fn worktree_with(repo: &Repository, full: &str) -> CliResult<Option<(std::path::PathBuf, bool)>> {
     if matches!(repo.head_target(), Ok(RefTarget::Symbolic(s)) if s == full)
         && let Ok(work) = crate::util::work_tree(repo)
     {
-        return Ok(Some(work));
+        return Ok(Some((work, false)));
     }
-    match crate::cmd::worktree::branch_in_progress_at(repo, full)? {
-        Some((at, _)) => Ok(Some(at)),
-        None => crate::cmd::worktree::branch_held_by_other_worktree(repo, full),
-    }
+    crate::cmd::worktree::branch_used_at(repo, full)
+}
+
+/// The ref of the branch `name`. Also a name that begins with `refs/heads/` is that of a branch
+/// below `refs/heads/`.
+fn named(name: &str) -> String {
+    format!("refs/heads/{name}")
 }
 
 fn create_branch(pos: &[String], force: bool) -> CliResult<()> {
@@ -879,7 +804,7 @@ fn create_branch(pos: &[String], force: bool) -> CliResult<()> {
     }
     let mut repo = open_repo()?;
     let name = &pos[0];
-    let full = branch_ref(name);
+    let full = named(name);
     if !arks_refs::is_valid_refname(&full) || name.starts_with('-') {
         return Err(CliError::fatal(format!(
             "'{name}' is not a valid branch name"

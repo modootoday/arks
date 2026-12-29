@@ -304,7 +304,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         }
     }
     ignore.check()?;
-
+    crate::cmd::other_names::refuse(&work, &new_paths)?;
     if select_all_tracked {
         tracked_idxs.clear();
         tracked_idxs.reserve(index.entries.len());
