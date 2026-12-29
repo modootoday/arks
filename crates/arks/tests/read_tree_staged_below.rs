@@ -180,6 +180,8 @@ fn a_staged_file_in_the_place_of_a_directory() {
         git(top, &["checkout", "-q", "file"]);
         git(top, &["rm", "-q", "p"]);
         git(top, &["commit", "-qm", "none"]);
+        // `init` sets it on Windows and macOS, where git lets the staged file give way.
+        git(top, &["config", "core.ignoreCase", "false"]);
         stage(top, "p");
     };
     let args = &["-m", "-u", "HEAD", "main"];
