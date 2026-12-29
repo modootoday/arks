@@ -100,6 +100,11 @@ pub(super) fn move_head(
 }
 
 pub(super) fn mode_of_reset(p: &crate::cmd::opt_parse::Parsed) -> &'static str {
+    named_mode(p).unwrap_or("mixed")
+}
+
+/// The last mode that the command line names.
+pub(super) fn named_mode(p: &crate::cmd::opt_parse::Parsed) -> Option<&'static str> {
     use crate::cmd::opt_parse::Item;
     let modes = p.items.iter().rev().filter_map(|item| match item {
         Item::Opt {
@@ -108,7 +113,7 @@ pub(super) fn mode_of_reset(p: &crate::cmd::opt_parse::Parsed) -> &'static str {
         _ => None,
     });
     let mut modes = modes.filter(|k| matches!(*k, "soft" | "mixed" | "hard" | "merge" | "keep"));
-    modes.next().unwrap_or("mixed")
+    modes.next()
 }
 
 /// `None` when the words of the command line are no `reset`.

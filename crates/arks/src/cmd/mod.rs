@@ -134,6 +134,7 @@ pub mod pack_transport;
 pub mod patch;
 mod patch_hooks;
 pub mod patch_id;
+mod path_options;
 pub(crate) mod pathspec;
 pub(crate) mod pathspec_args;
 pub(crate) mod person;

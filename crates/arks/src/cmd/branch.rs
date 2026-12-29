@@ -10,7 +10,8 @@ use self::orphan::{checkout_orphan, switch_orphan};
 use crate::cmd::hook_points;
 use crate::cmd::marked::Refusal;
 use crate::cmd::operation;
-use crate::cmd::opt_parse::{Mode, Parsed, parse, read_pathspec_file};
+use crate::cmd::opt_parse::{Mode, Parsed, parse};
+use crate::cmd::path_options::{self, pathspecs_from};
 use crate::cmd::rev_spellings::branch_or_rev;
 use crate::cmd::shared::resolve_rev;
 use crate::cmd::unmerged_paths::{Unmerged, UnmergedPaths, check_options};
@@ -309,22 +310,6 @@ fn checkout_paths(
     restore_paths_mode(&refs, staged, true, source, overlay, unmerged, marked)
 }
 
-fn pathspecs_from(p: &Parsed, mut paths: Vec<String>) -> CliResult<Vec<String>> {
-    if let Some(f) = p.value("pathspec-from-file") {
-        if !paths.is_empty() {
-            return Err(CliError::fatal(
-                "'--pathspec-from-file' and pathspec arguments cannot be used together",
-            ));
-        }
-        paths = read_pathspec_file(&f, p.on("pathspec-file-nul"))?;
-    } else if p.on("pathspec-file-nul") {
-        return Err(CliError::fatal(
-            "the option '--pathspec-file-nul' requires '--pathspec-from-file'",
-        ));
-    }
-    Ok(paths)
-}
-
 pub fn cmd_checkout(args: &[String]) -> CliResult<()> {
     guess_config()?;
     hook_points::with_post_checkout(|| checkout_inner(args))
@@ -358,6 +343,11 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
         refuse_no_commit(&repo, &p)?;
     }
     if p.on("patch") {
+        let from_tree = positional
+            .first()
+            .is_some_and(|rev| resolve_rev(&repo, rev).is_ok());
+        let paths = positional.len() - usize::from(from_tree) + p.after_dashdash().len();
+        path_options::check_patch(&p, paths > 0, from_tree)?;
         let mut a = vec!["-p".to_string()];
         a.extend(positional);
         a.push("--".to_string());
