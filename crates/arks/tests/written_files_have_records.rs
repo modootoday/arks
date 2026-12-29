@@ -148,6 +148,52 @@ fn a_restored_file_has_its_record() {
     }
 }
 
+/// `restore -s <commit>` writes another content than the index has, and the entry keeps its record.
+/// With the old content and the old time put back, the file is unedited again.
+#[test]
+fn an_entry_keeps_its_record_beside_another_content() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let outer = TempDir::new().unwrap();
+    let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    let rows: [&[&str]; 6] = [
+        &["read-tree", "-m", "-u", "HEAD", "side"],
+        &["read-tree", "-m", "-u", "side"],
+        &["apply", "--index", "../change"],
+        &["apply", "--3way", "../change"],
+        &["reset", "-q", "--keep", "side"],
+        &["reset", "-q", "--merge", "side"],
+    ];
+    for (i, args) in rows.iter().enumerate() {
+        let [expected, got] = [("git", "g"), (ARKS, "a")].map(|(program, name)| {
+            let outer = outer.path().join(format!("{name}{i}"));
+            let dir = repo(&outer);
+            let change = git(&dir, &["diff", "main", "side", "--", "c"]);
+            fs::write(outer.join("change"), change).unwrap();
+            // The number and the change time of the file are other ones.
+            git(&dir, &["config", "core.checkStat", "minimal"]);
+            git(&dir, &["config", "core.trustctime", "false"]);
+            let content = fs::read(dir.join("c")).unwrap();
+            let set_time = || {
+                let file = fs::File::options().append(true).open(dir.join("c"));
+                file.unwrap().set_modified(old).unwrap();
+            };
+            set_time();
+            git(&dir, &["update-index", "--refresh"]);
+            let out = output(program, &dir, &["restore", "-s", "side", "c"]);
+            assert!(out.status.success(), "{program}: {out:?}");
+            let restored = records(&dir);
+            fs::write(dir.join("c"), content).unwrap();
+            set_time();
+            let out = output(program, &dir, args);
+            assert_eq!(out.status.code(), Some(0), "{program} {args:?}: {out:?}");
+            (restored, fs::read(dir.join("c")).unwrap())
+        });
+        assert_eq!(got, expected, "{args:?}");
+    }
+}
+
 /// `reset` without a path writes no file. An unedited file stays known as such.
 #[test]
 fn a_mixed_reset_keeps_the_records() {
