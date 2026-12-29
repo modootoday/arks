@@ -755,3 +755,105 @@ fn clean_reports_what_it_could_not_delete() {
     assert!(root.join("new/locked/plain").exists());
     assert!(!root.join("new/plain").exists());
 }
+
+/// Rename by way of a third name: some disks take the two names for one.
+fn rename(root: &Path, from: &str, to: &str) {
+    fs::rename(root.join(from), root.join("between")).unwrap();
+    fs::rename(root.join("between"), root.join(to)).unwrap();
+}
+
+/// `init` sets `core.ignoreCase` on Windows and macOS. A tracked file whose name has another case
+/// on the disk is no untracked file then.
+#[test]
+fn clean_keeps_a_tracked_file_whose_name_has_another_case() {
+    if !git_available() {
+        return;
+    }
+    let setup = |root: &Path| {
+        git(root, &["config", "core.ignoreCase", "true"]);
+        rename(root, "a", "A");
+        rename(root, "d", "D");
+        write(root, "A", "edited\n");
+        write(root, "D/t", "edited\n");
+        write(root, "D/new", "new\n");
+        write(root, "D/s/new", "new\n");
+        write(root, "D/x.log", "ignored\n");
+    };
+    for args in [
+        &["clean", "-n"][..],
+        &["clean", "-nd"],
+        &["clean", "-f"],
+        &["clean", "-fd"],
+        &["clean", "-fdx"],
+        &["clean", "-fdX"],
+        &["clean", "-ffdx"],
+        &["clean", "-fd", "D"],
+        &["clean", "-f", "A"],
+    ] {
+        let left = same_as_git_in("", &setup, args);
+        for file in ["A: edited\n", "D/t: edited\n"] {
+            assert!(left.contains(file), "{file:?} after {args:?}: {left:?}");
+        }
+    }
+}
+
+#[test]
+fn clean_keeps_a_submodule_whose_name_has_another_case() {
+    if !git_available() {
+        return;
+    }
+    let setup = |root: &Path| {
+        repository(root, "sub");
+        git(root, &["add", "sub"]);
+        git(root, &["commit", "-q", "-m", "submodule"]);
+        git(root, &["config", "core.ignoreCase", "true"]);
+        rename(root, "sub", "Sub");
+        write(root, "Sub/new", "new\n");
+    };
+    for args in [
+        &["clean", "-fd"][..],
+        &["clean", "-ffd"],
+        &["clean", "-ffdx"],
+    ] {
+        let left = same_as_git_in("", &setup, args);
+        assert!(left.contains("Sub/new: new\n"), "{args:?}: {left:?}");
+    }
+}
+
+/// Without the setting, two names that differ in case are two files, on a disk that has both.
+#[test]
+#[cfg(target_os = "linux")]
+fn clean_tells_the_cases_apart_without_the_setting() {
+    if !git_available() {
+        return;
+    }
+    let setup = |root: &Path| {
+        git(root, &["config", "core.ignoreCase", "false"]);
+        write(root, "A", "new\n");
+        write(root, "D/new", "new\n");
+    };
+    let left = same_as_git_in("", &setup, &["clean", "-fd"]);
+    assert!(
+        !left.contains("A: new\n") && left.contains("a: tracked\n"),
+        "{left:?}"
+    );
+}
+
+/// A file or directory of the other kind has not the name of the tracked one in another case.
+#[test]
+#[cfg(target_os = "linux")]
+fn clean_removes_the_other_kind_under_a_name_in_another_case() {
+    if !git_available() {
+        return;
+    }
+    let setup = |root: &Path| {
+        git(root, &["config", "core.ignoreCase", "true"]);
+        write(root, "A/new", "new\n");
+        write(root, "D", "new\n");
+    };
+    let left = same_as_git_in("", &setup, &["clean", "-fd"]);
+    assert!(
+        !left.contains("A/") && !left.contains("D: new\n"),
+        "{left:?}"
+    );
+}

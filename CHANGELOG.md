@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- `clean` keeps a tracked file, and a submodule, whose name on the disk differs from the one in the index only in upper and lower case, when `core.ignoreCase` is true, as with git. `init` sets it on Windows and macOS. Before, `clean -f` deleted such a file with its edits (`#2096`).
 - `checkout`, `switch`, `merge`, `cherry-pick`, `revert`, `rebase`, `pull`, `am`, `stash apply` and `rm` keep a file whose line ends were changed when `core.autocrlf` or the `eol` attribute makes both forms the same content, as with git: a file with another size than the index records is an edited one. They wrote over it or deleted it. `status`, `ls-files -m` and `describe --dirty` show it, and `stash` and `--autostash` set it aside.
 - A file takes the place of a submodule in `switch`, `checkout`, `merge`, `cherry-pick`, `revert`, `rebase`, `reset --keep` and `reset --merge`, as with git. The directory of the submodule goes with everything in it, also untracked files and a repository of its own. These commands had refused. Outside of a sparse checkout the directory stays, with a warning (part of `#2090`).
 - `reset --hard` in a sparse checkout makes the directory of an unmerged submodule outside of the patterns and leaves its entry unmarked, as with git (part of `#2090`).
