@@ -49,7 +49,7 @@ pub(super) fn undo(
     let differs = |path: &&String| side(now.get(*path)) != head.get(*path).copied();
     let undone: Vec<&String> = matched.iter().filter(differs).collect();
     let eol_cfg = EolConfig::load(repo.git_dir());
-    let refusal = refusal(repo, work, &now, &undone)?;
+    let refusal = refusal(repo, work, &now, &undone, records)?;
     if refusal.is_none() {
         // What is not in `HEAD` goes first, and makes room.
         let known = |path: &&String| head.contains_key(*path);
@@ -159,6 +159,7 @@ fn refusal(
     work: &Path,
     now: &Entries,
     undone: &[&String],
+    records: FileRecords,
 ) -> CliResult<Option<String>> {
     if undone.is_empty() {
         let text = "error: No valid patches in input (allow with \"--allow-empty\")";
@@ -176,7 +177,7 @@ fn refusal(
                     "error: {path}: already exists in working directory"
                 ));
             }
-            Some(e) if is_marked(e) && is_touched(repo, work, e) => {
+            Some(e) if is_marked(e) && is_touched(repo, work, e, records) => {
                 lines.push(format!("error: {path}: does not match index"));
             }
             _ => {}

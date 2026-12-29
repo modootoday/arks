@@ -309,10 +309,11 @@ pub(crate) fn may_reset_hard(
     refusal: Refusal,
 ) -> CliResult<()> {
     start_directory::refuse_a_target(repo, work, target)?;
+    let records = FileRecords::load(repo)?;
     let mut prior = read_index(repo)?.entries;
     marked::look_at_present_files(repo, work, &mut prior);
     let files = crate::cmd::switch_tree::commit_files(repo, target)?;
-    marked::Marks::before_reset(repo, work, &prior, &files, refusal)?;
+    marked::Marks::before_reset(repo, work, &prior, &files, records, refusal)?;
     refuse_links_above(work, &prior, &files)
 }
 
@@ -353,7 +354,9 @@ fn reset_tree_paths(
     let prior_paths: Vec<String> = prior.iter().map(|e| e.path.clone()).collect();
     let prior_paths = prior_paths.as_slice();
     let target_files = crate::cmd::switch_tree::commit_files(repo, target)?;
-    let marks = marked::Marks::before_reset(repo, work, &prior, &target_files, refusal)?;
+    // The callers hold the lock since they have read `prior`.
+    let records = FileRecords::load(repo)?;
+    let marks = marked::Marks::before_reset(repo, work, &prior, &target_files, records, refusal)?;
     refuse_links_above(work, &prior, &target_files)?;
     // Prior tracked paths absent from the target are removed (incl. staged new files).
     let links = crate::cmd::submodule_state::gitlink_paths(&prior);

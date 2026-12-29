@@ -6,6 +6,7 @@
 //! 2.43.0 and 2.56.1.
 
 use crate::cmd::diffcore::sources::is_as_recorded;
+use crate::cmd::file_record::FileRecords;
 use crate::cmd::merge_reset::never_statted;
 use crate::cmd::sparse_rules::{SparseRules, is_directory};
 use crate::cmd::switch_tree::TreeFile;
@@ -205,22 +206,33 @@ pub(crate) fn refuse_out_of_place<'a>(
 /// written by a command: it counts as changed as well when it has the assume-unchanged bit.
 /// The content is read when the time cannot tell
 /// ([racy-git](https://git-scm.com/docs/racy-git)).
-pub(crate) fn is_touched(repo: &Repository, work: &Path, e: &IndexEntry) -> bool {
+pub(crate) fn is_touched(
+    repo: &Repository,
+    work: &Path,
+    e: &IndexEntry,
+    records: FileRecords,
+) -> bool {
     let Some(file) = own_file(work, &e.path) else {
         return false;
     };
     let mut plain = e.clone();
     plain.flags &= !CE_VALID;
     crate::cmd::sparse_checkout::set_skip_worktree(&mut plain, false);
-    let same = file.in_place && is_as_recorded(repo, work, &plain, &file.meta).unwrap_or(false);
+    let same =
+        file.in_place && is_as_recorded(repo, work, &plain, &file.meta, records).unwrap_or(false);
     let is_unknown = e.is_assume_unchanged() && never_statted(e);
     !same || is_unknown && !names_outside(repo, work, std::iter::once(e.path.as_str())).is_empty()
 }
 
 /// Whether a file with the assume-unchanged bit is in the way of a command that writes or removes
 /// it: also when only its time is not the recorded one (measured, git 2.43.0 and 2.56.1).
-pub(crate) fn is_assumed_and_touched(repo: &Repository, work: &Path, e: &IndexEntry) -> bool {
-    e.is_assume_unchanged() && e.mode != 0o160000 && is_touched(repo, work, e)
+pub(crate) fn is_assumed_and_touched(
+    repo: &Repository,
+    work: &Path,
+    e: &IndexEntry,
+    records: FileRecords,
+) -> bool {
+    e.is_assume_unchanged() && e.mode != 0o160000 && is_touched(repo, work, e, records)
 }
 
 /// The files and submodules of `target` outside the sparse patterns that the index does not
@@ -356,12 +368,14 @@ pub(crate) struct Marks {
 }
 
 impl Marks {
-    /// Refused when an entry changes and its file was changed too.
+    /// Refused when an entry changes and its file was changed too. `records` were asked for
+    /// before `prior` was read, or under the lock.
     pub(crate) fn before_reset(
         repo: &Repository,
         work: &Path,
         prior: &[IndexEntry],
         target: &HashMap<String, TreeFile>,
+        records: FileRecords,
         refusal: Refusal,
     ) -> CliResult<Self> {
         let mut marks = Self {
@@ -374,7 +388,7 @@ impl Marks {
         for e in prior.iter().filter(|e| e.stage() == 0 && is_marked(e)) {
             let to = target.get(&e.path);
             let same = to.is_some_and(|f| f.oid == e.oid && f.mode == e.mode);
-            let is_touched = is_touched(repo, work, e);
+            let is_touched = is_touched(repo, work, e, records);
             // What stands in the place of a submodule is no change of it.
             let is_file = e.mode != 0o160000;
             if !same && is_touched && is_file && !marks.leave.contains_key(&e.path) {
@@ -414,5 +428,61 @@ impl Marks {
             index.version = index.version.max(3);
         }
         write_index(repo, &index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cmd::working_tree::stat_entry;
+    use arks_index::Index;
+    use arks_object::{ObjectKind, RawObject};
+    use arks_store::ObjectStore;
+    use std::fs;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    /// The index was written in the second of the record, and again before it is asked for its
+    /// time: an edit from that second is found with the records from before the reading.
+    #[test]
+    fn an_edit_is_found_with_the_time_before_the_reading() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = tmp.path().join(".git");
+        for dir in ["objects", "refs/heads"] {
+            fs::create_dir_all(git.join(dir)).unwrap();
+        }
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let mut repo = Repository::open(&git).unwrap();
+        let file = tmp.path().join("x");
+        let set_time = |path: &Path, seconds: u64| {
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(seconds))
+                .unwrap();
+        };
+        let format = repo.object_format();
+        let blob = |text: &str| RawObject::new(ObjectKind::Blob, text.as_bytes().to_vec());
+        let [old, new] = ["one\n", "new\n"].map(|s| repo.store_mut().put(format, &blob(s)));
+        fs::write(&file, "ONE\n").unwrap();
+        set_time(&file, 1000);
+        let mut entry = stat_entry("x", old.unwrap(), &file.symlink_metadata().unwrap());
+        entry.flags |= CE_VALID;
+        let index = Index {
+            version: 2,
+            entries: vec![entry],
+            extensions: Vec::new(),
+        };
+        write_index(&repo, &index).unwrap();
+        let (oid, mode) = (new.unwrap(), 0o100644);
+        let target = HashMap::from([("x".to_string(), TreeFile { oid, mode })]);
+
+        set_time(&repo.index_path(), 1000);
+        let records = FileRecords::load(&repo).unwrap();
+        let prior = read_index(&repo).unwrap().entries;
+        set_time(&repo.index_path(), 2000);
+        let refused = |records| {
+            Marks::before_reset(&repo, tmp.path(), &prior, &target, records, Refusal::First)
+                .is_err()
+        };
+        assert!(refused(records));
+        assert!(!refused(FileRecords::load(&repo).unwrap()), "the state");
     }
 }

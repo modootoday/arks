@@ -386,7 +386,7 @@ pub(crate) fn two_way_switch(
             conflicts.push(p.to_owned());
             continue;
         }
-        let touched = |e| crate::cmd::marked::is_assumed_and_touched(repo, work, e);
+        let touched = |e| crate::cmd::marked::is_assumed_and_touched(repo, work, e, records);
         if iv.is_some_and(touched)
             || iv.is_some() && !worktree_clean(repo, work, &eol_cfg, records, p, iv)?
         {
