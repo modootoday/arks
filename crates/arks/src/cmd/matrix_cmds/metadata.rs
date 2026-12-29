@@ -577,6 +577,9 @@ pub fn cmd_check_attr(args: &[String]) -> CliResult<()> {
         .as_ref()
         .map(|t| t.path().to_path_buf())
         .unwrap_or_else(|| work.clone());
+    let quote_high = arks_config::ConfigSet::load(Some(repo.git_dir()))
+        .get_bool("core.quotePath")
+        .unwrap_or(true);
     let mut out = Vec::new();
     for path in &paths {
         let named = match crate::cmd::core::path_rel(&work, path) {
@@ -588,13 +591,14 @@ pub fn cmd_check_attr(args: &[String]) -> CliResult<()> {
             }
         };
         let rel = crate::util::rel_path_from_worktree(&work, Path::new(path)).unwrap_or(named);
+        let shown = crate::cmd::plumbing::quote_as_set(path, quote_high);
         let rules = crate::cmd::attr::Attributes::load(&base, repo.git_dir(), &rel);
         let found = rules.for_path(&rel);
         let mut emit = |k: &str, v: &str| {
             if nul {
                 out.extend_from_slice(format!("{path}\0{k}\0{v}\0").as_bytes());
             } else {
-                out.extend_from_slice(format!("{path}: {k}: {v}\n").as_bytes());
+                out.extend_from_slice(format!("{shown}: {k}: {v}\n").as_bytes());
             }
         };
         if all {
@@ -666,7 +670,7 @@ pub fn cmd_check_mailmap(args: &[String]) -> CliResult<()> {
         return Err(CliError::fatal("no contacts specified"));
     }
     let repo = open_repo()?;
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let map = crate::cmd::mailmap::Mailmap::load(&repo, &cfg);
     let mut out = String::new();
     for c in contacts {

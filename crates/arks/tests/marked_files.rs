@@ -551,3 +551,149 @@ fn a_pull_with_rebase_is_refused_over_a_marked_file_that_upstream_changes() {
         }
     }
 }
+
+/// `topic` changes `x`, which is assumed to be unchanged and has another time than recorded: it
+/// is not written over. As recorded it is.
+#[test]
+fn a_touched_file_is_in_the_way_of_another_version() {
+    for (args, refused) in [
+        (&["switch", "-q", "topic"][..], 1),
+        (&["merge", "-q", "topic"], 1),
+        (&["rebase", "-q", "topic"], 1),
+        (&["cherry-pick", "topic"], 128),
+        (&["reset", "-q", "--merge", "topic"], 128),
+        (&["reset", "-q", "--keep", "topic"], 128),
+    ] {
+        for program in [ARKS, "git"] {
+            if program != ARKS && !has_git() {
+                continue;
+            }
+            for touched in [true, false] {
+                let tmp = TempDir::new().unwrap();
+                let root = &tmp.path().join("r");
+                repository(root);
+                ok(root, &["switch", "-q", "-c", "topic"]);
+                write(root, "x", "two");
+                ok(root, &["commit", "-q", "-a", "-m", "two"]);
+                ok(root, &["switch", "-q", "main"]);
+                ok(root, &["update-index", "--assume-unchanged", "x"]);
+                if touched {
+                    let file = File::options().write(true).open(root.join("x")).unwrap();
+                    let time = SystemTime::now() - Duration::from_secs(100_000);
+                    file.set_times(FileTimes::new().set_modified(time)).unwrap();
+                }
+                let status = run(program, root, args).status.code().unwrap();
+                let mark = ok(root, &["ls-files", "-v", "x"]);
+                let got = (status, read(root, "x"), &mark[..1]);
+                let expected = match touched {
+                    true => (refused, "one".to_string(), "h"),
+                    false => (0, "two".to_string(), "H"),
+                };
+                assert_eq!(got, expected, "{program} {args:?} {touched}");
+            }
+        }
+    }
+}
+
+/// A file that came back outside of the patterns is no longer written over by `reset --merge`.
+#[test]
+fn reset_merge_is_refused_over_a_file_outside() {
+    for program in [ARKS, "git"] {
+        if program != ARKS && !has_git() {
+            continue;
+        }
+        let tmp = TempDir::new().unwrap();
+        let root = &tmp.path().join("r");
+        repository(root);
+        ok(root, &["switch", "-q", "-c", "topic"]);
+        write(root, "d/x", "two");
+        ok(root, &["commit", "-q", "-a", "-m", "two"]);
+        ok(root, &["switch", "-q", "main"]);
+        ok(root, &["sparse-checkout", "set", "--no-cone", "/x", "/y"]);
+        fs::create_dir_all(root.join("d")).unwrap();
+        write(root, "d/x", "one");
+        // In the same second it could be the file of before to git: its inode number may come back.
+        let file = File::options().write(true).open(root.join("d/x")).unwrap();
+        let time = SystemTime::now() - Duration::from_secs(100_000);
+        file.set_times(FileTimes::new().set_modified(time)).unwrap();
+        let out = run(program, root, &["reset", "-q", "--merge", "topic"]);
+        assert_eq!(out.status.code(), Some(128), "{program}");
+        assert_eq!(read(root, "d/x"), "one", "{program}");
+    }
+}
+
+/// `d/m`, a submodule outside of the patterns, has its directory and a mark. That is no change of
+/// it when the target has another commit there, or nothing.
+#[test]
+fn the_directory_of_a_marked_submodule_is_not_in_the_way() {
+    let ids = ["1".repeat(40), "2".repeat(40)];
+    for mark in ["--skip-worktree", "--assume-unchanged"] {
+        for (target, args) in ["other", "none"]
+            .iter()
+            .flat_map(|t| [(t, ["reset", "-q", "--hard"]), (t, ["switch", "-q", "-f"])])
+        {
+            let left = |program: &str| {
+                let tmp = TempDir::new().unwrap();
+                let root = &tmp.path().join("r");
+                repository(root);
+                ok(root, &["branch", "none"]);
+                for (id, branch) in ids.iter().zip(["main", "other"]) {
+                    ok(root, &["switch", "-q", "-C", branch]);
+                    let entry = format!("160000,{id},d/m");
+                    ok(root, &["update-index", "--add", "--cacheinfo", &entry]);
+                    ok(root, &["commit", "-q", "-m", branch]);
+                }
+                ok(root, &["switch", "-q", "main"]);
+                ok(root, &["sparse-checkout", "set", "--no-cone", "/x", "/y"]);
+                fs::create_dir_all(root.join("d/m")).unwrap();
+                write(root, "d/m/own", "mine");
+                ok(root, &["update-index", mark, "d/m"]);
+                let out = run(program, root, &[&args[..], &[*target]].concat());
+                let index = ok(root, &["ls-files", "-s", "d/m"]);
+                (out.status.code(), read(root, "d/m/own"), index)
+            };
+            let got = left(ARKS);
+            let what = format!("{mark} {target} {args:?}");
+            assert_eq!((got.0, got.1.as_str()), (Some(0), "mine"), "{what}");
+            assert_eq!(got.2.contains(&ids[1]), *target == "other", "{what}");
+            if has_git() {
+                assert_eq!(got, left("git"), "{what}: git");
+            }
+        }
+    }
+}
+
+/// The index has no record of a file that came back outside of the patterns.
+#[test]
+fn an_assumed_file_that_came_back_outside_is_in_the_way() {
+    for args in [
+        &["switch", "-q", "topic"][..],
+        &["reset", "-q", "--hard", "topic"],
+    ] {
+        for program in [ARKS, "git"] {
+            if program != ARKS && !has_git() {
+                continue;
+            }
+            let tmp = TempDir::new().unwrap();
+            let root = &tmp.path().join("r");
+            repository(root);
+            ok(root, &["switch", "-q", "-c", "topic"]);
+            write(root, "d/x", "two");
+            ok(root, &["commit", "-q", "-a", "-m", "two"]);
+            ok(root, &["switch", "-q", "main"]);
+            ok(root, &["sparse-checkout", "set", "--no-cone", "/x", "/y"]);
+            ok(root, &["reset", "-q", "--hard"]);
+            fs::create_dir_all(root.join("d")).unwrap();
+            write(root, "d/x", "one");
+            let entry = ok(root, &["rev-parse", ":d/x"]);
+            ok(root, &["update-index", "--force-remove", "d/x"]);
+            let entry = format!("100644,{entry},d/x");
+            ok(root, &["update-index", "--add", "--cacheinfo", &entry]);
+            ok(root, &["update-index", "--assume-unchanged", "d/x"]);
+            let status = run(program, root, args).status.code();
+            let refused = if args[0] == "switch" { 1 } else { 128 };
+            assert_eq!(status, Some(refused), "{program} {args:?}");
+            assert_eq!(read(root, "d/x"), "one", "{program} {args:?}");
+        }
+    }
+}

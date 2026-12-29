@@ -1,6 +1,6 @@
 //! Unified diff emitter (git `diff --git` patch shape).
 //!
-//! Myers O((N+M)·D) line diff, 3 lines of context, hunks merged when the gap is
+//! The line diff of `diffcore::xdiff`, 3 lines of context, hunks merged when the gap is
 //! at most twice the context, default funcname heuristic (last preceding line
 //! starting with a letter, `_` or `$`, trimmed, 80 bytes), `index` header,
 //! new/deleted file headers, binary detection, `\ No newline at end of file`.
@@ -11,20 +11,11 @@
 //!
 //! Partial: file modes are reported as `100644`; rename detection is not done.
 
+use crate::cmd::diffcore::xdiff::{LineOpts, Op, count, diff_lines};
 use crate::error::CliResult;
 use arks_object::{ObjectKind, RawObject};
 use arks_store::ObjectFormat;
 use std::io::Write;
-
-/// Above this many lines on both sides combined, fall back to one replace hunk.
-const MAX_LINES: usize = 400_000;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Op {
-    Eq,
-    Del,
-    Ins,
-}
 
 /// One file's `diff --git` patch with `-U<n>` / `--unified=<n>` context lines.
 pub fn write_file_patch_ctx(
@@ -92,13 +83,7 @@ pub fn write_file_patch_paths(
     }
     writeln!(out, "--- {a_name}")?;
     writeln!(out, "+++ {b_name}")?;
-    let script = if al.len() + bl.len() > MAX_LINES {
-        let mut s = vec![Op::Del; al.len()];
-        s.extend(std::iter::repeat_n(Op::Ins, bl.len()));
-        s
-    } else {
-        myers(&al, &bl)
-    };
+    let script = diff_lines(&al, &bl, &LineOpts::default());
     emit_hunks(out, &al, &bl, &script, context, HunkStyle::default())
 }
 
@@ -130,13 +115,7 @@ pub fn write_hunks(
 ) -> CliResult<()> {
     let al = split_lines(old);
     let bl = split_lines(new);
-    let script = if al.len() + bl.len() > MAX_LINES {
-        let mut s = vec![Op::Del; al.len()];
-        s.extend(std::iter::repeat_n(Op::Ins, bl.len()));
-        s
-    } else {
-        myers(&al, &bl)
-    };
+    let script = diff_lines(&al, &bl, &LineOpts::default());
     emit_hunks(out, &al, &bl, &script, context, style)
 }
 
@@ -169,12 +148,7 @@ pub fn stat_change(old: Option<&[u8]>, new: Option<&[u8]>) -> StatChange {
     }
     let al = split_lines(a);
     let bl = split_lines(b);
-    if al.len() + bl.len() > MAX_LINES {
-        return StatChange::Lines(bl.len(), al.len());
-    }
-    let ops = myers(&al, &bl);
-    let ins = ops.iter().filter(|o| **o == Op::Ins).count();
-    let del = ops.iter().filter(|o| **o == Op::Del).count();
+    let (ins, del) = count(&diff_lines(&al, &bl, &LineOpts::default()));
     StatChange::Lines(ins, del)
 }
 
@@ -331,119 +305,6 @@ fn split_lines(b: &[u8]) -> Vec<&[u8]> {
         return Vec::new();
     }
     b.split_inclusive(|c| *c == b'\n').collect()
-}
-
-/// Edit script (one op per consumed line) via Myers' greedy algorithm with trace.
-fn myers(a: &[&[u8]], b: &[&[u8]]) -> Vec<Op> {
-    let min_len = a.len().min(b.len());
-    let mut prefix = 0usize;
-    while prefix < min_len && a[prefix] == b[prefix] {
-        prefix += 1;
-    }
-    let mut suffix = 0usize;
-    while suffix < min_len - prefix && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix] {
-        suffix += 1;
-    }
-    let a_mid = &a[prefix..a.len() - suffix];
-    let b_mid = &b[prefix..b.len() - suffix];
-
-    if a_mid.is_empty() || b_mid.is_empty() {
-        let mut ops = Vec::with_capacity(prefix + a_mid.len() + b_mid.len() + suffix);
-        ops.resize(prefix, Op::Eq);
-        ops.resize(ops.len() + a_mid.len(), Op::Del);
-        ops.resize(ops.len() + b_mid.len(), Op::Ins);
-        ops.resize(ops.len() + suffix, Op::Eq);
-        return ops;
-    }
-
-    let n = a_mid.len() as isize;
-    let m = b_mid.len() as isize;
-    let max = (n + m) as usize;
-    let off = max as isize + 1;
-    let mut v = vec![0isize; 2 * max + 3];
-    let mut trace: Vec<Vec<isize>> = Vec::new();
-    'outer: for d in 0..=max as isize {
-        trace.push(v.clone());
-        let mut k = -d;
-        while k <= d {
-            let idx = (k + off) as usize;
-            let mut x = if k == -d || (k != d && v[idx - 1] < v[idx + 1]) {
-                v[idx + 1]
-            } else {
-                v[idx - 1] + 1
-            };
-            let mut y = x - k;
-            while x < n && y < m && a_mid[x as usize] == b_mid[y as usize] {
-                x += 1;
-                y += 1;
-            }
-            v[idx] = x;
-            if x >= n && y >= m {
-                trace.push(v.clone());
-                break 'outer;
-            }
-            k += 2;
-        }
-    }
-    // Backtrack.
-    let mut mid_ops = Vec::with_capacity(max);
-    let (mut x, mut y) = (n, m);
-    for d in (1..trace.len() as isize - 1).rev() {
-        let v = &trace[d as usize];
-        let k = x - y;
-        let prev_k = if k == -d || (k != d && v[(k - 1 + off) as usize] < v[(k + 1 + off) as usize])
-        {
-            k + 1
-        } else {
-            k - 1
-        };
-        let prev_x = v[(prev_k + off) as usize];
-        let prev_y = prev_x - prev_k;
-        while x > prev_x && y > prev_y {
-            mid_ops.push(Op::Eq);
-            x -= 1;
-            y -= 1;
-        }
-        if x == prev_x {
-            mid_ops.push(Op::Ins);
-        } else {
-            mid_ops.push(Op::Del);
-        }
-        x = prev_x;
-        y = prev_y;
-    }
-    while x > 0 && y > 0 {
-        mid_ops.push(Op::Eq);
-        x -= 1;
-        y -= 1;
-    }
-    mid_ops.reverse();
-    // Git prints deletions before insertions within a change run.
-    normalize_runs(&mut mid_ops);
-
-    let mut ops = Vec::with_capacity(prefix + mid_ops.len() + suffix);
-    ops.resize(prefix, Op::Eq);
-    ops.extend_from_slice(&mid_ops);
-    ops.resize(ops.len() + suffix, Op::Eq);
-    ops
-}
-
-fn normalize_runs(ops: &mut [Op]) {
-    let mut i = 0;
-    while i < ops.len() {
-        if ops[i] == Op::Eq {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < ops.len() && ops[i] != Op::Eq {
-            i += 1;
-        }
-        let dels = ops[start..i].iter().filter(|o| **o == Op::Del).count();
-        for (j, o) in ops[start..i].iter_mut().enumerate() {
-            *o = if j < dels { Op::Del } else { Op::Ins };
-        }
-    }
 }
 
 fn emit_hunks(

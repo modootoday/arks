@@ -46,7 +46,7 @@ impl Unmerged {
         }
         let style = match p.value("conflict") {
             Some(style) => style,
-            None if p.on("merge") => ConfigSet::load(Some(open_repo()?.common_dir()))
+            None if p.on("merge") => ConfigSet::load(Some(open_repo()?.git_dir()))
                 .get("merge.conflictStyle")
                 .unwrap_or_default()
                 .to_ascii_lowercase(),
@@ -75,6 +75,14 @@ impl Unmerged {
     }
 }
 
+/// Whether `restore` writes to the index and to the work tree: the last of each option and its
+/// `--no-` form counts, and the work tree is the target when none of them is given.
+pub(crate) fn targets_of_restore(p: &Parsed) -> (bool, bool) {
+    let staged = p.flag("staged");
+    let worktree = p.flag("worktree").unwrap_or(staged.is_none());
+    (staged == Some(true), worktree)
+}
+
 /// Refuse options that exclude each other, before anything is written.
 pub(crate) fn check_options(p: &Parsed, from_tree: bool) -> CliResult<()> {
     let side = p.on("ours") || p.on("theirs");
@@ -86,6 +94,8 @@ pub(crate) fn check_options(p: &Parsed, from_tree: bool) -> CliResult<()> {
         "'--ours' or '--theirs' cannot be used with --staged"
     } else if merge && p.on("staged") {
         "'--merge' or '--conflict' cannot be used with --staged"
+    } else if targets_of_restore(p) == (false, false) {
+        "neither '--staged' or '--worktree' is specified"
     } else if from_tree && (side || merge) {
         "'--merge', '--ours', or '--theirs' cannot be used when checking out of a tree"
     } else if several {

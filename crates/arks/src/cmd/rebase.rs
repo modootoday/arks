@@ -31,8 +31,8 @@ mod state;
 pub(super) mod upstream;
 
 use self::changes::with_line;
+use crate::cmd::commit_cleanup;
 use crate::cmd::hook_points;
-use crate::cmd::log_format::{ChildFirst, child_first_order};
 use crate::cmd::merge_engine::{Favor, MergeLabels, Renames, merge_trees_worktree};
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse};
 use crate::cmd::shared::{abbrev_hex, peel_tags, resolve_rev};
@@ -51,12 +51,11 @@ use commit::{
     settle_run, step_message,
 };
 use fork_point::Upstream;
-use onto::named_onto;
 use squash::{Run, end_run, melds};
 use start::tell_skipped;
 use state::{
-    begin_step, forget_stop, read_lines, read_oid, record_stopped, stopped_name, write_state,
-    write_todo,
+    begin_step, forget_stop, read_lines, read_oid, record_stopped, stopped_kind, stopped_step,
+    write_state, write_todo,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -223,7 +222,7 @@ fn options(p: &Parsed) -> CliResult<Opts> {
     let config = arks_config::ConfigSet::load(
         open_repo()
             .ok()
-            .map(|r| r.common_dir().to_path_buf())
+            .map(|r| r.git_dir().to_path_buf())
             .as_deref(),
     );
     let truthy = |k: &str| {
@@ -256,7 +255,9 @@ fn options(p: &Parsed) -> CliResult<Opts> {
         update_refs: p
             .flag("update-refs")
             .unwrap_or_else(|| truthy("rebase.updateRefs")),
-        reapply_cherry_picks: p.on("reapply-cherry-picks"),
+        reapply_cherry_picks: p
+            .flag("reapply-cherry-picks")
+            .unwrap_or_else(|| p.on("keep-base")),
         autostash: p
             .flag("autostash")
             .unwrap_or_else(|| truthy("rebase.autoStash")),
@@ -374,12 +375,19 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
             "--root without --onto requires the merge backend",
         ));
     }
-    // Before anything moves: also for <branch>, a `HEAD` in it is the one from before.
-    let given_onto = match &onto_arg {
-        Some(x) => Some(named_onto(&repo, x)?),
-        None => None,
+    // Whatever is wrong with it is said before anything changes.
+    let named_onto = match onto_arg.as_deref() {
+        Some(name) => Some(onto::named(&repo, name)?),
+        None if p.on("keep-base") => {
+            let branch = branch_arg.as_deref().unwrap_or("HEAD");
+            let name = upstream_arg.clone().or(configured.clone());
+            let name = name.unwrap_or_default();
+            Some(onto::kept(&repo, upstream, &name, branch)?)
+        }
+        None => upstream,
     };
     // Local changes block a rebase unless --autostash.
+    crate::cmd::index_refresh::renew_index(&repo);
     let dirty = worktree_state(&repo)?;
     if let Some(msg) = &dirty
         && !o.autostash
@@ -404,19 +412,10 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
             RefTarget::Direct(oid) => (oid, start::DETACHED.into()),
         },
     };
-    let branch_label = head_name
-        .strip_prefix("refs/heads/")
-        .unwrap_or(&head_name)
-        .to_string();
-    let mut onto: Oid = match (given_onto, p.on("keep-base"), upstream) {
-        (Some(onto), _, _) => onto,
-        (None, true, Some(u)) => arks_repo::merge_base_oid(&repo, &u, &head)?
-            .ok_or_else(|| CliError::fatal("no merge base for --keep-base"))?,
-        (None, _, Some(u)) => u,
-        (None, _, None) => {
-            // --root without --onto.
-            root::empty_commit(&mut repo)?
-        }
+    let mut onto: Oid = match named_onto {
+        Some(onto) => onto,
+        // --root without --onto.
+        None => root::empty_commit(&mut repo)?,
     };
     let root_onto = root && onto_arg.is_none();
     // Commits to replay, oldest first.
@@ -458,13 +457,13 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
             }
         }
     }
-    let order = topo_oldest_first(&repo, &commits)?;
+    let order = upstream::oldest_first(&repo, &commits)?;
     // With `--keep-base` upstream is not below the result, so nothing is there already.
     // `--root --onto` compares with the new base.
     let compared = upstream
         .or_else(|| (root && !root_onto).then_some(onto))
         .filter(|_| !o.reapply_cherry_picks && !p.on("keep-base"));
-    let (skipped, todo_commits) = match compared {
+    let (skipped, mut todo_commits) = match compared {
         Some(u) => upstream::part(&repo, order, u, head, o.apply)?,
         None => (Vec::new(), order),
     };
@@ -487,20 +486,13 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
         && mb == Some(onto)
         && upstream_base == Some(onto)
         && fork.is_none_or(|fork| fork == onto)
-        && todo_commits.iter().all(|c| {
-            read_commit(&repo, c)
-                .map(|cc| cc.parents.len() == 1)
-                .unwrap_or(false)
-        })
+        && todo_commits
+            .iter()
+            .all(|c| read_commit(&repo, c).is_ok_and(|c| c.parents.len() == 1))
         && !has_merges
         && o.exec.is_empty()
         && !o.interactive;
-    // git names a detached HEAD plainly: "HEAD is up to date."
-    let up_to_date_subject = if head_name.starts_with("refs/") {
-        format!("Current branch {branch_label}")
-    } else {
-        "HEAD".to_string()
-    };
+    let up_to_date_subject = start::what_is_current(&head_name);
     if up_to_date && !o.rewrites() {
         if let Some(name) = &branch_arg {
             start::go_to(&mut repo, at, (&head, &head_name), name)?;
@@ -537,7 +529,13 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
             print_stat(&repo, &m, &onto, false)?;
         }
     }
-    tell_skipped(&repo, &skipped);
+    if !o.apply {
+        tell_skipped(&repo, &skipped);
+    }
+    let empty = upstream::empty_among(&repo, &todo_commits)?;
+    if p.flag("keep-empty") == Some(false) {
+        todo_commits.retain(|c| !empty.contains(c));
+    }
     // Build the todo list (applying --autosquash / rebase.autoSquash when interactive).
     let mut todo = Vec::new();
     let others: Vec<(String, Oid)> = if o.update_refs {
@@ -564,7 +562,8 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
         items = rearrange_autosquash(items);
     }
     for (idx, (verb, c, short, subj)) in items.iter().enumerate() {
-        todo.push(format!("{verb} {short} {subj}"));
+        let note = if empty.contains(c) { " # empty" } else { "" };
+        todo.push(format!("{verb} {short} {subj}{note}"));
         let next_is_fold = items.get(idx + 1).is_some_and(|(v, _, _, _)| *v != "pick");
         if !next_is_fold {
             for x in &o.exec {
@@ -696,20 +695,6 @@ fn staged_leftovers(o: &Opts) -> CliError {
             "error: you have staged changes in your working tree\nIf these changes are meant to be squashed into the previous commit, run:\n\n  git commit --amend {sign}\n\nIf they are meant to go into a new commit, run:\n\n  git commit {sign}\n\nIn both cases, once you're done, continue with:\n\n  git rebase --continue\n"
         ),
     )
-}
-
-/// The commits of `range` that a rebase replays: no merges, parents first, and
-/// each line of history in one piece. This is the reverse of
-/// `git rev-list --topo-order`, which counts the merges too.
-fn topo_oldest_first(repo: &Repository, range: &[Oid]) -> CliResult<Vec<Oid>> {
-    let mut parents = HashMap::new();
-    for c in range {
-        parents.insert(*c, read_commit(repo, c)?.parents);
-    }
-    let mut order = child_first_order(range, |c| parents[c].clone(), |_| 0, ChildFirst::Topo);
-    order.retain(|c| parents[c].len() < 2);
-    order.reverse();
-    Ok(order)
 }
 
 fn print_stat(repo: &Repository, from: &Oid, to: &Oid, summary: bool) -> CliResult<()> {
@@ -1247,9 +1232,9 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
         ours: "HEAD".into(),
         base: format!("parent of {desc}"),
         theirs: desc.clone(),
-        diff3: false,
         favor: o.favor,
         renames: o.renames,
+        merged_as_stored: matches!(o.strategy.as_deref(), Some("resolve" | "octopus")),
         ..Default::default()
     };
     let result = if o.strategy.as_deref() == Some("ours") {
@@ -1297,10 +1282,8 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
             msg.push('\n');
         }
         if run.is_none() {
-            msg.push_str("\n# Conflicts:\n");
-            for p in &result.conflicts {
-                msg.push_str(&format!("#\t{p}\n"));
-            }
+            let is_cut = commit_cleanup::cuts(&crate::util::settings(&repo), None);
+            msg.push_str(&commit_cleanup::conflicts(&result.conflicts, is_cut));
         }
         let _ = fs::write(git_dir.join("MERGE_MSG"), &msg);
         if let Some(run) = &run {
@@ -1471,7 +1454,7 @@ fn commit_and_go_on(
     if let (Some(from), Some(to)) = (&amended, &head) {
         follow_rewritten(dir, from, to);
     }
-    let stopped = read_oid(&dir.join(stopped_name(dir)));
+    let stopped = stopped_step(dir);
     if staged || (o.apply && stopped.is_some()) {
         let is_allowed = staged || allow_empty && by_am::is_empty_commit(&repo, stopped.as_ref())?;
         commit_staged(&mut repo, dir, o, head, amended, stopped, is_allowed)?;
@@ -1531,13 +1514,7 @@ fn commit_staged(
             return Err(by_am::stop(o));
         }
     }
-    let kind = match fs::read_to_string(dir.join("kind")).ok().as_deref() {
-        Some("squash") => Kind::Squash,
-        Some("fixup") => Kind::Fixup,
-        Some("fixup-C") => Kind::FixupUseMsg,
-        Some("fixup-c") => Kind::FixupReword,
-        _ => Kind::Pick,
-    };
+    let kind = stopped_kind(dir);
     match commit_step(repo, dir, &oid, &c, tree, head, kind, o, At::Continue) {
         Ok(()) | Err(Stop::Pause) => Ok(()),
         // Still stopped: the next `--continue` commits the same result.

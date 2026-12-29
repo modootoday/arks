@@ -439,8 +439,8 @@ pub(crate) fn is_named(base: &Path, keep_packs: &[String]) -> bool {
 }
 
 /// What of a pack is flushed to the disk before the pack gets its name: `core.fsync`.
-pub(crate) fn flush_setting(common_dir: Option<&Path>) -> Flush {
-    let config = arks_config::ConfigSet::load(common_dir);
+pub(crate) fn flush_setting(git_dir: Option<&Path>) -> Flush {
+    let config = arks_config::ConfigSet::load(git_dir);
     Flush::from_setting(config.get("core.fsync").as_deref())
 }
 

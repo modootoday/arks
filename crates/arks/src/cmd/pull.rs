@@ -5,13 +5,14 @@
 //! Primary: <https://git-scm.com/docs/git-pull>,
 //! <https://git-scm.com/docs/git-fmt-merge-msg> (merge message shape).
 
+use crate::cmd::commit_cleanup;
 use crate::cmd::fetched_ref::Action;
 use crate::cmd::merge_autostash::has_person;
 use crate::cmd::merge_options::{Ff, cannot_fast_forward, makes_a_commit};
 use crate::cmd::opt_parse::{Mode, OptDef, Parsed, Takes::*, o, parse};
 use crate::cmd::pull_replay::{Aside, rebase_onto};
 use crate::cmd::shared::is_ancestor;
-use crate::cmd::switch_tree::worktree_clean;
+use crate::cmd::switch_tree::{of_a_merge, two_way_switch, worktree_clean};
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
 use arks_oid::Oid;
@@ -288,14 +289,7 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
     let (ff_only, no_ff) = (ff == Ff::Only, ff == Ff::Never);
 
     let msg = message_of(&p, &repo, &cfg, &heads)?;
-    if let Some(mode) = p.value("cleanup")
-        && !matches!(
-            mode.as_str(),
-            "strip" | "whitespace" | "verbatim" | "scissors" | "default"
-        )
-    {
-        return Err(CliError::fatal(format!("Invalid cleanup mode {mode}")));
-    }
+    commit_cleanup::mode(&cfg, p.value("cleanup").as_deref())?;
     let autostash = p
         .flag("autostash")
         .unwrap_or_else(|| cfg.get_bool("merge.autostash").unwrap_or(false));
@@ -491,20 +485,8 @@ fn merge_heads(
         merge_args.push(msg);
     }
     merge_args.extend(heads.iter().map(|h| h.oid.to_hex()));
-    let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let config = arks_config::ConfigSet::load(Some(repo.git_dir()));
     crate::cmd::merge::merge_after(Vec::new(), &merge_args, &config)
-}
-
-/// The refusal of a switch in the words of a merge; the lines with files stay as they are.
-fn of_a_merge(e: CliError) -> CliError {
-    let text = e.to_string();
-    let lines = text.lines().map(|line| match line.strip_prefix('\t') {
-        Some(_) => line.to_string(),
-        None => line
-            .replace("by checkout", "by merge")
-            .replace("switch branches", "merge"),
-    });
-    CliError::Msg(lines.collect::<Vec<_>>().join("\n"))
 }
 
 /// Rebase the branch `current` onto the commit `onto` that was fetched.
@@ -566,8 +548,15 @@ pub(crate) fn head_if_born(repo: &arks_repo::Repository) -> CliResult<Option<Oid
 /// options say about a merge or a rebase. Staged files that `theirs` lacks stay.
 pub(crate) fn start_branch(repo: &arks_repo::Repository, theirs: &Oid) -> CliResult<()> {
     let work = crate::util::work_tree(repo)?;
+    crate::cmd::start_directory::keep();
     crate::cmd::in_the_way::refuse_ignored(repo, &work, (None, theirs), ("merge", "merge"))?;
-    crate::cmd::switch_tree::two_way_switch(repo, &work, None, theirs).map_err(of_a_merge)?;
+    start_at(repo, theirs)
+}
+
+/// The same where ignored files give way.
+pub(super) fn start_at(repo: &arks_repo::Repository, theirs: &Oid) -> CliResult<()> {
+    let work = crate::util::work_tree(repo)?;
+    two_way_switch(repo, &work, None, theirs).map_err(of_a_merge)?;
     let mut repo_mut = open_repo()?;
     let mut branch = "HEAD".to_string();
     while let Ok(RefTarget::Symbolic(next)) = repo.refs().read(&branch) {
@@ -590,7 +579,7 @@ fn fast_forward(
     let mut repo_mut = open_repo()?;
     let work = crate::util::work_tree(repo)?;
     let lock = crate::cmd::merge::hold_to_move(repo, head, theirs, quiet)?;
-    crate::cmd::switch_tree::two_way_switch(repo, &work, Some(head), theirs).map_err(of_a_merge)?;
+    two_way_switch(repo, &work, Some(head), theirs).map_err(of_a_merge)?;
     drop(lock);
     match repo.head_target()? {
         RefTarget::Symbolic(branch) => {
@@ -631,28 +620,11 @@ fn squash_fast_forward(
 ) -> CliResult<()> {
     let work = crate::util::work_tree(repo)?;
     let lock = crate::cmd::merge::hold_to_move(repo, head, theirs, quiet)?;
-    crate::cmd::switch_tree::two_way_switch(repo, &work, Some(head), theirs).map_err(of_a_merge)?;
+    two_way_switch(repo, &work, Some(head), theirs).map_err(of_a_merge)?;
     drop(lock);
-    let mut msg = String::from("Squashed commit of the following:\n");
-    let mut cur = Some(*theirs);
-    while let Some(c) = cur.filter(|c| c != head) {
-        let obj = repo.get_object(&c)?;
-        let commit =
-            arks_object::Commit::decode(&obj.payload).map_err(|e| CliError::Msg(e.to_string()))?;
-        msg.push_str(&format!(
-            "\ncommit {}\nAuthor: {} <{}>\nDate:   {}\n\n",
-            c.to_hex(),
-            commit.author.name,
-            commit.author.email,
-            crate::cmd::log_format::DateMode::Default.format(&commit.author)
-        ));
-        for line in commit.message.trim_end_matches('\n').lines() {
-            msg.push_str(&format!("    {line}\n"));
-        }
-        cur = commit.parents.first().copied();
-    }
-    std::fs::write(repo.git_dir().join("SQUASH_MSG"), msg)?;
+    crate::cmd::squash_message::write(repo, head, &[*theirs])?;
     if quiet {
+        println!("Squash commit -- not updating HEAD");
         return Ok(());
     }
     println!(
@@ -684,7 +656,7 @@ fn refuse_dirty_for_rebase(repo: &arks_repo::Repository, autostash: bool) -> Cli
             .is_none_or(|f| f.oid != e.oid || f.mode != e.mode)
     });
     staged |= head.len() != index.entries.iter().filter(|e| e.stage() == 0).count();
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
     let unstaged = index.entries.iter().filter(|e| e.stage() == 0).any(|e| {
         !worktree_clean(repo, &work, &eol_cfg, records, &e.path, Some(e)).unwrap_or(false)
     });

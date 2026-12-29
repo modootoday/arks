@@ -454,10 +454,10 @@ pub(super) fn write_packs(
         return Ok(out.flush()?);
     }
     let base = &argv[0];
-    let write_rev = arks_config::ConfigSet::load(Some(repo.common_dir()))
+    let write_rev = arks_config::ConfigSet::load(Some(repo.git_dir()))
         .get("pack.writeReverseIndex")
         .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"));
-    let flush = flush_setting(Some(repo.common_dir()));
+    let flush = flush_setting(Some(repo.git_dir()));
     for pk in packs {
         let hex: String = pk.checksum.iter().map(|b| format!("{b:02x}")).collect();
         let index = PackIndex::from_entries(format, pk.entries.clone(), pk.checksum.clone())?;

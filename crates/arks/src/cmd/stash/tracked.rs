@@ -63,7 +63,9 @@ pub(super) fn apply_tracked(
     let labels = MergeLabels {
         ours: OURS_LABEL.into(),
         theirs: THEIRS_LABEL.into(),
-        line_ends: true,
+        // With `--index` git gives a new file outside of the sparse patterns its entry only
+        // (measured, git 2.43.0 and 2.56.1).
+        writes_outside: !with_index,
         ..Default::default()
     };
     let result = merge_trees_worktree(repo, &work, &base_tree, &ours, &wc.tree, true, &labels)
@@ -80,7 +82,7 @@ pub(super) fn apply_tracked(
     } else {
         let merged = read_index(repo)?;
         let mut index = unstaged(before, merged);
-        let eol_cfg = EolConfig::load(repo.common_dir());
+        let eol_cfg = EolConfig::load(repo.git_dir());
         restore_staged(repo, &work, &staged, &eol_cfg, &mut index)?;
         sort_entries(&mut index.entries);
         write_index(repo, &index)?;

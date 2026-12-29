@@ -67,6 +67,17 @@ fn setting(name: &'static str) -> CliResult<bool> {
     })
 }
 
+/// Whether all arguments are names, so that nothing of them is a pattern or magic. The options of
+/// git(1) that change what an argument means count too.
+pub(crate) fn are_names(args: &[&String]) -> CliResult<bool> {
+    if setting(GLOB)? || setting(NOGLOB)? || setting(ICASE)? {
+        return Ok(false);
+    }
+    let is_special = |c| matches!(c, '*' | '?' | '[') || cfg!(unix) && c == '\\';
+    let is_name = |arg: &&String| !arg.starts_with(':') && !arg.contains(is_special);
+    Ok(setting(LITERAL)? || args.iter().all(is_name))
+}
+
 /// Read the path arguments of a command that runs in the work tree `work`.
 pub(crate) fn read(work: &Path, args: &[String], everything: Everything) -> CliResult<Pathspec> {
     read_in(work, &cwd()?, args, everything)
@@ -222,7 +233,7 @@ pub(crate) fn attributes<'a>(
             .or_insert_with(|| attribute_text(repo, work, index, name));
         text.clone()
     };
-    move |path| Attributes::load_with(work, repo.common_dir(), path, &read).for_path(path)
+    move |path| Attributes::load_with(repo.git_dir(), path, &read).for_path(path)
 }
 
 /// Measured with git 2.43.0: a link in place of the file counts as missing, a directory as

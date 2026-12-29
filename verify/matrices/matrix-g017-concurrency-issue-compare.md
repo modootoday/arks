@@ -36,7 +36,7 @@ Chosen Open mitigate IDs: IDX-002, AGENT-005, AGENT-007, CORR-001, FS-006 (roadm
 
 | ID | Induce sketch | git pathology oracle | arks resolved oracle | Required | Harness |
 |----|---------------|----------------------|----------------------|----------|---------|
-| IDX-002 | Background/optional status lock vs foreground writer | Held optional-class `index.lock` blocks `git add` | Default `arks status` takes no optional locks; writer proceeds when unlocked | yes | `verify/gates/g017-concurrency-issue-compare` |
+| IDX-002 | Background/optional status lock vs foreground writer | Held optional-class `index.lock` blocks `git add` | As Git: `status` renews the index, is silent under a held lock and leaves no lock; writer proceeds when unlocked | yes | `verify/gates/g017-concurrency-issue-compare` |
 | AGENT-005 | Plant dead-PID lock (evicted container class) | Stale lock blocks next `git add` | `lock inspect` + `clear --stale` recover; AGENT-005 eviction honesty; live refuse | yes | `verify/gates/g017-concurrency-issue-compare` |
 | AGENT-007 | Linked worktree + submodule; plant multi-domain locks | Writers fail across composed lock domains | Fail-closed on each domain; inspect multi-domain AGENT-007 honesty | yes | `verify/gates/g017-concurrency-issue-compare` |
 | CORR-001 | `git gc --prune=now` under writer-risk class | Stock prune=now path available | `arks gc`/`repack`/`maintenance` refuse-closed citing CORR-001 | yes | `verify/gates/g017-concurrency-issue-compare` |
@@ -122,7 +122,7 @@ Research: `.spec/research/20261110021546-git-concurrency-contention-resolution.r
 | SHAL-001 | Plant `shallow.lock` | deepen/fetch class fails | Refuse SHAL-001 | yes | `verify/gates/g017-concurrency-issue-compare` |
 | WT-006 | Plant `config.worktree.lock` | config --worktree fails | Refuse WT-006 | yes | `verify/gates/g017-concurrency-issue-compare` |
 | SUB-006 | Gitlink ≠ nested HEAD | `+` status class | Status honesty SUB-006 | yes | `verify/gates/g017-concurrency-issue-compare` |
-| PACK-008 | Plant pack `.lock` / tmp | index-pack collision class | Refuse PACK-008 | yes | `verify/gates/g017-concurrency-issue-compare` |
+| PACK-008 | Plant pack `.lock` / tmp files; `index-pack`; two runs of the same pack at once | Goes on with 0 and leaves them; one whole pack, `.idx` and `.rev` | the same as git; checked with `git verify-pack` | yes | `verify/gates/g017-concurrency-issue-compare` |
 
 Wave Cx-4 **Done** = Docker G17 PASS for **all twelve** + prior regression (**59**/59).
 

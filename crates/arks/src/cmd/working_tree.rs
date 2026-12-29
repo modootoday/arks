@@ -3,14 +3,20 @@
 use crate::cmd::branch::restore_paths_mode;
 use crate::cmd::file_record::FileRecords;
 use crate::cmd::marked::{self, Refusal};
-use crate::cmd::merge_reset::{keep_or_merge_check, merge_reset_tree, prepare_keep, reset_failed};
+use crate::cmd::merge_engine::records::keep_and_refresh;
+use crate::cmd::merge_reset::{
+    Asks, keep_or_merge_check, merge_reset_tree, prepare_keep, reset_failed,
+};
 use crate::cmd::mv_target;
+use crate::cmd::path_options;
 use crate::cmd::reset_args;
-use crate::cmd::reset_head::{self, move_head, on_unborn_branch};
+use crate::cmd::reset_head::{self, move_head, on_damaged_branch, on_unborn_branch};
+use crate::cmd::reset_index::{chosen_paths, intent_entries, print_unstaged, take_index_of};
 use crate::cmd::shared::head_blob_map;
 use crate::cmd::start_directory;
 use crate::cmd::switch_tree::worktree_clean;
-use crate::cmd::unmerged_paths::{Unmerged, check_options};
+use crate::cmd::unchanged::Unchanged;
+use crate::cmd::unmerged_paths::{Unmerged, check_options, targets_of_restore};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, rel_path_from_worktree, work_tree, write_index};
 use arks_index::{Index, IndexEntry, sort_entries};
@@ -23,7 +29,7 @@ use std::path::Path;
 pub fn cmd_restore(args: &[String]) -> CliResult<()> {
     crate::cmd::branch::guess_config()?;
     // Every option of `git restore -h`. Cite: https://git-scm.com/docs/git-restore
-    use crate::cmd::opt_parse::{Mode, parse, read_pathspec_file};
+    use crate::cmd::opt_parse::{Mode, parse};
     let p = parse(
         "restore",
         args,
@@ -35,8 +41,7 @@ pub fn cmd_restore(args: &[String]) -> CliResult<()> {
     {
         return Err(CliError::fatal(format!("unknown conflict style '{style}'")));
     }
-    let staged = p.on("staged");
-    let worktree = p.on("worktree") || !staged;
+    let (staged, worktree) = targets_of_restore(&p);
     let source = p.value("source");
     if staged || source.is_some() {
         let repo = open_repo()?;
@@ -44,18 +49,10 @@ pub fn cmd_restore(args: &[String]) -> CliResult<()> {
     }
     let mut paths = p.args();
     paths.extend(p.after_dashdash());
-    if let Some(f) = p.value("pathspec-from-file") {
-        if !paths.is_empty() {
-            return Err(CliError::fatal(
-                "'--pathspec-from-file' and pathspec arguments cannot be used together",
-            ));
-        }
-        paths = read_pathspec_file(&f, p.on("pathspec-file-nul"))?;
-    } else if p.on("pathspec-file-nul") {
-        return Err(CliError::fatal(
-            "the option '--pathspec-file-nul' requires '--pathspec-from-file'",
-        ));
+    if p.on("patch") {
+        path_options::check_patch(&p, !paths.is_empty(), source.is_some())?;
     }
+    let paths = path_options::pathspecs_from(&p, paths)?;
     if p.on("patch") {
         return crate::cmd::interactive_patch::cmd_restore_patch(
             p.value("source").as_deref(),
@@ -66,6 +63,9 @@ pub fn cmd_restore(args: &[String]) -> CliResult<()> {
     }
     if paths.is_empty() {
         return Err(CliError::fatal("you must specify path(s) to restore"));
+    }
+    for path in &paths {
+        crate::cmd::core::refuse_empty_pathspec(path)?;
     }
     check_options(&p, source.is_some())?;
     let unmerged = Unmerged::from_options(&p, p.on("ignore-unmerged"))?;
@@ -81,6 +81,7 @@ pub fn cmd_restore(args: &[String]) -> CliResult<()> {
             source.as_deref(),
             overlay,
             unmerged,
+            p.on("ignore-skip-worktree-bits"),
         )
     })
 }
@@ -90,7 +91,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
     // `[<tree-ish>] [--] <pathspec>...`; every option of `git reset -h`.
     // Cloud drop-in §O: pathspec form, detached HEAD, tree modes, git output lines.
     // Cite: https://git-scm.com/docs/git-reset
-    use crate::cmd::opt_parse::{Item, Mode, parse, read_pathspec_file};
+    use crate::cmd::opt_parse::{Mode, parse};
     let p = parse(
         "reset",
         args,
@@ -98,21 +99,21 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         Mode::default(),
     )?;
     let quiet = p.on("quiet");
-    let mut mode = "mixed";
-    for it in &p.items {
-        if let Item::Opt {
-            key, neg: false, ..
-        } = it
-            && matches!(*key, "soft" | "mixed" | "hard" | "merge" | "keep")
-        {
-            mode = key;
-        }
-    }
+    let mode = crate::cmd::reset_head::mode_of_reset(&p);
     let mut repo = open_repo()?;
-    let unborn = on_unborn_branch(&repo)?;
+    let unborn = on_unborn_branch(&repo)? || on_damaged_branch(&repo);
     let dashdash = args.iter().any(|a| a == "--");
-    let named = reset_args::read(&repo, &p.args(), dashdash, p.after_dashdash(), unborn)?;
-    if p.on("patch") {
+    let patch = p.on("patch");
+    let named = reset_args::read(
+        &repo,
+        &p.args(),
+        dashdash,
+        p.after_dashdash(),
+        unborn,
+        patch,
+    )?;
+    if patch {
+        path_options::check_reset_patch(&p)?;
         let mut a = vec!["-p".to_string()];
         a.extend(p.args());
         a.push("--".to_string());
@@ -120,19 +121,15 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         return crate::cmd::interactive_patch::cmd_reset_patch(&a);
     }
     let intent = p.on("intent-to-add");
-    let quiet = quiet || p.on("no-refresh");
-    let (rev, mut paths) = (named.revision, named.paths);
-    if let Some(f) = p.value("pathspec-from-file") {
-        if !paths.is_empty() {
-            return Err(CliError::fatal(
-                "'--pathspec-from-file' and pathspec arguments cannot be used together",
-            ));
-        }
-        paths = read_pathspec_file(&f, p.on("pathspec-file-nul"))?;
-    } else if p.on("pathspec-file-nul") {
-        return Err(CliError::fatal(
-            "the option '--pathspec-file-nul' requires '--pathspec-from-file'",
-        ));
+    let refresh = !p.on("no-refresh");
+    let quiet = quiet || !refresh;
+    let (rev, paths) = (named.revision, named.paths);
+    let paths = path_options::pathspecs_from(&p, paths)?;
+    if paths.is_empty() {
+        path_options::check_intent_to_add(&p, mode)?;
+    }
+    if mode == "keep" && unborn && paths.is_empty() {
+        return Err(reset_head::nothing_to_keep(&rev));
     }
     // On a branch without a commit, `HEAD` stands for no files.
     let unborn = unborn && rev == "HEAD";
@@ -141,6 +138,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         false => reset_head::target(&repo, &rev, !paths.is_empty())?,
     };
     let target_files = crate::cmd::switch_tree::commit_files(&repo, &target)?;
+    let files = FileRecords::load(&repo)?;
     let (mut index, lock) = reset_head::read_and_lock(&repo, mode, paths.is_empty())?;
     let work = work_tree(&repo)?;
     if !paths.is_empty() {
@@ -149,9 +147,10 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
             let why = format!("Cannot do {mode} reset with paths.");
             return Err(CliError::fatal(why));
         }
-        let (mut kept, dropped): (Vec<IndexEntry>, Vec<IndexEntry>) = index
-            .entries
-            .drain(..)
+        let prior = std::mem::take(&mut index.entries);
+        let (mut kept, dropped): (Vec<IndexEntry>, Vec<IndexEntry>) = prior
+            .iter()
+            .cloned()
             .partition(|e| !chosen.contains(&e.path));
         for (path, f) in &target_files {
             if chosen.contains(path) {
@@ -161,6 +160,8 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         if intent {
             kept.extend(intent_entries(&repo, &dropped, &target_files)?);
         }
+        marked::keep_marks(&dropped, &mut kept);
+        keep_and_refresh(&repo, &work, &prior, files, refresh, &mut kept);
         sort_entries(&mut kept);
         index.entries = kept;
         index.extensions.clear();
@@ -171,11 +172,8 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         }
         return Ok(());
     }
-    if mode == "keep" && repo.head_oid().is_err() {
-        return Err(reset_head::nothing_to_keep(&rev));
-    }
     if mode == "keep" {
-        keep_or_merge_check(&repo, &work, &target, true, &reset_failed(&rev))?;
+        keep_or_merge_check(&repo, &work, &target, Asks::Keep, &reset_failed(&rev))?;
     }
     let prior_index = index.entries;
     let old = repo.head_oid().ok();
@@ -188,9 +186,10 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         "keep" => {
             prepare_keep(&repo, &work, &target)?;
             crate::cmd::switch_tree::two_way_switch(&repo, &work, old.as_ref(), &target)?;
+            take_index_of(&repo, &work, old.as_ref(), &target)?;
         }
         "merge" => {
-            merge_reset_tree(&repo, &work, &target, &reset_failed(&rev))?;
+            merge_reset_tree(&repo, &work, &target, Asks::Merge, &reset_failed(&rev))?;
         }
         "hard" => {
             reset_tree_paths(&repo, &work, &target, &prior_index, Refusal::Reset(&rev))?;
@@ -221,20 +220,11 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
     for (path, f) in &target_files {
         entries.push(index_entry_for(&repo, path, f.oid, f.mode)?);
     }
-    // A file that a sparse checkout has left out is not a deleted one.
-    let left_out: HashSet<&str> = prior_index
-        .iter()
-        .filter(|e| e.is_skip_worktree())
-        .map(|e| e.path.as_str())
-        .collect();
-    for e in &mut entries {
-        if left_out.contains(e.path.as_str()) && fs::symlink_metadata(work.join(&e.path)).is_err() {
-            crate::cmd::sparse_checkout::set_skip_worktree(e, true);
-        }
-    }
     if intent {
         entries.extend(intent_entries(&repo, &prior_index, &target_files)?);
     }
+    marked::keep_marks(&prior_index, &mut entries);
+    keep_and_refresh(&repo, &work, &prior_index, files, refresh, &mut entries);
     sort_entries(&mut entries);
     let version = if entries.iter().any(|e| e.flags_extended.is_some()) {
         3
@@ -256,56 +246,9 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
     Ok(())
 }
 
-/// The paths of the index and of the target that the arguments of `reset` select, read from
-/// the current directory. One that selects nothing is no error (git-reset(1) names none).
-fn chosen_paths(
-    repo: &Repository,
-    work: &Path,
-    index: &Index,
-    target: &HashMap<String, crate::cmd::switch_tree::TreeFile>,
-    args: &[String],
-) -> CliResult<HashSet<String>> {
-    use crate::cmd::pathspec::{Everything, Kind};
-    let spec = crate::cmd::pathspec_args::read(work, args, Everything::WorkTree)?;
-    let attributes = crate::cmd::pathspec_args::attributes(repo, work, index);
-    let known = index.entries.iter().map(|e| (&e.path, e.mode));
-    let known = known.chain(target.iter().map(|(path, file)| (path, file.mode)));
-    let selected = known.filter(|(path, mode)| {
-        let kind = match mode {
-            0o160000 => Kind::Submodule,
-            _ => Kind::File,
-        };
-        spec.matches(path, kind, &attributes)
-    });
-    Ok(selected.map(|(path, _)| path.clone()).collect())
-}
-
-/// `reset -N`: paths dropped from the index by the reset stay as
-/// intent-to-add entries (empty blob, extended flag).
-fn intent_entries(
-    repo: &Repository,
-    dropped: &[IndexEntry],
-    target: &HashMap<String, crate::cmd::switch_tree::TreeFile>,
-) -> CliResult<Vec<IndexEntry>> {
-    let empty = RawObject::new(ObjectKind::Blob, Vec::new()).oid(repo.object_format())?;
-    let mut out: Vec<IndexEntry> = Vec::new();
-    for e in dropped.iter().filter(|e| e.stage() == 0) {
-        if target.contains_key(&e.path) {
-            continue;
-        }
-        let mut n = e.clone();
-        n.oid = empty;
-        n.size = 0;
-        n.flags = (e.path.len().min(0x0fff)) as u16 | arks_index::CE_EXTENDED;
-        n.flags_extended = Some(crate::cmd::core::INTENT_TO_ADD);
-        out.push(n);
-    }
-    Ok(out)
-}
-
 /// Make the index and working tree match `target` (the tree half of
 /// `reset --hard`): tracked paths absent from `target` are removed, every
-/// tracked file is rewritten, untracked files are left alone.
+/// changed file is rewritten, untracked files are left alone.
 pub(crate) fn hard_reset_tree(
     repo: &Repository,
     work: &Path,
@@ -326,10 +269,11 @@ pub(crate) fn may_reset_hard(
     refusal: Refusal,
 ) -> CliResult<()> {
     start_directory::refuse_a_target(repo, work, target)?;
+    let records = FileRecords::load(repo)?;
     let mut prior = read_index(repo)?.entries;
     marked::look_at_present_files(repo, work, &mut prior);
     let files = crate::cmd::switch_tree::commit_files(repo, target)?;
-    marked::Marks::before_reset(repo, work, &prior, &files, refusal)?;
+    marked::Marks::before_reset(repo, work, &prior, &files, records, refusal)?;
     refuse_links_above(work, &prior, &files)
 }
 
@@ -364,20 +308,30 @@ fn reset_tree_paths(
     prior: &[IndexEntry],
     refusal: Refusal,
 ) -> CliResult<()> {
+    let unchanged = Unchanged::of(repo, work, prior)?;
     let mut prior = prior.to_vec();
     marked::look_at_present_files(repo, work, &mut prior);
     let prior_paths: Vec<String> = prior.iter().map(|e| e.path.clone()).collect();
     let prior_paths = prior_paths.as_slice();
     let target_files = crate::cmd::switch_tree::commit_files(repo, target)?;
-    let marks = marked::Marks::before_reset(repo, work, &prior, &target_files, refusal)?;
+    // The callers hold the lock since they have read `prior`.
+    let records = FileRecords::load(repo)?;
+    let marks = marked::Marks::before_reset(repo, work, &prior, &target_files, records, refusal)?;
     refuse_links_above(work, &prior, &target_files)?;
     // Prior tracked paths absent from the target are removed (incl. staged new files).
     let links = crate::cmd::submodule_state::gitlink_paths(&prior);
+    let written = || {
+        target_files
+            .keys()
+            .filter(|p| !marks.leave.contains_key(*p))
+    };
     for p in prior_paths {
         if !target_files.contains_key(p) {
             if links.contains(p) {
-                let needed = crate::cmd::submodule_state::any_below(p, target_files.keys());
-                crate::cmd::submodule_state::remove_gitlink_dir(work, p, needed);
+                let needed = crate::cmd::submodule_state::any_below(p, written());
+                if crate::cmd::submodule_state::remove_gitlink_dir(work, p, needed) {
+                    start_directory::remove_empty_parents(work, &work.join(p));
+                }
                 continue;
             }
             let abs = work.join(p);
@@ -389,9 +343,14 @@ fn reset_tree_paths(
             }
         }
     }
-    // Zero-stat index forces a rewrite of every tracked file below.
+    // An entry without times makes the checkout below write its file. As in git, a file that
+    // `target` has too and whose record fits is not written.
     let mut entries = Vec::new();
     for (path, f) in &target_files {
+        if let Some(e) = unchanged.with(path, f.oid, f.mode) {
+            entries.push(e.clone());
+            continue;
+        }
         let mut e = index_entry_for(repo, path, f.oid, f.mode)?;
         e.size = u32::MAX;
         entries.push(e);
@@ -405,7 +364,8 @@ fn reset_tree_paths(
             extensions: Vec::new(),
         },
     )?;
-    let own = target_files.iter().filter(|(_, f)| f.mode == 0o160000);
+    let own = written().map(|path| (path, &target_files[path]));
+    let own = own.filter(|(_, f)| f.mode == 0o160000);
     crate::cmd::submodule_state::make_room(work, own.map(|(path, f)| (path, &f.oid)))?;
     // The empty tree of a branch without a commit is no object to read.
     if !target_files.is_empty() {
@@ -480,35 +440,6 @@ pub(crate) fn index_entry_for(
     })
 }
 
-/// git-reset (mixed) report: `Unstaged changes after reset:` + `M`/`D` lines.
-fn print_unstaged(repo: &Repository, work: &Path) -> CliResult<()> {
-    let records = FileRecords::load(repo)?;
-    let index = read_index(repo)?;
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
-    let mut lines = Vec::new();
-    for e in index.entries.iter().filter(|e| e.stage() == 0) {
-        let abs = work.join(&e.path);
-        if e.flags_extended
-            .is_some_and(|f| f & crate::cmd::core::INTENT_TO_ADD != 0)
-        {
-            lines.push(format!("A\t{}", e.path));
-            continue;
-        }
-        if fs::symlink_metadata(&abs).is_err() {
-            lines.push(format!("D\t{}", e.path));
-        } else if !worktree_clean(repo, work, &eol_cfg, records, &e.path, Some(e))? {
-            lines.push(format!("M\t{}", e.path));
-        }
-    }
-    if !lines.is_empty() {
-        println!("Unstaged changes after reset:");
-        for l in lines {
-            println!("{l}");
-        }
-    }
-    Ok(())
-}
-
 pub fn cmd_rm(args: &[String]) -> CliResult<()> {
     // git-rm: every option of `git rm -h`, directory pathspecs, the
     // up-to-date safety checks, and `rm '<path>'` output per removed entry.
@@ -548,7 +479,7 @@ pub fn cmd_rm(args: &[String]) -> CliResult<()> {
         super::rm_paths::selected(&repo, &work, &index, &paths, recursive, ignore_unmatch)?;
     if !force {
         let head = head_blob_map(&repo)?;
-        let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+        let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
         let mut staged_diff = Vec::new();
         let mut local_mod = Vec::new();
         let mut both = Vec::new();
@@ -915,7 +846,7 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
     paths.extend(p.after_dashdash());
     let directories = p.on("-d") || !paths.is_empty();
     let repo = open_repo()?;
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let require_force = cfg
         .get("clean.requireForce")
         .map(|v| {
@@ -947,10 +878,9 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
     let spec = super::pathspec_args::read(&work, &paths, everything)?;
     let attributes = super::pathspec_args::attributes(&repo, &work, &index);
     // With `-x` only the `-e` patterns still protect a file.
-    let rules = if p.on("-x") {
-        Ignore::explicit(&work)
-    } else {
-        Ignore::new(&work)
+    let rules = match p.on("-x") {
+        true => Ignore::explicit(&work),
+        false => Ignore::new(&work),
     };
     let selected = Selection {
         work: &work,
@@ -958,6 +888,7 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
         only_ignored,
         directories,
         nested_repositories: force > 1,
+        ignore_case: cfg.get_bool("core.ignorecase").unwrap_or(false),
         paths: Some((&spec, &attributes)),
     }
     .entries(&index.entries)?;
@@ -1037,8 +968,8 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
 pub(crate) fn worktree_map(repo: &Repository, work: &Path) -> CliResult<HashMap<String, Oid>> {
     let records = FileRecords::load(repo)?;
     let index = read_index(repo)?;
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
-    let repo_cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
+    let repo_cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let check_symlinks = repo_cfg.get_bool("core.symlinks").unwrap_or(true);
     let mut out = HashMap::new();
     for e in index.entries.iter().filter(|e| e.stage() == 0) {

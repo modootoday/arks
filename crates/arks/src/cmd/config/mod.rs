@@ -130,8 +130,34 @@ pub(crate) fn set_upstream(branch: &str, remote: &str, merge: &str) -> CliResult
     Ok(())
 }
 
+/// The words of `args` that are options: they end at the first word that is none, so a value may
+/// begin with `-`.
+pub(crate) fn options(args: &[String]) -> &[String] {
+    let mut end = 0;
+    while let Some(word) = args
+        .get(end)
+        .filter(|w| w.len() > 1 && w.starts_with('-') && *w != "--")
+    {
+        let mut with_value = SPEC.iter().filter(|def| matches!(def.takes, Req));
+        let value_is_next = match word.strip_prefix("--") {
+            Some(long) => with_value.any(|def| def.long == long),
+            // The rest of the word behind the first such letter is the value.
+            None => {
+                let letters: Vec<char> = with_value.filter_map(|def| def.short).collect();
+                word.find(&letters[..]) == Some(word.len() - 1)
+            }
+        };
+        end += 1 + usize::from(value_is_next);
+    }
+    &args[..end.min(args.len())]
+}
+
 pub fn cmd_config(args: &[String]) -> CliResult<()> {
-    let items = opt_parse::parse("config", args, SPEC, opt_parse::Mode::default())?;
+    let mode = opt_parse::Mode {
+        stop_at_non_option: true,
+        ..Default::default()
+    };
+    let items = opt_parse::parse("config", args, SPEC, mode)?;
     let pos = items.operands();
 
     // Location (last-wins per flag; more than one is an error).

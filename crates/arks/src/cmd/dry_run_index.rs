@@ -64,11 +64,7 @@ impl DryRunIndex {
             stand_in: Some(IndexStandIn::new(index.clone(), copy.clone())),
         };
         if index.exists() {
-            fs::copy(&index, &copy)?;
-            // With the time of the index: young entries are known by it.
-            let time = fs::metadata(&index)?.modified()?;
-            let file = fs::File::options().write(true).open(&copy)?;
-            file.set_modified(time)?;
+            copy_with_its_time(fs::File::open(&index)?, &copy)?;
         }
         Ok(this)
     }
@@ -81,6 +77,16 @@ impl Drop for DryRunIndex {
     }
 }
 
+/// Young entries are known by the time of the index. The open file gives both: another command
+/// can put a new index in its place at any time.
+fn copy_with_its_time(mut index: fs::File, copy: &Path) -> std::io::Result<()> {
+    let of = index.metadata()?;
+    let mut copy = fs::File::create(copy)?;
+    std::io::copy(&mut index, &mut copy)?;
+    copy.set_permissions(of.permissions())?;
+    copy.set_modified(of.modified()?)
+}
+
 fn remove_left_behind(git_dir: &Path) {
     for entry in fs::read_dir(git_dir).into_iter().flatten().flatten() {
         let ours = entry.file_name().to_string_lossy().starts_with(PREFIX);
@@ -89,5 +95,38 @@ fn remove_left_behind(git_dir: &Path) {
         if ours && age.is_some_and(|age| age > LEFT_BEHIND) {
             let _ = fs::remove_file(entry.path());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::copy_with_its_time;
+    use std::fs;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    /// Another index comes in between: the copy has the bytes and the time of the one that was
+    /// opened.
+    #[test]
+    fn the_copy_has_the_time_of_the_index_that_was_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = |name: &str| tmp.path().join(name);
+        let written_at = |name: &str, seconds: u64| {
+            fs::write(path(name), name).unwrap();
+            let file = fs::File::options().write(true).open(path(name)).unwrap();
+            let time = UNIX_EPOCH + Duration::from_secs(seconds);
+            file.set_modified(time).unwrap();
+            time
+        };
+        let time = written_at("index", 1000);
+        written_at("later", 2000);
+        let open = fs::File::open(path("index")).unwrap();
+        // Windows does not replace an open file.
+        if cfg!(unix) {
+            fs::rename(path("later"), path("index")).unwrap();
+        }
+        copy_with_its_time(open, &path("copy")).unwrap();
+        assert_eq!(fs::read(path("copy")).unwrap(), b"index");
+        let copied = fs::metadata(path("copy")).unwrap().modified().unwrap();
+        assert_eq!(copied, time);
     }
 }

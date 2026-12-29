@@ -17,13 +17,15 @@ pub(super) struct Named {
 /// `args` stand before a `--` when there is one (`dashdash`), and `after` behind it. One argument
 /// alone in front of a `--` is a revision, on a branch without a commit (`unborn`) also `HEAD`.
 /// In every other case the first argument has to name either a revision or a path. A command that
-/// was started outside of the work tree takes the revision when it names both.
+/// was started outside of the work tree takes the revision when it names both. With `patch` a
+/// revision stands for its files.
 pub(super) fn read(
     repo: &Repository,
     args: &[String],
     dashdash: bool,
     after: Vec<String>,
     unborn: bool,
+    patch: bool,
 ) -> CliResult<Named> {
     let mut paths: Vec<String> = args.iter().skip(1).cloned().collect();
     paths.extend(after);
@@ -37,7 +39,11 @@ pub(super) fn read(
     }
     let is_revision = resolve_rev(repo, first).is_ok();
     if only_revision && !is_revision {
-        let what = if paths.is_empty() { "revision" } else { "tree" };
+        let what = if paths.is_empty() && !patch {
+            "revision"
+        } else {
+            "tree"
+        };
         return Err(CliError::fatal(format!(
             "Failed to resolve '{first}' as a valid {what}."
         )));

@@ -50,7 +50,7 @@ pub fn page_handler(git_dir: &Path) -> PageHandler {
             Target::Static(file) => static_file(&file),
             Target::Page(p) => match Repository::open(&git_dir) {
                 Ok(repo) => {
-                    let cfg = ConfigSet::load(Some(repo.common_dir()));
+                    let cfg = ConfigSet::load(Some(repo.git_dir()));
                     let host = req.host.clone().filter(|h| {
                         !h.is_empty()
                             && h.chars()

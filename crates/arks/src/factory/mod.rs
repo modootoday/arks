@@ -7,7 +7,7 @@ pub(crate) mod alias;
 mod config_check;
 pub mod core;
 mod exit_code;
-mod git_dispatch;
+pub(crate) mod git_dispatch;
 pub mod global_opts;
 pub mod help_render;
 pub mod layers;

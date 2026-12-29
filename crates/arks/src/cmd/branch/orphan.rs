@@ -2,10 +2,10 @@
 //!
 //! Primary: <https://git-scm.com/docs/git-checkout> and <https://git-scm.com/docs/git-switch>.
 
+use super::start::{head_or_unborn, last_commit};
 use super::{SwitchOpts, branch_ref, may_leave, move_files};
 use crate::cmd::marked::Refusal;
 use crate::cmd::operation;
-use crate::cmd::reset_head::on_unborn_branch;
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
@@ -23,12 +23,11 @@ pub(super) fn checkout_orphan(
     o: &SwitchOpts,
 ) -> CliResult<()> {
     let mut repo = open_repo()?;
-    let head = repo.head_oid().ok();
+    let head = last_commit(&repo);
     // Before the first commit there is nothing to move to.
     let start = match start_point {
         Some(start) => Some(resolve_rev(&repo, start)?),
-        None if head.is_some() || on_unborn_branch(&repo)? => head,
-        None => return Err(CliError::fatal("You are on a branch yet to be born")),
+        None => head_or_unborn(&repo)?,
     };
     let full = branch_ref(name);
     if repo.refs().read(&full).is_ok() {
@@ -44,7 +43,7 @@ pub(super) fn checkout_orphan(
             crate::cmd::working_tree::hard_reset_tree(&repo, &work, &start, Refusal::First)?;
             Vec::new()
         }
-        Some(start) => move_files(&repo, &work, head.as_ref(), &start, o.keeps_ignored)?,
+        Some(start) => move_files(&repo, &work, head.as_ref(), &start, o)?,
         None => Vec::new(),
     };
     // Unborn branch: symbolic HEAD only — do not create refs/heads/<name> yet.
@@ -77,7 +76,7 @@ pub(super) fn switch_orphan(name: &str) -> CliResult<()> {
         Err(_) => HashMap::new(),
     };
     let mut index = read_index(&repo)?;
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
     let mut conflicts = Vec::new();
     let mut paths: Vec<&String> = head_files.keys().collect();
     paths.sort();

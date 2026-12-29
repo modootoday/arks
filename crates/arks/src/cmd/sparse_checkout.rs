@@ -3,10 +3,18 @@
 //!
 //! Primary: <https://git-scm.com/docs/git-sparse-checkout>
 
+use crate::cmd::marked::Presence;
+use crate::cmd::shared::file_times;
+use crate::cmd::sparse_rules::SparseRules;
+pub(crate) use crate::cmd::sparse_settings::is_sparse;
+use crate::cmd::sparse_settings::{self as settings, is_cone, pattern_file};
+use crate::cmd::start_directory::remove_empty_parents;
 use crate::cmd::switch_tree::worktree_clean;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
 use arks_index::{CE_EXTENDED, IndexEntry};
+use arks_oid::Oid;
+use arks_store::ObjectStore;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
@@ -39,7 +47,7 @@ pub fn cmd_sparse_checkout(args: &[String]) -> CliResult<()> {
     match sub {
         "init" => {
             let p = p(t::SPARSE_CHECKOUT__INIT)?;
-            sparse_init(p.flag("cone") != Some(false), p.flag("sparse-index"))
+            sparse_init(p.flag("cone"), p.flag("sparse-index"))
         }
         "set" | "add" => {
             let defs = if sub == "set" {
@@ -60,26 +68,19 @@ pub fn cmd_sparse_checkout(args: &[String]) -> CliResult<()> {
                 );
             }
             let repo = open_repo()?;
-            let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
-            let truthy = |k: &str| {
-                cfg.get(k)
-                    .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"))
-            };
-            let existing_cone = truthy("core.sparseCheckoutCone").unwrap_or(true);
+            let existing_cone = mode_for_patterns(&repo);
             if sub == "add" {
-                if truthy("core.sparseCheckout") != Some(true) {
+                if !is_sparse(&repo) {
                     return Err(CliError::fatal("no sparse-checkout to add to"));
                 }
-                let old = fs::read_to_string(repo.git_dir().join("info/sparse-checkout"))
-                    .unwrap_or_default();
-                let mut all: Vec<String> = if existing_cone {
-                    cone_dirs_from_patterns(&old)
-                } else {
-                    old.lines().map(String::from).collect()
-                };
+                let old = pattern_file(&repo).ok_or_else(no_patterns)?;
+                let rules = SparseRules::read(&repo, &old, existing_cone);
+                let old_dirs = rules.cone().map(|cone| cone.dirs());
+                let cone = old_dirs.is_some();
+                let mut all = old_dirs.unwrap_or_else(|| old.lines().map(String::from).collect());
                 all.extend(pats);
                 drop(repo);
-                return sparse_set(&all, existing_cone, None);
+                return sparse_set(&all, cone, None);
             }
             let cone = p.flag("cone").unwrap_or(existing_cone);
             drop(repo);
@@ -108,28 +109,35 @@ pub fn cmd_sparse_checkout(args: &[String]) -> CliResult<()> {
     }
 }
 
-fn sparse_init(cone: bool, sparse_index: Option<bool>) -> CliResult<()> {
+/// Whether new patterns are cone patterns when the command line does not say it: as before, and
+/// in a cone when the checkout is not sparse yet.
+fn mode_for_patterns(repo: &arks_repo::Repository) -> bool {
+    !is_sparse(repo) || is_cone(repo)
+}
+
+fn no_patterns() -> CliError {
+    CliError::fatal("unable to load existing sparse-checkout patterns")
+}
+
+fn sparse_init(cone: Option<bool>, sparse_index: Option<bool>) -> CliResult<()> {
     // Primary: https://git-scm.com/docs/git-sparse-checkout
     // `init` writes config and baseline `/*` / `!/*/` (when absent) AND
     // immediately updates the index/worktree to match the sparsity patterns.
     let repo = open_repo()?;
-    let path = repo.git_dir().join("info/sparse-checkout");
-    let pats: Vec<String> = if path.is_file() {
-        let text = fs::read_to_string(&path)?;
-        if cone {
-            cone_dirs_from_patterns(&text)
-        } else {
-            text.lines().map(String::from).collect()
-        }
-    } else {
-        Vec::new()
-    };
+    let cone = cone.unwrap_or_else(|| mode_for_patterns(&repo));
+    let has_patterns = pattern_file(&repo).is_some();
     drop(repo);
-    sparse_set(&pats, cone, sparse_index)
+    sparse_write((!has_patterns).then_some(&[]), cone, sparse_index)
 }
 
 fn sparse_set(pats: &[String], cone: bool, sparse_index: Option<bool>) -> CliResult<()> {
-    let mut repo = open_repo()?;
+    sparse_write(Some(pats), cone, sparse_index)
+}
+
+/// Write the settings and the patterns, and bring the index and the work tree in line.
+/// `None` keeps the patterns that are there.
+fn sparse_write(pats: Option<&[String]>, cone: bool, sparse_index: Option<bool>) -> CliResult<()> {
+    let repo = open_repo()?;
     // SPARSE-001 (M20 Cx-3): concurrent sparse-checkout cone file rewrite.
     // Cite: https://git-scm.com/docs/git-sparse-checkout + layout info/sparse-checkout
     let sparse_lock = repo.git_dir().join("info/sparse-checkout.lock");
@@ -141,22 +149,27 @@ fn sparse_set(pats: &[String], cone: bool, sparse_index: Option<bool>) -> CliRes
     }
     // Before the first setting changes, as in git.
     let _lock = crate::index_lock::keep(&repo)?;
-    set_config_bool(repo.git_dir(), "core.sparseCheckout", true)?;
-    set_config_bool(repo.git_dir(), "core.sparseCheckoutCone", cone)?;
-    if let Some(si) = sparse_index {
-        set_config_bool(repo.git_dir(), "index.sparse", si)?;
+    if !is_sparse(&repo) || is_cone(&repo) != cone {
+        settings::set(&repo, "core.sparseCheckoutCone", cone)?;
     }
-    let dirs: Vec<&str> = pats.iter().map(|d| d.trim_matches('/')).collect();
-    let lines: Vec<String> = if cone {
-        cone_patterns(&dirs)
-    } else if pats.is_empty() {
-        vec!["/*".into(), "!/*/".into()]
-    } else {
-        pats.to_vec()
-    };
-    let info = repo.git_dir().join("info");
-    fs::create_dir_all(&info)?;
-    fs::write(info.join("sparse-checkout"), lines.join("\n") + "\n")?;
+    settings::set(&repo, "core.sparseCheckout", true)?;
+    if let Some(si) = sparse_index {
+        settings::set(&repo, "index.sparse", si)?;
+    }
+    if let Some(pats) = pats {
+        let dirs: Vec<&str> = pats.iter().map(|d| d.trim_matches('/')).collect();
+        let lines: Vec<String> = if cone {
+            cone_patterns(&dirs)
+        } else if pats.is_empty() {
+            vec!["/*".into(), "!/*/".into()]
+        } else {
+            pats.to_vec()
+        };
+        let info = repo.git_dir().join("info");
+        fs::create_dir_all(&info)?;
+        fs::write(info.join("sparse-checkout"), lines.join("\n") + "\n")?;
+    }
+    let rules = SparseRules::read(&repo, &pattern_file(&repo).unwrap_or_default(), cone);
     let work = work_tree(&repo)?;
     let had_index = repo.index_path().is_file();
     let records = crate::cmd::file_record::FileRecords::load(&repo)?;
@@ -168,153 +181,445 @@ fn sparse_set(pats: &[String], cone: bool, sparse_index: Option<bool>) -> CliRes
     if index.version < 3 {
         index.version = 3;
     }
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
+    can_come_back(&repo, &work, &rules, &index.entries)?;
+    // A file goes only when the others and the index are written.
+    let mut leaving = Vec::new();
     for entry in &mut index.entries {
         if entry.stage() != 0 {
             continue;
         }
-        let included = if cone {
-            path_in_cone(&entry.path, &dirs)
-        } else {
-            matches_patterns(&entry.path, &lines)
-        };
+        let included = rules.includes(&entry.path);
         let abs = work.join(&entry.path);
         if !included {
+            if entry.mode == 0o160000 {
+                continue;
+            }
             // Files with local changes stay (git warns and leaves them).
-            let dirty = match fs::symlink_metadata(&abs) {
-                Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => {
-                    let path = &entry.path;
-                    !worktree_clean(&repo, &work, &eol_cfg, records, path, Some(&*entry))
-                        .unwrap_or(false)
-                }
-                _ => false,
-            };
-            if dirty {
+            if is_worktree_entry_dirty(&repo, &work, &eol_cfg, records, entry, &abs) {
                 continue;
             }
             set_skip_worktree(entry, true);
-            if abs.is_file() {
-                let _ = fs::remove_file(&abs);
-                crate::cmd::start_directory::remove_empty_parents(&work, &abs);
+            if fs::symlink_metadata(&abs)
+                .is_ok_and(|m| m.file_type().is_file() || m.file_type().is_symlink())
+            {
+                leaving.push(abs);
             }
         } else {
-            let was_skipped = entry
-                .flags_extended
-                .is_some_and(|e| e & CE_SKIP_WORKTREE != 0);
+            let was_skipped = entry.is_skip_worktree();
             set_skip_worktree(entry, false);
-            if was_skipped && !abs.exists() {
-                if let Some(parent) = abs.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let payload = repo.get_object(&entry.oid)?.payload;
-                if entry.mode == 0o120000 {
-                    fs::write(&abs, payload)?;
-                } else {
-                    let out =
-                        eol_cfg.normalize_checkout(&work, repo.common_dir(), &entry.path, &payload);
-                    fs::write(&abs, out.as_ref())?;
-                }
+            if was_skipped {
+                materialize_entry(&repo, &work, &eol_cfg, entry)?;
             }
         }
     }
     write_index(&repo, &index)?;
-    let _ = &mut repo;
+    for file in leaving {
+        let _ = fs::remove_file(&file);
+        remove_empty_parents(&work, &file);
+    }
     Ok(())
 }
 
-/// Non-cone patterns (gitignore syntax, last match wins, `!` negates).
-fn matches_patterns(path: &str, lines: &[String]) -> bool {
-    let mut included = false;
-    for raw in lines {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
+/// Refuse before anything is written when a file that has to come back is not in the store.
+fn can_come_back(
+    repo: &arks_repo::Repository,
+    work: &Path,
+    rules: &SparseRules,
+    entries: &[IndexEntry],
+) -> CliResult<()> {
+    let marked = entries.iter().filter(|e| e.is_skip_worktree());
+    let files = marked.filter(|e| !matches!(e.mode, 0o160000 | 0o040000));
+    for e in files.filter(|e| rules.includes(&e.path)) {
+        let is_there = || fs::symlink_metadata(work.join(&e.path)).is_ok();
+        if !repo.store().exists(&e.oid)? && !is_there() {
+            repo.get_object(&e.oid)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether everything above `path` in the work tree is a directory or not there.
+fn is_way_free(work: &Path, path: &str) -> bool {
+    path.match_indices('/').all(|(end, _)| {
+        fs::symlink_metadata(work.join(&path[..end])).map_or(true, |above| above.is_dir())
+    })
+}
+
+/// Whether the entry is one of `add -N`: the index does not have the content of its file.
+fn is_announced(entry: &IndexEntry) -> bool {
+    let flags = entry.flags_extended;
+    flags.is_some_and(|f| f & arks_index::CE_INTENT_TO_ADD != 0)
+}
+
+/// Whether the file of an entry has to stay: it is not what the entry records, or that cannot
+/// be found out.
+fn is_worktree_entry_dirty(
+    repo: &arks_repo::Repository,
+    work: &Path,
+    eol_cfg: &crate::cmd::attr::EolConfig,
+    records: crate::cmd::file_record::FileRecords,
+    entry: &IndexEntry,
+    abs: &Path,
+) -> bool {
+    let Ok(meta) = fs::symlink_metadata(abs) else {
+        return false;
+    };
+    if !meta.is_file() && !meta.is_symlink() {
+        return false;
+    }
+    is_announced(entry)
+        || !is_way_free(work, &entry.path)
+        || meta.is_file() && fs::File::open(abs).is_err()
+        || !worktree_clean(repo, work, eol_cfg, records, &entry.path, Some(entry)).unwrap_or(false)
+}
+
+fn materialize_entry(
+    repo: &arks_repo::Repository,
+    work: &Path,
+    eol_cfg: &crate::cmd::attr::EolConfig,
+    entry: &mut IndexEntry,
+) -> CliResult<()> {
+    if entry.mode == 0o160000 {
+        return Ok(());
+    }
+    let abs = work.join(&entry.path);
+    if fs::symlink_metadata(&abs).is_ok() || !is_way_free(work, &entry.path) {
+        return Ok(());
+    }
+    if let Some(parent) = abs.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let payload = repo.get_object(&entry.oid)?.payload;
+    if entry.mode == 0o120000 {
+        crate::cmd::entry_mode::write_link(repo, &abs, &payload)?;
+    } else {
+        let payload = arks_remote::smudge_worktree_blob(repo, work, &entry.path, &payload)?;
+        let out = eol_cfg.normalize_checkout(work, repo.git_dir(), &entry.path, &payload);
+        fs::write(&abs, out.as_ref())?;
+        #[cfg(unix)]
+        if entry.mode == 0o100755 {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&abs)?.permissions();
+            perms.set_mode(perms.mode() | 0o111);
+            fs::set_permissions(&abs, perms)?;
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(&abs) {
+        let (cs, cn, ms, mn) = file_times(&meta);
+        entry.ctime_sec = cs;
+        entry.ctime_nsec = cn;
+        entry.mtime_sec = ms;
+        entry.mtime_nsec = mn;
+        entry.size = meta.len().min(u32::MAX as u64) as u32;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            entry.dev = meta.dev() as u32;
+            entry.ino = meta.ino() as u32;
+            entry.uid = meta.uid();
+            entry.gid = meta.gid();
+        }
+    }
+    Ok(())
+}
+
+/// Put the sparsity back after a command that rebuilt the index or wrote files: an entry
+/// outside the patterns is marked again and, with `files`, its unchanged file goes. An entry
+/// whose file stays loses the mark, and an unmerged path stays as it is
+/// (git-sparse-checkout(1), "reapply"). Without patterns that can be read, only the entries that
+/// were marked before the command and have no file get the mark back. A file whose entry `stays`
+/// is left as it is.
+fn restore_sparsity(
+    files: bool,
+    before: &Before,
+    stays: impl Fn(&IndexEntry) -> bool,
+) -> CliResult<()> {
+    let Ok(repo) = open_repo() else {
+        return Ok(());
+    };
+    if !is_sparse(&repo) || !repo.index_path().is_file() {
+        return Ok(());
+    }
+    let Ok(work) = work_tree(&repo) else {
+        return Ok(());
+    };
+    let rules = SparseRules::of(&repo);
+    let _lock = crate::index_lock::hold(&repo)?;
+    let records = crate::cmd::file_record::FileRecords::load(&repo)?;
+    let mut index = read_index(&repo)?;
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
+    let mut leaving = Vec::new();
+    let mut changed = false;
+    for entry in &mut index.entries {
+        if entry.stage() != 0 || entry.mode == 0o160000 {
             continue;
         }
-        let (neg, pat) = match line.strip_prefix('!') {
-            Some(p) => (true, p),
-            None => (false, line),
+        let was_marked = before.marked.contains(&entry.path);
+        if rules
+            .as_ref()
+            .map_or(!was_marked, |r| r.includes(&entry.path))
+        {
+            continue;
+        }
+        let mark = match crate::cmd::marked::presence(&work, &entry.path) {
+            Presence::Absent => {
+                entry.is_skip_worktree() || !before.marks_new || before.has(&entry.path)
+            }
+            Presence::Unknown => was_marked,
+            Presence::OutOfPlace => continue,
+            Presence::Present => {
+                // Marked by the command itself: what is there was not tracked.
+                let is_new = entry.is_skip_worktree() && !was_marked;
+                let goes = files
+                    && !is_new
+                    && !stays(entry)
+                    && rules.is_some()
+                    && !before.unmerged.contains(&entry.path)
+                    && !is_announced(entry)
+                    && worktree_clean(&repo, &work, &eol_cfg, records, &entry.path, Some(entry))
+                        .unwrap_or(false);
+                if goes {
+                    leaving.push(work.join(&entry.path));
+                }
+                goes
+            }
         };
-        let dir_only = pat.ends_with('/');
-        let pat = pat.trim_end_matches('/');
-        let anchored = pat.starts_with('/') || pat.contains('/');
-        let pat = pat.trim_start_matches('/');
-        let comps: Vec<&str> = path.split('/').collect();
-        let hit = if anchored {
-            // Match the whole path or one of its leading directories.
-            (1..=comps.len()).any(|n| {
-                let prefix = comps[..n].join("/");
-                let is_dir = n < comps.len();
-                (!dir_only || is_dir) && glob_path(pat, &prefix)
-            })
-        } else {
-            comps.iter().enumerate().any(|(i, c)| {
-                let is_dir = i + 1 < comps.len();
-                (!dir_only || is_dir) && glob_path(pat, c)
-            })
-        };
-        if hit {
-            included = !neg;
+        if entry.is_skip_worktree() != mark {
+            set_skip_worktree(entry, mark);
+            changed = true;
         }
     }
-    included
-}
-
-/// fnmatch with FNM_PATHNAME: `*` and `?` do not cross `/`.
-fn glob_path(pat: &str, s: &str) -> bool {
-    fn rec(p: &[char], t: &[char]) -> bool {
-        match p.first() {
-            None => t.is_empty(),
-            Some('*') => (0..=t.len())
-                .take_while(|i| *i == 0 || t[i - 1] != '/')
-                .any(|i| rec(&p[1..], &t[i..])),
-            Some('?') => !t.is_empty() && t[0] != '/' && rec(&p[1..], &t[1..]),
-            Some(c) => t.first() == Some(c) && rec(&p[1..], &t[1..]),
-        }
+    if changed {
+        index.version = index.version.max(3);
+        write_index(&repo, &index)?;
     }
-    let p: Vec<char> = pat.chars().collect();
-    let t: Vec<char> = s.chars().collect();
-    rec(&p, &t)
+    for file in leaving {
+        let _ = fs::remove_file(&file);
+        remove_empty_parents(&work, &file);
+    }
+    Ok(())
 }
 
-pub(crate) fn is_sparse(repo: &arks_repo::Repository) -> bool {
-    arks_config::ConfigSet::load(Some(repo.common_dir()))
-        .get("core.sparseCheckout")
-        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"))
+/// A sparse checkout before a command.
+struct Before {
+    /// What a command can move: HEAD, the entries of the index, and the newest stash.
+    position: Position,
+    /// The entries with the skip-worktree bit.
+    marked: HashSet<String>,
+    /// The paths of a conflict: the file that a command puts back for one stays.
+    unmerged: HashSet<String>,
+    /// The command has marked what is new in the index itself, so the rest of it has no mark.
+    marks_new: bool,
 }
 
-fn is_cone(repo: &arks_repo::Repository) -> bool {
-    arks_config::ConfigSet::load(Some(repo.common_dir()))
-        .get("core.sparseCheckoutCone")
-        .is_none_or(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"))
+type Position = (
+    Option<Vec<u8>>,
+    Option<Oid>,
+    Option<Vec<u8>>,
+    Vec<(String, u16, u32, Oid)>,
+);
+
+fn position(repo: &arks_repo::Repository, entries: &[IndexEntry]) -> Position {
+    let entries = entries.iter();
+    (
+        fs::read(repo.git_dir().join("HEAD")).ok(),
+        repo.head_oid().ok(),
+        fs::read(repo.common_dir().join("refs/stash")).ok(),
+        entries
+            .map(|e| (e.path.clone(), e.stage(), e.mode, e.oid))
+            .collect(),
+    )
 }
 
-/// The entries of `HEAD` that the patterns of a sparse checkout leave out and that have no file.
-pub(crate) fn left_out(repo: &arks_repo::Repository) -> CliResult<Vec<IndexEntry>> {
-    let mut out = Vec::new();
-    let (true, Ok(head), Ok(work)) = (is_sparse(repo), repo.head_oid(), work_tree(repo)) else {
-        return Ok(out);
+impl Before {
+    /// `None` when the checkout is not sparse.
+    fn of_sparse() -> Option<Self> {
+        let repo = open_repo().ok().filter(is_sparse)?;
+        let entries = read_index(&repo).ok()?.entries;
+        let marked = entries.iter().filter(|e| e.is_skip_worktree());
+        let unmerged = entries.iter().filter(|e| e.stage() != 0);
+        Some(Self {
+            position: position(&repo, &entries),
+            marked: marked.map(|e| e.path.clone()).collect(),
+            unmerged: unmerged.map(|e| e.path.clone()).collect(),
+            marks_new: false,
+        })
+    }
+
+    /// Whether the index had an entry `path`.
+    fn has(&self, path: &str) -> bool {
+        let entries = &self.position.3;
+        entries.binary_search_by(|e| e.0.as_str().cmp(path)).is_ok()
+    }
+
+    /// Whether another branch or commit is checked out.
+    fn has_left_head(&self) -> bool {
+        let head = |repo: arks_repo::Repository| fs::read(repo.git_dir().join("HEAD")).ok();
+        open_repo().ok().and_then(head) != self.position.0
+    }
+
+    fn has_moved(&self) -> bool {
+        let now = |repo| Some(position(&repo, &read_index(&repo).ok()?.entries));
+        open_repo().ok().and_then(now).as_ref() != Some(&self.position)
+    }
+}
+
+/// Run `verb` and put the sparsity of a sparse checkout back afterwards, also when it
+/// stopped (a conflict leaves the rest of the tree sparse as well). A command that moved
+/// nothing, as one that was refused, leaves the files alone.
+fn keeping_sparsity(verb: fn(&[String]) -> CliResult<()>, args: &[String]) -> CliResult<()> {
+    let Some(before) = Before::of_sparse() else {
+        return verb(args);
     };
-    let Ok(text) = fs::read_to_string(repo.git_dir().join("info/sparse-checkout")) else {
-        return Ok(out);
-    };
-    let lines: Vec<String> = text.lines().map(String::from).collect();
-    let dirs = cone_dirs_from_patterns(&text);
-    let dirs: Vec<&str> = dirs.iter().map(String::as_str).collect();
-    let cone = is_cone(repo);
-    for (path, file) in crate::cmd::switch_tree::commit_files(repo, &head)? {
-        let included = match cone {
-            true => path_in_cone(&path, &dirs),
-            false => matches_patterns(&path, &lines),
-        };
-        if !included && fs::symlink_metadata(work.join(&path)).is_err() {
-            let mut e =
-                crate::cmd::working_tree::index_entry_for(repo, &path, file.oid, file.mode)?;
-            set_skip_worktree(&mut e, true);
-            out.push(e);
-        }
+    let result = verb(args);
+    if !before.has_moved() {
+        return result;
     }
-    arks_index::sort_entries(&mut out);
-    Ok(out)
+    result.and(restore_sparsity(true, &before, |_| false))
+}
+
+/// `am` rewrites the whole tree here, so the sparsity is put back in full.
+/// Git 2.55 leaves a file that a patch changed outside the patterns in the
+/// work tree; here it goes back to skip-worktree like the rest.
+pub fn cmd_am(args: &[String]) -> CliResult<()> {
+    keeping_sparsity(crate::cmd::cmd_am, args)
+}
+
+pub fn cmd_reset(args: &[String]) -> CliResult<()> {
+    let Some(mut before) = Before::of_sparse() else {
+        return crate::cmd::cmd_reset(args);
+    };
+    let mode = crate::cmd::reset_head::reset_mode(args);
+    // A path that only was missing in the index gets no mark (measured, git 2.43.0 and 2.56.1).
+    before.marks_new = mode == Some("keep");
+    let result = crate::cmd::cmd_reset(args);
+    let moved = before.has_moved();
+    // Without `--hard`, `--keep` or `--merge` the files in the work tree stay.
+    let files = match mode {
+        Some("soft") | None => return result,
+        Some("hard") => result.is_ok(),
+        Some("keep" | "merge") => {
+            // What the index has no record of is not known to be unchanged (measured, git 2.43.0
+            // and 2.56.1).
+            let stays = crate::cmd::merge_reset::never_statted;
+            return result.and_then(|()| restore_sparsity(true, &before, stays));
+        }
+        Some(_) => false,
+    };
+    if !files && !moved {
+        return result;
+    }
+    result.and(restore_sparsity(files, &before, |_| false))
+}
+
+pub fn cmd_stash(args: &[String]) -> CliResult<()> {
+    let is_apply = matches!(args.first().map(String::as_str), Some("pop" | "apply"));
+    if !is_apply
+        || args
+            .iter()
+            .any(|a| a.starts_with("--i") && "--index".starts_with(a.as_str()))
+    {
+        return keeping_sparsity(crate::cmd::cmd_stash, args);
+    }
+    let Some(before) = Before::of_sparse() else {
+        return crate::cmd::cmd_stash(args);
+    };
+    let result = crate::cmd::cmd_stash(args);
+    if !before.has_moved() {
+        return result;
+    }
+    // A new file of the stash is in the work tree, also outside of the patterns (measured, git
+    // 2.43.0 and 2.56.1).
+    result.and(restore_sparsity(true, &before, |e| !before.has(&e.path)))
+}
+
+pub fn cmd_cherry_pick(args: &[String]) -> CliResult<()> {
+    keeping_sparsity(crate::cmd::cmd_cherry_pick, args)
+}
+
+pub fn cmd_revert(args: &[String]) -> CliResult<()> {
+    keeping_sparsity(crate::cmd::cmd_revert, args)
+}
+
+pub fn cmd_rebase(args: &[String]) -> CliResult<()> {
+    keeping_sparsity(crate::cmd::cmd_rebase, args)
+}
+
+/// A merge that is refused over local changes, except by `resolve` and `octopus`, puts the
+/// sparsity back all the same: staged files outside get the skip-worktree bit (measured, git
+/// 2.43.0 and 2.56.1).
+pub(crate) fn after_a_refused_merge() -> CliResult<()> {
+    Before::of_sparse().map_or(Ok(()), |before| restore_sparsity(true, &before, |_| false))
+}
+
+pub fn cmd_merge(args: &[String]) -> CliResult<()> {
+    keeping_sparsity(crate::cmd::cmd_merge, args)
+}
+
+pub fn cmd_pull(args: &[String]) -> CliResult<()> {
+    keeping_sparsity(crate::cmd::cmd_pull, args)
+}
+
+/// `checkout <paths>` brings the files that were asked for; only a switch, also to the branch
+/// that is checked out, keeps out what is outside.
+pub fn cmd_checkout(args: &[String]) -> CliResult<()> {
+    let paths = takes_paths(args);
+    // A name that only a remote has as a branch looks like a path before the branch is made.
+    switching(crate::cmd::cmd_checkout, args, |before| {
+        paths && !before.has_left_head()
+    })
+}
+
+pub fn cmd_switch(args: &[String]) -> CliResult<()> {
+    let stays = only_makes_a_branch(args);
+    switching(crate::cmd::cmd_switch, args, |_| stays)
+}
+
+/// `stays`: the command has left the files outside of the patterns alone.
+fn switching(
+    verb: fn(&[String]) -> CliResult<()>,
+    args: &[String],
+    stays: impl Fn(&Before) -> bool,
+) -> CliResult<()> {
+    let Some(before) = Before::of_sparse() else {
+        return verb(args);
+    };
+    let result = verb(args);
+    if stays(&before) || result.is_err() && !before.has_moved() {
+        return result;
+    }
+    result.and(restore_sparsity(true, &before, |_| false))
+}
+
+/// Whether `checkout` is called with paths.
+fn takes_paths(args: &[String]) -> bool {
+    use crate::cmd::opt_parse::{Mode, parse};
+    let defs = crate::cmd::porcelain_opts::CHECKOUT;
+    let Ok(p) = parse("checkout", args, defs, Mode::default()) else {
+        return true;
+    };
+    let named = p.args();
+    let new = ["-b", "-B", "orphan"].iter().any(|o| p.value(o).is_some());
+    let is_commit = |name: &str| {
+        let commit = |repo| crate::cmd::shared::resolve_rev(&repo, name).is_ok();
+        name == "-" || open_repo().is_ok_and(commit)
+    };
+    !p.after_dashdash().is_empty()
+        || p.value("pathspec-from-file").is_some()
+        || p.on("patch")
+        || named.len() > 1
+        || !new && named.first().is_some_and(|name| !is_commit(name))
+}
+
+/// `switch -c <new>` without a start point changes no file.
+fn only_makes_a_branch(args: &[String]) -> bool {
+    use crate::cmd::opt_parse::{Mode, parse};
+    let defs = crate::cmd::porcelain_opts::SWITCH;
+    parse("switch", args, defs, Mode::default()).is_ok_and(|p| {
+        let new = p.value("create").or_else(|| p.value("force-create"));
+        new.is_some() && p.args().is_empty()
+    })
 }
 
 fn sparse_list() -> CliResult<()> {
@@ -322,42 +627,49 @@ fn sparse_list() -> CliResult<()> {
     if !is_sparse(&repo) {
         return Err(CliError::fatal("this worktree is not sparse"));
     }
-    let path = repo.git_dir().join("info/sparse-checkout");
-    if !path.is_file() {
+    let Some(text) = pattern_file(&repo) else {
+        eprintln!("warning: this worktree is not sparse (sparse-checkout file may not exist)");
         return Ok(());
-    }
-    let text = fs::read_to_string(&path)?;
-    let cone = arks_config::ConfigSet::load(Some(repo.common_dir()))
-        .get("core.sparseCheckoutCone")
-        .is_none_or(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"));
-    if cone {
-        for d in cone_dirs_from_patterns(&text) {
-            println!("{d}");
+    };
+    match SparseRules::read(&repo, &text, is_cone(&repo)).cone() {
+        Some(cone) => cone.dirs().iter().for_each(|dir| println!("{dir}")),
+        None => {
+            let lines = text
+                .lines()
+                .filter(|l| !l.is_empty() && !l.starts_with('#'));
+            lines.for_each(|line| println!("{line}"));
         }
-    } else {
-        print!("{text}");
     }
     Ok(())
 }
 
 fn sparse_disable() -> CliResult<()> {
-    let mut repo = open_repo()?;
+    let repo = open_repo()?;
     let _lock = crate::index_lock::keep(&repo)?;
-    set_config_bool(repo.git_dir(), "core.sparseCheckout", false)?;
     let work = work_tree(&repo)?;
+    let had_index = repo.index_path().is_file();
     let mut index = read_index(&repo)?;
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
     for entry in &mut index.entries {
         if entry.stage() != 0 {
             continue;
         }
+        let was_skipped = entry.is_skip_worktree();
         set_skip_worktree(entry, false);
+        if was_skipped {
+            materialize_entry(&repo, &work, &eol_cfg, entry)?;
+        }
     }
-    write_index(&repo, &index)?;
-    // Restore skipped files from HEAD when present.
-    if let Ok(head) = repo.head_oid() {
-        arks_remote::checkout_commit(&repo, &work, &head)?;
+    for key in [
+        "core.sparseCheckout",
+        "core.sparseCheckoutCone",
+        "index.sparse",
+    ] {
+        settings::set(&repo, key, false)?;
     }
-    let _ = &mut repo;
+    if had_index || !index.entries.is_empty() {
+        write_index(&repo, &index)?;
+    }
     Ok(())
 }
 
@@ -368,31 +680,20 @@ fn sparse_reapply(cone: Option<bool>, sparse_index: Option<bool>) -> CliResult<(
             "must be in a sparse-checkout to reapply sparsity patterns",
         ));
     }
-    let path = repo.git_dir().join("info/sparse-checkout");
-    let text = fs::read_to_string(&path).unwrap_or_default();
     let cone = cone.unwrap_or_else(|| is_cone(&repo));
-    let pats: Vec<String> = if cone {
-        cone_dirs_from_patterns(&text)
-    } else {
-        text.lines().map(String::from).collect()
-    };
     drop(repo);
-    sparse_set(&pats, cone, sparse_index)
+    sparse_write(None, cone, sparse_index)
 }
 
 /// `check-rules`: print the paths from stdin that the rules include.
 fn check_rules(nul: bool, cone: Option<bool>, rules_file: Option<String>) -> CliResult<()> {
     let repo = open_repo()?;
     let (text, default_cone) = match &rules_file {
-        Some(f) => (
-            fs::read_to_string(f)
-                .map_err(|_| CliError::fatal("unable to load existing sparse-checkout patterns"))?,
-            true,
-        ),
+        Some(f) => (fs::read_to_string(f).map_err(|_| no_patterns())?, true),
         None => {
-            let t = fs::read_to_string(repo.git_dir().join("info/sparse-checkout"))
-                .map_err(|_| CliError::fatal("unable to load existing sparse-checkout patterns"))?;
-            (t, is_cone(&repo))
+            let t = pattern_file(&repo).ok_or_else(no_patterns)?;
+            let c = is_cone(&repo);
+            (t, c)
         }
     };
     let cone = cone.unwrap_or(default_cone);
@@ -403,57 +704,16 @@ fn check_rules(nul: bool, cone: Option<bool>, rules_file: Option<String>) -> Cli
     } else {
         text.lines().map(String::from).collect()
     };
-    let dirs = cone_dirs_from_patterns(&lines.join("\n"));
-    let dirs: Vec<&str> = dirs.iter().map(String::as_str).collect();
+    let rules = SparseRules::read(&repo, &lines.join("\n"), cone);
     let mut input = String::new();
     std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
     let sep = if nul { '\0' } else { '\n' };
     for path in input.split(sep).filter(|p| !p.is_empty()) {
-        let hit = if cone {
-            path_in_cone(path, &dirs)
-        } else {
-            matches_patterns(path, &lines)
-        };
-        if hit {
+        if rules.includes(path) {
             print!("{path}{sep}");
         }
     }
     Ok(())
-}
-
-/// Parse recursive cone directories from a cone-mode `info/sparse-checkout` file,
-/// omitting parent-only prefix entries paired with `!/<parent>/*/`.
-fn cone_dirs_from_patterns(text: &str) -> Vec<String> {
-    let mut parent_only: HashSet<String> = HashSet::new();
-    let mut positive: Vec<String> = Vec::new();
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line == "/*" || line == "!/*/" {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("!/") {
-            if let Some(parent) = rest.strip_suffix("/*/") {
-                let p = parent.trim_matches('/');
-                if !p.is_empty() {
-                    parent_only.insert(p.to_owned());
-                }
-            }
-            continue;
-        }
-        if line.starts_with('!') {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix('/') {
-            let d = rest.trim_matches('/');
-            if !d.is_empty() && !positive.iter().any(|x| x == d) {
-                positive.push(d.to_owned());
-            }
-        }
-    }
-    positive
-        .into_iter()
-        .filter(|d| !parent_only.contains(d))
-        .collect()
 }
 
 fn cone_patterns(dirs: &[&str]) -> Vec<String> {
@@ -498,30 +758,6 @@ fn cone_patterns(dirs: &[&str]) -> Vec<String> {
     out
 }
 
-fn path_in_cone(path: &str, dirs: &[&str]) -> bool {
-    // Cone mode includes root files, recursive contents of every cone directory,
-    // and direct sibling files inside ancestor directories along the cone path.
-    if !path.contains('/') {
-        return true;
-    }
-    let parent = path.rsplit_once('/').map(|(p, _)| p);
-    for d in dirs {
-        let d = d.trim_matches('/');
-        if d.is_empty() {
-            continue;
-        }
-        if path == d || path.starts_with(&format!("{d}/")) {
-            return true;
-        }
-        if let Some(p) = parent
-            && d.starts_with(&format!("{p}/"))
-        {
-            return true;
-        }
-    }
-    false
-}
-
 pub(crate) fn set_skip_worktree(entry: &mut IndexEntry, skip: bool) {
     let mut flags = entry.flags;
     let mut ext = entry.flags_extended.unwrap_or(0);
@@ -542,87 +778,17 @@ pub(crate) fn set_skip_worktree(entry: &mut IndexEntry, skip: bool) {
     }
 }
 
-fn set_config_bool(git_dir: &Path, key: &str, value: bool) -> CliResult<()> {
-    let cfg_path = git_dir.join("config");
-    let text = crate::cmd::config::read_to_edit(&cfg_path)?;
-    let val = if value { "true" } else { "false" };
-    let new = config_set_simple(&text, key, val)?;
-    fs::write(&cfg_path, new)?;
-    Ok(())
-}
-
-fn config_set_simple(text: &str, key: &str, value: &str) -> CliResult<String> {
-    let (section, name) = key
-        .rsplit_once('.')
-        .ok_or_else(|| CliError::Usage(format!("bad config key {key}")))?;
-    // Reuse the same append/replace strategy as cmd/config.rs (local only).
-    if let Some(existing) = config_get_simple(text, section, name) {
-        if existing == value {
-            return Ok(text.to_string());
-        }
-        let mut out = String::new();
-        let mut cur = None;
-        for line in text.split_inclusive('\n') {
-            let t = line.trim();
-            if t.starts_with('[') && t.ends_with(']') {
-                cur = Some(t[1..t.len() - 1].trim().to_string());
-                out.push_str(line);
-                continue;
-            }
-            if let Some(sec) = &cur
-                && (sec.trim_matches('"') == section || *sec == section)
-                && t.split_once('=')
-                    .map(|(k, _)| k.trim() == name)
-                    .unwrap_or(false)
-            {
-                out.push_str(&format!("\t{name} = {value}\n"));
-                continue;
-            }
-            out.push_str(line);
-        }
-        return Ok(out);
-    }
-    let mut text = text.to_string();
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
-    }
-    text.push_str(&format!("[{section}]\n\t{name} = {value}\n"));
-    Ok(text)
-}
-
-fn config_get_simple(text: &str, section: &str, name: &str) -> Option<String> {
-    let mut cur = None;
-    for line in text.lines() {
-        let t = line.trim();
-        if t.starts_with('[') && t.ends_with(']') {
-            cur = Some(t[1..t.len() - 1].trim().trim_matches('"').to_string());
-            continue;
-        }
-        if let Some(sec) = &cur
-            && (sec.trim_matches('"') == section || *sec == section)
-            && let Some((k, v)) = t.split_once('=')
-            && k.trim() == name
-        {
-            return Some(v.trim().to_string());
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn cone_patterns_and_dirs_roundtrip_nested() {
+    fn the_lines_of_nested_directories() {
         let pats = cone_patterns(&["c/sub1"]);
         assert_eq!(pats, vec!["/*", "!/*/", "/c/", "!/c/*/", "/c/sub1/"]);
-        let parsed = cone_dirs_from_patterns(&pats.join("\n"));
-        assert_eq!(parsed, vec!["c/sub1"]);
 
         // Explicit parent covers descendant without emitting !/c/*/.
         let pats2 = cone_patterns(&["c", "c/sub1"]);
         assert_eq!(pats2, vec!["/*", "!/*/", "/c/"]);
-        assert_eq!(cone_dirs_from_patterns(&pats2.join("\n")), vec!["c"]);
     }
 }

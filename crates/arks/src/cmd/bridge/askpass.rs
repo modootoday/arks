@@ -78,7 +78,7 @@ fn helper(first: &[&str], cfg_key: Option<&str>, last: &[&str]) -> Option<String
     let cfg = || {
         let key = cfg_key?;
         let repo = crate::util::open_repo().ok();
-        arks_config::ConfigSet::load(repo.as_ref().map(|r| r.common_dir()))
+        arks_config::ConfigSet::load(repo.as_ref().map(|r| r.git_dir()))
             .get(key)
             .filter(|v| !v.is_empty())
     };

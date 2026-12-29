@@ -146,7 +146,7 @@ impl HookPlace {
             Some(dir) => called_in.join(dir).is_file(),
             None => used.kind() == GitDirKind::DotGitFile,
         };
-        let says = |key| arks_config::ConfigSet::load(Some(repo.common_dir())).get(key);
+        let says = |key| arks_config::ConfigSet::load(Some(repo.git_dir())).get(key);
         let git_dir = if is_file {
             Some(git_dir)
         } else if given.is_none() && !named && says("core.worktree").is_none() {

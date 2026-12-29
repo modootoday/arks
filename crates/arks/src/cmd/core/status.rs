@@ -10,17 +10,16 @@ use std::fs;
 use std::io;
 
 /// With `amend`, what `commit --amend` would record.
-pub(super) fn cmd_status(args: &[String], amend: bool) -> CliResult<()> {
-    // Optional locks: stock Git may refresh the index under `index.lock` unless
-    // `--no-optional-locks` / `GIT_OPTIONAL_LOCKS=0` (IDX-002 background status
-    // vs writers; AGENT-006 / IDX-008 agent readers). arks status is read-only
-    // on the index (product default = no optional locks). Cite: git-status.
+pub(super) fn cmd_status(args_in: &[String], amend: bool) -> CliResult<()> {
+    // As in git, `status` writes stat data that it had to renew back into the index, unless
+    // `--no-optional-locks` or `GIT_OPTIONAL_LOCKS=0` forbid it (IDX-002). Cite: git-status(1),
+    // "BACKGROUND REFRESH".
     // Every option of `git status -h` parses through the shared table; the
     // last of `--short` / `--long` / `--porcelain` wins, `-z` implies
     // `--porcelain` when no format was chosen.
     // Cite: https://git-scm.com/docs/git-status
     use crate::cmd::opt_parse::{Item, Mode, parse};
-    let args: Vec<String> = args
+    let args: Vec<String> = args_in
         .iter()
         .filter(|a| *a != "--no-optional-locks")
         .cloned()
@@ -105,7 +104,7 @@ pub(super) fn cmd_status(args: &[String], amend: bool) -> CliResult<()> {
     let verbose = if porcelain { 0 } else { p.count("verbose") };
     let show_stash = p.on("show-stash");
     let after_dashdash = p.after_dashdash();
-    let _no_optional = wants_no_optional_locks(&args);
+    let may_lock = !wants_no_optional_locks(args_in)?;
     let args = &p.args();
     let repo = open_repo()?;
     // FSM-002 (M20 Cx-7): concurrent FSM transition refuse.
@@ -122,7 +121,6 @@ pub(super) fn cmd_status(args: &[String], amend: bool) -> CliResult<()> {
             "status refused (FSM-004 — incomplete fsmonitor FSM marker; refuse stampede full-scan under crash recovery)".into(),
         ));
     }
-    let index_locks_before = arks_index::index_lock_creations();
     use crate::cmd::status_report::{Untracked, collect_for, write_long};
     use std::io::Write as _;
     let mode = if untracked_no {
@@ -132,7 +130,9 @@ pub(super) fn cmd_status(args: &[String], amend: bool) -> CliResult<()> {
     } else {
         Untracked::Normal
     };
-    let mut d = collect_for(&repo, mode, amend)?;
+    let refresh = crate::cmd::index_refresh::IndexRefresh::new(&repo, may_lock);
+    let mut d = collect_for(&repo, mode, amend, Some(&refresh))?;
+    refresh.write(&repo);
     if show_ignored && mode != Untracked::No {
         d.ignored = crate::cmd::status_report::collect_ignored(&repo)?;
     }
@@ -288,14 +288,6 @@ pub(super) fn cmd_status(args: &[String], amend: bool) -> CliResult<()> {
         }
     }
     io::stdout().lock().write_all(&out)?;
-    // Honesty: status must not create optional index.lock (AGENT-006 / IDX-008 / IDX-002). The lock
-    // of another command, such as a `commit` beside this one, does not count (#800).
-    if arks_index::index_lock_creations() != index_locks_before {
-        return Err(CliError::Msg(
-            "internal error: status created index.lock (optional locks forbidden; IDX-002/AGENT-006)"
-                .into(),
-        ));
-    }
     Ok(())
 }
 
@@ -404,7 +396,7 @@ fn write_porcelain_v2(
         let name = d.branch.clone().unwrap_or_else(|| "(detached)".to_string());
         writeln!(out, "# branch.head {name}")?;
         if let (Some(b), Some(h)) = (&d.branch, head) {
-            let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+            let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
             if let (Some(remote), Some(merge)) = (
                 cfg.get(&format!("branch.{b}.remote")),
                 cfg.get(&format!("branch.{b}.merge")),
@@ -543,38 +535,28 @@ fn write_porcelain_v2(
     Ok(())
 }
 
-/// True when agent/profile path or Git-compatible no-optional-locks is requested.
-///
-/// Defaults **on** for `ARKS_PROFILE=agent` (arks agent overlay). Also honors
-/// `--no-optional-locks` and `GIT_OPTIONAL_LOCKS=0` (git-status).
-/// True when agent/profile path or Git-compatible no-optional-locks is requested.
-///
-/// Defaults **on** for `ARKS_PROFILE=agent` (arks agent overlay). Also honors
-/// `--no-optional-locks` and `GIT_OPTIONAL_LOCKS=0` (git-status).
-pub fn wants_no_optional_locks(args: &[String]) -> bool {
-    if args.iter().any(|a| a == "--no-optional-locks") {
-        return true;
+/// Whether `status` must leave the index alone: under `--no-optional-locks` and a false
+/// `GIT_OPTIONAL_LOCKS`. Cite: <https://git-scm.com/docs/git>.
+fn wants_no_optional_locks(args: &[String]) -> CliResult<bool> {
+    let mut options = args.iter().take_while(|a| *a != "--");
+    if crate::util::is_told("GIT_OPTIONAL_LOCKS") || options.any(|a| a == "--no-optional-locks") {
+        return Ok(true);
     }
-    if std::env::var("GIT_OPTIONAL_LOCKS")
-        .map(|v| v == "0")
-        .unwrap_or(false)
-    {
-        return true;
-    }
-    if std::env::var("ARKS_PROFILE")
-        .map(|v| v.eq_ignore_ascii_case("agent"))
-        .unwrap_or(false)
-    {
-        return true;
-    }
-    // Default product path: status never takes optional locks (compat mitigate).
-    true
+    let Ok(value) = std::env::var("GIT_OPTIONAL_LOCKS") else {
+        return Ok(false);
+    };
+    let allowed = crate::cmd::config::bool_value(Some(&value)).ok_or_else(|| {
+        CliError::fatal(format!(
+            "bad boolean environment value '{value}' for 'GIT_OPTIONAL_LOCKS'"
+        ))
+    })?;
+    Ok(!allowed)
 }
 
 /// Whether the short format has colours: `color.status`, then `color.ui`; `auto` colours a
 /// terminal. Cite: git-status(1) "Short Format", git-config(1).
 fn has_colours(repo: &Repository) -> bool {
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let when = cfg.get("color.status").or_else(|| cfg.get("color.ui"));
     // An unset or a `dumb` TERM is a terminal without colours.
     let able = || std::env::var("TERM").is_ok_and(|t| !t.is_empty() && t != "dumb");

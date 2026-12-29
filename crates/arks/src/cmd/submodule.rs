@@ -159,7 +159,7 @@ impl Super {
     }
 
     fn config(&self) -> arks_config::ConfigSet {
-        arks_config::ConfigSet::load(Some(self.repo.common_dir()))
+        arks_config::ConfigSet::load(Some(self.repo.git_dir()))
     }
 
     fn gitmodules_path(&self) -> PathBuf {
@@ -1211,7 +1211,7 @@ fn remote_tip(sp: &Super, sub: &Repository, m: &Module) -> CliResult<Oid> {
     } else {
         branch
     };
-    let scfg = arks_config::ConfigSet::load(Some(sub.common_dir()));
+    let scfg = arks_config::ConfigSet::load(Some(sub.git_dir()));
     let remote = match sub.head_target() {
         Ok(RefTarget::Symbolic(r)) => r
             .strip_prefix("refs/heads/")
@@ -1396,7 +1396,7 @@ fn sync_in(
             then(why, 128, &next)
         })?;
         if let Some(sub) = open_populated(sp, &e.path)? {
-            let scfg = arks_config::ConfigSet::load(Some(sub.common_dir()));
+            let scfg = arks_config::ConfigSet::load(Some(sub.git_dir()));
             let remote = match sub.head_target() {
                 Ok(RefTarget::Symbolic(r)) => r
                     .strip_prefix("refs/heads/")

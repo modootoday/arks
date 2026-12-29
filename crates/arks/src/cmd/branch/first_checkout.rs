@@ -5,9 +5,11 @@
 //! a branch name, and what lies in their place is not tracked. An index without entries is
 //! something else: there each file is a staged deletion. Measured with git 2.43.0 and 2.56.1.
 
+use super::SwitchOpts;
 use crate::cmd::in_the_way::refuse_ignored;
 use crate::cmd::merge_engine::{in_the_place_of, untracked_in_the_way};
 use crate::cmd::replay_room::Room;
+use crate::cmd::switch_goal::Goal;
 use crate::cmd::switch_tree::{commit_files, two_way_switch};
 use crate::error::{CliError, CliResult};
 use arks_oid::Oid;
@@ -98,10 +100,14 @@ pub(super) fn move_files(
     work: &Path,
     from: Option<&Oid>,
     to: &Oid,
-    keeps_ignored: bool,
+    o: &SwitchOpts,
 ) -> CliResult<Vec<String>> {
-    if first_checkout(repo, work, from, to, keeps_ignored)? {
+    if first_checkout(repo, work, from, to, o.keeps_ignored)? {
         return Ok(Vec::new());
     }
-    two_way_switch(repo, work, from, to)
+    let goal = Goal {
+        commit: to,
+        merges: o.merges,
+    };
+    two_way_switch(repo, work, from, goal)
 }

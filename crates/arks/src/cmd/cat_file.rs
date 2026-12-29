@@ -9,6 +9,7 @@
 //! Primary: <https://git-scm.com/docs/git-cat-file>.
 
 use crate::cmd::diffcore::options::Args;
+use crate::cmd::file_kind::FileKinds;
 use crate::cmd::mailmap::Mailmap;
 use crate::cmd::object_files::{DiskSizes, all_objects};
 use crate::cmd::rev_path;
@@ -156,7 +157,7 @@ fn apply_mailmap(mm: &Mailmap, payload: &[u8]) -> Vec<u8> {
 }
 
 fn load_mailmap(repo: &Repository) -> Mailmap {
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     Mailmap::load(repo, &cfg)
 }
 
@@ -187,6 +188,33 @@ fn pretty(repo: &Repository, obj: &RawObject) -> CliResult<Vec<u8>> {
     Ok(out)
 }
 
+/// `obj`, which `name` names, as `--textconv` shows it; `path` is that of `--path`.
+///
+/// A name with a path tells what the entry is: only a file is converted, and a tree is shown as
+/// with `-p`. Any other name leaves that to `--path`.
+fn as_text(
+    repo: &Repository,
+    name: &str,
+    path: Option<&str>,
+    obj: &RawObject,
+) -> CliResult<Vec<u8>> {
+    let entry = rev_path::entry(repo, name).transpose()?;
+    if let Some(entry) = &entry {
+        if obj.kind == ObjectKind::Tree {
+            return pretty(repo, obj);
+        }
+        if entry.mode & 0o170000 != 0o100000 {
+            return Ok(obj.payload.clone());
+        }
+    }
+    let path = path.or(entry.as_ref().map(|entry| entry.path.as_str()));
+    let text = match path {
+        Some(path) => FileKinds::new(Some(repo)).as_text(path, &obj.payload)?,
+        None => None,
+    };
+    Ok(text.unwrap_or_else(|| obj.payload.clone()))
+}
+
 struct BatchCtx<'a> {
     repo: &'a Repository,
     disk: DiskSizes<'a>,
@@ -195,7 +223,10 @@ struct BatchCtx<'a> {
     mailmap: Option<Mailmap>,
     follow_symlinks: bool,
     nul_out: bool,
-    textconv: bool,
+    /// The path of a blob stands behind its name, for a converted text.
+    with_path: bool,
+    /// By which `--textconv` converts a blob.
+    kinds: Option<FileKinds>,
 }
 
 impl BatchCtx<'_> {
@@ -267,8 +298,11 @@ impl BatchCtx<'_> {
     }
 
     fn one(&self, w: &mut impl Write, input: &str, contents: bool) -> CliResult<()> {
+        // A line of `--batch-command` is a name as a whole.
+        let has_rest =
+            self.kind != Batch::Command && (self.with_path || self.format.contains("%(rest)"));
         let (name, rest) = match input.split_once([' ', '\t']) {
-            Some((n, r)) if self.format.contains("%(rest)") => (n, r),
+            Some((n, r)) if has_rest => (n, r.trim_start_matches([' ', '\t'])),
             _ => (input, ""),
         };
         let Some(oid) = self.resolve(name) else {
@@ -287,11 +321,20 @@ impl BatchCtx<'_> {
         {
             payload = apply_mailmap(mm, &payload);
         }
-        let _ = self.textconv;
         let line = self.expand(&oid, &obj, payload.len(), rest);
         w.write_all(line.as_bytes())?;
         w.write_all(self.term())?;
         if contents {
+            if self.with_path && obj.kind == ObjectKind::Blob {
+                if rest.is_empty() {
+                    return Err(CliError::fatal(format!("missing path for '{oid}'")));
+                }
+                if let Some(kinds) = &self.kinds
+                    && let Some(text) = kinds.as_text(rest, &payload)?
+                {
+                    payload = text;
+                }
+            }
             w.write_all(&payload)?;
             w.write_all(self.term())?;
         }
@@ -300,6 +343,13 @@ impl BatchCtx<'_> {
 }
 
 fn run_batch(o: &Opts, kind: Batch, fmt: Option<String>) -> CliResult<()> {
+    if o.all_objects && (o.textconv || o.filters) {
+        let other = if o.textconv { "textconv" } else { "filters" };
+        return Err(CliError::Exit(
+            129,
+            format!("error: options '--batch-all-objects' and '--{other}' cannot be used together"),
+        ));
+    }
     let repo = open_repo()?;
     let ctx = BatchCtx {
         repo: &repo,
@@ -309,7 +359,8 @@ fn run_batch(o: &Opts, kind: Batch, fmt: Option<String>) -> CliResult<()> {
         mailmap: o.mailmap.then(|| load_mailmap(&repo)),
         follow_symlinks: o.follow_symlinks,
         nul_out: o.nul_out,
-        textconv: o.textconv || o.filters,
+        with_path: o.textconv || o.filters,
+        kinds: o.textconv.then(|| FileKinds::new(Some(&repo))),
     };
     let mut w = io::BufWriter::new(io::stdout().lock());
     if o.all_objects {
@@ -328,8 +379,8 @@ fn run_batch(o: &Opts, kind: Batch, fmt: Option<String>) -> CliResult<()> {
         let line = String::from_utf8_lossy(raw.strip_suffix(&[delim]).unwrap_or(&raw)).into_owned();
         raw.clear();
         let line = line.strip_suffix('\r').map(str::to_string).unwrap_or(line);
-        if line.is_empty() {
-            continue;
+        if line.is_empty() && kind == Batch::Command {
+            return Err(CliError::fatal("empty command in input"));
         }
         match kind {
             Batch::Contents | Batch::Check => {
@@ -390,8 +441,6 @@ pub fn cmd_cat_file(args: &[String]) -> CliResult<()> {
         ));
     }
     if o.textconv || o.filters {
-        // No textconv drivers or filters are configured for arks objects:
-        // the content is the blob itself.
         let name = match (&o.path, o.positional.as_slice()) {
             // `--path` only names the path for attributes; the object is as given.
             (Some(_), [obj]) => obj.clone(),
@@ -407,7 +456,11 @@ pub fn cmd_cat_file(args: &[String]) -> CliResult<()> {
         let repo = open_repo()?;
         let oid = object_of(&repo, &name)?;
         let obj = repo.get_object(&oid)?;
-        io::stdout().write_all(&obj.payload)?;
+        let shown = match o.textconv {
+            true => as_text(&repo, &name, o.path.as_deref(), &obj)?,
+            false => obj.payload,
+        };
+        io::stdout().write_all(&shown)?;
         return Ok(());
     }
     let Some(mode) = o.mode.clone() else {

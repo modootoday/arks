@@ -16,12 +16,14 @@
 //! alternative. Exit status 1 when nothing matched.
 //! Primary: <https://git-scm.com/docs/git-grep>.
 
+mod files;
 mod literal;
 
 use crate::cmd::bre::Bre;
 use crate::cmd::file_kind::FileKinds;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree_or_here};
+use files::{depth_ok, format_display_path, is_link_in, path_below, walk_dir};
 use literal::{BmhSearcher, LiteralPrefilter};
 use std::fs;
 use std::io::Write;
@@ -68,6 +70,8 @@ struct Opts {
     all_match: bool,
     max_count: Option<usize>,
     pager: Option<Option<String>>,
+    /// Search what `diff.<driver>.textconv` makes of a file.
+    textconv: bool,
 }
 
 /// Pattern expression tokens in argv order.
@@ -396,7 +400,8 @@ fn parse(args: &[String]) -> CliResult<Parsed> {
             "-I" => o.skip_binary = true,
             "-a" | "--text" => o.text = true,
             "--no-text" => o.text = false,
-            "--textconv" | "--no-textconv" => {}
+            "--textconv" => o.textconv = true,
+            "--no-textconv" => o.textconv = false,
             "--cached" => o.cached = true,
             "--no-cached" => o.cached = false,
             "--no-index" => o.no_index = true,
@@ -593,91 +598,8 @@ struct Source {
     /// From the top of the work tree.
     path: String,
     bytes: Vec<u8>,
-}
-
-fn depth_ok(path: &str, specs: &[String], max: Option<i64>) -> bool {
-    let Some(max) = max else { return true };
-    let rel_depth = |rel: &str| rel.matches('/').count() as i64;
-    if specs.is_empty() {
-        return rel_depth(path) <= max;
-    }
-    specs.iter().any(|s| {
-        if s.is_empty() {
-            rel_depth(path) <= max
-        } else if path == s {
-            true
-        } else if let Some(r) = path.strip_prefix(&format!("{s}/")) {
-            rel_depth(r) <= max
-        } else {
-            false
-        }
-    })
-}
-
-/// Files below `dir` for `--no-index` (paths relative to `dir`).
-fn walk_dir(
-    dir: &std::path::Path,
-    rel: &str,
-    ignore: &mut Option<crate::cmd::ignore::Ignore>,
-    ig_base: &str,
-    out: &mut Vec<String>,
-) -> CliResult<()> {
-    let mut ents: Vec<_> = fs::read_dir(dir)?.flatten().collect();
-    ents.sort_by_key(|e| e.file_name());
-    for e in ents {
-        let name = e.file_name().to_string_lossy().into_owned();
-        if name == ".git" {
-            continue;
-        }
-        let r = if rel.is_empty() {
-            name.clone()
-        } else {
-            format!("{rel}/{name}")
-        };
-        let is_dir = e.path().is_dir();
-        if let Some(ig) = ignore.as_mut() {
-            let full = if ig_base.is_empty() {
-                r.clone()
-            } else {
-                format!("{ig_base}/{r}")
-            };
-            if ig.is_ignored(&full, is_dir) {
-                continue;
-            }
-        }
-        if is_dir {
-            walk_dir(&e.path(), &r, ignore, ig_base, out)?;
-        } else {
-            out.push(r);
-        }
-    }
-    Ok(())
-}
-
-fn format_display_path(path: &str, prefix: &str, full_name: bool) -> String {
-    if prefix.is_empty() || full_name {
-        return path.to_string();
-    }
-    let pre: Vec<&str> = prefix.split('/').collect();
-    let comps: Vec<&str> = path.split('/').collect();
-    let mut common = 0;
-    while common < pre.len() && common + 1 < comps.len() && pre[common] == comps[common] {
-        common += 1;
-    }
-    format!(
-        "{}{}",
-        "../".repeat(pre.len() - common),
-        comps[common..].join("/")
-    )
-}
-
-/// Where `cwd` is below `work`, with slashes; empty at the top and outside.
-fn path_below(work: &std::path::Path, cwd: &std::path::Path) -> String {
-    let canon = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    match canon(cwd).strip_prefix(canon(work)) {
-        Ok(below) => below.to_string_lossy().replace('\\', "/"),
-        Err(_) => String::new(),
-    }
+    /// `bytes` come from `diff.<driver>.textconv`: they are text.
+    is_converted: bool,
 }
 
 pub fn cmd_grep(args: &[String]) -> CliResult<()> {
@@ -885,6 +807,28 @@ pub fn cmd_grep(args: &[String]) -> CliResult<()> {
         );
     }
 
+    let source = |name: String,
+                  path: &str,
+                  is_link: &dyn Fn() -> bool,
+                  content: &[u8]|
+     -> CliResult<Option<Source>> {
+        // A symbolic link holds a name, which no program makes text of.
+        let text = match o.textconv && kinds.has_textconv(path) && !is_link() {
+            true => kinds.as_text(path, content)?,
+            false => None,
+        };
+        let is_converted = text.is_some();
+        let bytes = text.as_deref().unwrap_or(content);
+        if prefilter.as_ref().is_some_and(|pf| !pf.may_match(bytes)) {
+            return Ok(None);
+        }
+        Ok(Some(Source {
+            name,
+            path: path.to_string(),
+            bytes: text.unwrap_or_else(|| content.to_vec()),
+            is_converted,
+        }))
+    };
     let mut sources: Vec<Source> = Vec::new();
     if revs.is_empty() {
         // `--cached`: search blobs stored in the index.
@@ -896,17 +840,8 @@ pub fn cmd_grep(args: &[String]) -> CliResult<()> {
             }
             last = e.path.clone();
             let obj = repo.store().get_shared(&e.oid)?;
-            if prefilter
-                .as_ref()
-                .is_some_and(|pf| !pf.may_match(&obj.payload))
-            {
-                continue;
-            }
-            sources.push(Source {
-                name: format_display_path(&e.path, &prefix, o.full_name),
-                path: e.path.clone(),
-                bytes: obj.payload.clone(),
-            });
+            let name = format_display_path(&e.path, &prefix, o.full_name);
+            sources.extend(source(name, &e.path, &|| e.mode == 0o120000, &obj.payload)?);
         }
     } else {
         for (name, oid) in &revs {
@@ -915,17 +850,14 @@ pub fn cmd_grep(args: &[String]) -> CliResult<()> {
             keys.sort();
             for k in keys {
                 let obj = repo.store().get_shared(&map[k])?;
-                if prefilter
-                    .as_ref()
-                    .is_some_and(|pf| !pf.may_match(&obj.payload))
-                {
-                    continue;
-                }
-                sources.push(Source {
-                    name: format!("{name}:{}", format_display_path(k, &prefix, o.full_name)),
-                    path: k.clone(),
-                    bytes: obj.payload.clone(),
-                });
+                let shown = format_display_path(k, &prefix, o.full_name);
+                let is_link = || is_link_in(&repo, oid, k);
+                sources.extend(source(
+                    format!("{name}:{shown}"),
+                    k,
+                    &is_link,
+                    &obj.payload,
+                )?);
             }
         }
     }
@@ -1028,8 +960,19 @@ fn search_worktree_streaming(
                         if file.read_to_end(&mut buf).is_err() {
                             continue;
                         }
+                        let text = match o.textconv {
+                            true if kinds.has_textconv(rel) && !base_dir.join(rel).is_symlink() => {
+                                kinds.as_text(rel, &buf)?
+                            }
+                            _ => None,
+                        };
+                        let kind = || match text {
+                            Some(_) => Some(false),
+                            None => kinds.binary(rel),
+                        };
+                        let bytes = text.as_deref().unwrap_or(&buf);
                         if let Some(pf) = prefilter
-                            && !pf.may_match(&buf)
+                            && !pf.may_match(bytes)
                         {
                             continue;
                         }
@@ -1058,8 +1001,8 @@ fn search_worktree_streaming(
                                 pager_on,
                                 ctx_on,
                                 name,
-                                &|| kinds.binary(rel),
-                                &buf,
+                                &kind,
+                                bytes,
                                 &mut one,
                                 &mut first_local,
                                 &mut group_local,
@@ -1084,8 +1027,8 @@ fn search_worktree_streaming(
                                 pager_on,
                                 ctx_on,
                                 name,
-                                &|| kinds.binary(rel),
-                                &buf,
+                                &kind,
+                                bytes,
                                 &mut flat_out,
                                 &mut first_local,
                                 &mut group_local,
@@ -1614,7 +1557,10 @@ fn search(
             pager_on,
             ctx_on,
             &src.name,
-            &|| kinds.binary(&src.path),
+            &|| match src.is_converted {
+                true => Some(false),
+                false => kinds.binary(&src.path),
+            },
             &src.bytes,
             &mut out,
             &mut first_file,

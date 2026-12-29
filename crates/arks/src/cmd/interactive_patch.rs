@@ -6,6 +6,7 @@
 use crate::cmd::add_patch::{self, PatchMode};
 use crate::cmd::attr::EolConfig;
 use crate::cmd::core::cmd_add;
+use crate::cmd::diffcore::xdiff;
 use crate::cmd::file_record::FileRecords;
 use crate::cmd::shared::{TrustedModes, collect_untracked, effective_file_mode};
 use crate::cmd::stash::holds_another_blob;
@@ -54,7 +55,7 @@ pub struct HunkLine {
 /// Collect dirty tracked + untracked file changes (WT vs index for tracked).
 pub fn collect_file_changes(repo: &Repository, work: &Path) -> CliResult<Vec<FileChange>> {
     let records = FileRecords::load(repo)?;
-    let eol_cfg = EolConfig::load(repo.common_dir());
+    let eol_cfg = EolConfig::load(repo.git_dir());
     let index = read_index(repo)?;
     let mut out = Vec::new();
     let stage0: HashMap<&str, &IndexEntry> = index
@@ -120,7 +121,9 @@ pub fn split_hunks(old: &[u8], new: &[u8]) -> Vec<Hunk> {
     if old_lines.is_empty() && new_lines.is_empty() {
         return Vec::new();
     }
-    let edits = lcs_edits(&old_lines, &new_lines);
+    let old_bytes: Vec<&[u8]> = old_lines.iter().map(|line| line.as_bytes()).collect();
+    let new_bytes: Vec<&[u8]> = new_lines.iter().map(|line| line.as_bytes()).collect();
+    let edits = xdiff::diff_lines(&old_bytes, &new_bytes, &xdiff::LineOpts::default());
     // Group into raw change runs then expand with context.
     let mut raw: Vec<(usize, usize, Vec<HunkLine>)> = Vec::new();
     // Track positions in old/new while walking edits.
@@ -142,7 +145,7 @@ pub fn split_hunks(old: &[u8], new: &[u8]) -> Vec<Hunk> {
     };
     for ed in &edits {
         match ed {
-            Edit::Equal => {
+            xdiff::Op::Eq => {
                 if in_hunk {
                     // keep a little context inside; flush after 6 consecutive equals later
                     cur.push(HunkLine {
@@ -178,7 +181,7 @@ pub fn split_hunks(old: &[u8], new: &[u8]) -> Vec<Hunk> {
                 oi += 1;
                 ni += 1;
             }
-            Edit::Delete => {
+            xdiff::Op::Del => {
                 if !in_hunk {
                     in_hunk = true;
                     let start = oi.saturating_sub(3);
@@ -197,7 +200,7 @@ pub fn split_hunks(old: &[u8], new: &[u8]) -> Vec<Hunk> {
                 });
                 oi += 1;
             }
-            Edit::Insert => {
+            xdiff::Op::Ins => {
                 if !in_hunk {
                     in_hunk = true;
                     let start = oi.saturating_sub(3);
@@ -271,54 +274,6 @@ fn lines_owned(bytes: &[u8]) -> Vec<String> {
         .lines()
         .map(|s| s.to_string())
         .collect()
-}
-
-#[derive(Clone, Copy)]
-enum Edit {
-    Equal,
-    Delete,
-    Insert,
-}
-
-fn lcs_edits(a: &[String], b: &[String]) -> Vec<Edit> {
-    let n = a.len();
-    let m = b.len();
-    // DP table — fine for typical file sizes in interactive patch.
-    let mut dp = vec![vec![0u32; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            dp[i][j] = if a[i] == b[j] {
-                dp[i + 1][j + 1] + 1
-            } else {
-                dp[i + 1][j].max(dp[i][j + 1])
-            };
-        }
-    }
-    let mut out = Vec::new();
-    let mut i = 0;
-    let mut j = 0;
-    while i < n && j < m {
-        if a[i] == b[j] {
-            out.push(Edit::Equal);
-            i += 1;
-            j += 1;
-        } else if dp[i + 1][j] >= dp[i][j + 1] {
-            out.push(Edit::Delete);
-            i += 1;
-        } else {
-            out.push(Edit::Insert);
-            j += 1;
-        }
-    }
-    while i < n {
-        out.push(Edit::Delete);
-        i += 1;
-    }
-    while j < m {
-        out.push(Edit::Insert);
-        j += 1;
-    }
-    out
 }
 
 /// Apply selected hunks onto `old` to produce staged bytes.
@@ -597,7 +552,6 @@ pub fn cmd_add_edit(args: &[String]) -> CliResult<()> {
 
 /// `+<added>/-<deleted>` line counts (`binary` for binary content).
 fn numstat_cell(old: &[u8], new: &[u8]) -> String {
-    use crate::cmd::diffcore::xdiff;
     if xdiff::is_binary(old) || xdiff::is_binary(new) {
         return "binary".into();
     }
@@ -613,7 +567,7 @@ fn status_rows(specs: &[String]) -> CliResult<Vec<(String, String, String)>> {
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
     let records = FileRecords::load(&repo)?;
-    let eol_cfg = EolConfig::load(repo.common_dir());
+    let eol_cfg = EolConfig::load(repo.git_dir());
     let index = read_index(&repo)?;
     let mut head: Vec<IndexEntry> = Vec::new();
     if let Ok(h) = repo.head_oid() {
@@ -876,7 +830,7 @@ pub fn cmd_restore_patch(
 
 /// `stash push -p [-m <message>] [-q] [--] [<pathspec>...]`: stash the
 /// selected hunks (index kept), then roll them back from the work tree.
-/// `refused` is the status when the entry cannot be stored.
+/// `refused` is the status when nothing is stashed, or when the changes stay in the work tree.
 pub fn cmd_stash_patch(args: &[String], refused: u8) -> CliResult<()> {
     let mut message: Option<String> = None;
     let mut quiet = false;
@@ -902,20 +856,36 @@ pub fn cmd_stash_patch(args: &[String], refused: u8) -> CliResult<()> {
         }
         return Ok(());
     };
+    let said = |why: &str| {
+        let why = if quiet { "" } else { why };
+        CliError::Exit(refused, why.into())
+    };
     if applied.is_empty() {
-        return Err(CliError::Exit(1, "No changes selected".into()));
+        return Err(said("No changes selected"));
     }
     let selected: Vec<(String, add_patch::Side)> = applied
         .iter()
-        .map(|(p, st, _)| (p.clone(), st.clone()))
+        .map(|file| (file.path.clone(), file.stashed.clone()))
         .collect();
     crate::cmd::stash::push_patch_stash(&selected, message.as_deref(), quiet, refused)?;
+    // No file changes when one of them cannot.
+    let mut fits = true;
+    for why in applied.iter().filter_map(|file| file.rest.as_ref().err()) {
+        eprintln!("{why}");
+        fits = false;
+    }
+    if !fits {
+        return Err(said("Cannot remove worktree changes"));
+    }
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
-    for (p, _, remain) in &applied {
-        let abs = work.join(p);
-        match remain {
-            Some((_, bytes)) => fs::write(&abs, bytes)?,
+    for file in &applied {
+        let abs = work.join(&file.path);
+        match file.rest.as_ref().ok().and_then(Option::as_ref) {
+            Some((mode, bytes)) => {
+                let bytes = crate::cmd::converted::for_file(&repo, &work, &file.path, *mode, bytes);
+                fs::write(&abs, bytes)?
+            }
             None => {
                 let _ = fs::remove_file(&abs);
             }

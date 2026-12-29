@@ -344,7 +344,7 @@ Non-exhaustive; full IDs in [[sot:root/multi-agent-git-concurrency-scenarios]]. 
 
 | Rank | Theme | Example IDs | Track | Milestone |
 |-----:|-------|-------------|-------|-----------|
-| 1 | Index lock / optional-lock readers | IDX-001, IDX-008, IDX-002, AGENT-006 | mitigate + differentiate | M12 (compat defaults/honesty) → M13 (lease path-set grants) |
+| 1 | Index lock / optional-lock readers | IDX-001, IDX-008, IDX-002, AGENT-006 | mitigate + differentiate; IDX-002 as Git | M12 (compat defaults/honesty) → M13 (lease path-set grants) |
 | 2 | Ref tip CAS / agent namespaces | REF-001, REF-006, REF-011, NET-002, AGENT-002 | differentiate (primary) | M13; M12 fail-closed honesty only |
 | 3 | Stale locks / eviction / dual writers | LOCK-002, AGENT-005, FS-006 | mitigate + differentiate | M12 detect/report → M13 fencing |
 | 4 | Process-per-cmd + retry herds | PERF-001, PERF-006, AGENT-003 | differentiate first; perf **later** | M13 coordination/resolve via G18; **M14 only after** M12+M13 close |

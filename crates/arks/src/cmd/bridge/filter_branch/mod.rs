@@ -199,7 +199,7 @@ fn abs(base: &Path, p: &str) -> PathBuf {
 /// git's `require_clean_work_tree` for "rewrite branches".
 fn require_clean(repo: &Repository, top: &Path) -> CliResult<()> {
     let records = crate::cmd::file_record::FileRecords::load(repo)?;
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
     let index = read_index(repo)?;
     let head: HashMap<String, (Oid, u32)> = match repo.head_oid() {
         Ok(h) => crate::cmd::switch_tree::commit_files(repo, &h)?

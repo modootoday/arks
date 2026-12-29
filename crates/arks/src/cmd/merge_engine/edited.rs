@@ -40,14 +40,31 @@ pub(super) fn refuse_edited(
             && moved.contains(e.path.as_str())
             && place.is_ok_and(|m| m.is_dir() || m.is_file())
     };
-    let files = FileRecords::load(repo)?;
+    // A file takes the place of a submodule: only something else above it is in the way.
+    let files: BTreeSet<&str> = ops
+        .iter()
+        .filter_map(|op| match op {
+            WorkOp::Write { path, side, .. } if side.mode != 0o160000 => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    let becomes_file = |e: &IndexEntry| e.mode == 0o160000 && files.contains(e.path.as_str());
+    let is_blocked =
+        |e: &IndexEntry| crate::cmd::replay_room::non_directory_parent(work, &e.path).is_some();
+    let records = FileRecords::load(repo)?;
     let mut list = String::new();
     for e in &crate::util::read_index(repo)?.entries {
-        if e.stage() == 0
-            && changed.contains(&e.path)
-            && !stays(e)
-            && touched(repo, work, e, files)?
-        {
+        if e.stage() != 0 || !changed.contains(&e.path) || stays(e) {
+            continue;
+        }
+        let is_edited = match becomes_file(e) {
+            true => is_blocked(e),
+            false => {
+                crate::cmd::marked::is_assumed_and_touched(repo, work, e, records)
+                    || touched(repo, work, e, records)?
+            }
+        };
+        if is_edited {
             list.push_str(&format!("\t{}\n", e.path));
         }
     }
@@ -80,6 +97,14 @@ pub(crate) fn stays(work: &Path, path: &str, sides: [&HashMap<String, TreeFile>;
     theirs.is_none() && ours.is_some_and(|ours| ours.mode != 0o160000) && ours != base
 }
 
+/// Do both sides change the file, each in its own way? `sides` are as for [`stays`]. The merge of
+/// the lines can still give our version, which leaves an edit alone: only [`refuse_edited`] knows.
+pub(crate) fn is_merged_by_lines(path: &str, sides: [&HashMap<String, TreeFile>; 3]) -> bool {
+    let [base, ours, theirs] = sides.map(|side| side.get(path));
+    let is_file = |side: Option<&TreeFile>| side.is_some_and(|f| f.mode & 0o170000 == 0o100000);
+    [base, ours, theirs].into_iter().all(is_file) && base != ours && base != theirs
+}
+
 /// As `edited`, but a file that is unchanged by its record is not read.
 pub(crate) fn touched(
     repo: &Repository,
@@ -87,10 +112,8 @@ pub(crate) fn touched(
     e: &IndexEntry,
     files: FileRecords,
 ) -> CliResult<bool> {
-    let current = fs::symlink_metadata(work.join(&e.path)).is_ok_and(|m| {
-        let same_mode = !mode_counts(repo) || crate::cmd::shared::file_mode(&m) == e.mode;
-        m.is_file() && same_mode && files.hold(e, &m)
-    });
+    let current = fs::symlink_metadata(work.join(&e.path))
+        .is_ok_and(|m| m.is_file() && files.same_mode(e, &m) && files.hold(e, &m));
     Ok(!current && edited(repo, work, e)?)
 }
 
@@ -117,6 +140,9 @@ pub(crate) fn edited(repo: &Repository, work: &Path, e: &IndexEntry) -> CliResul
     {
         return Ok(true);
     }
+    if FileRecords::has_other_size(e, &meta) {
+        return Ok(true);
+    }
     let differs = |bytes: Vec<u8>| -> CliResult<bool> {
         Ok(RawObject::new(ObjectKind::Blob, bytes).oid(repo.object_format())? != e.oid)
     };
@@ -125,7 +151,7 @@ pub(crate) fn edited(repo: &Repository, work: &Path, e: &IndexEntry) -> CliResul
     }
     let raw = fs::read(&abs)?;
     let filtered = apply_clean_filter(work, &e.path, &raw)?;
-    let stored = EolConfig::load(repo.common_dir()).worktree_blob_oid(
+    let stored = EolConfig::load(repo.git_dir()).worktree_blob_oid(
         repo,
         work,
         &e.path,

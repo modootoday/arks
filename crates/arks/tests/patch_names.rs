@@ -97,6 +97,8 @@ fn a_change_of_every_kind() {
     let d = t.path();
     let patch = format!("diff --git {a} {b}\n{}", change(&a, &b));
     for args in [&["apply"][..], &["apply", "--index"]] {
+        // The step before may have written the file anew: `--index` stops at another time.
+        ok(d, &["update-index", "-q", "--refresh"], "");
         ok(d, args, &patch);
         assert_eq!(read(d, NAME).as_deref(), Some(changed.as_str()));
         ok(d, &[args, &["-R"]].concat(), &patch);

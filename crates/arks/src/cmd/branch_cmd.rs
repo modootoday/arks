@@ -15,6 +15,7 @@
 mod rename;
 
 use crate::cmd::branch::branch_ref;
+use crate::cmd::reset_head::on_damaged_branch;
 use crate::cmd::shared::{abbrev_hex, is_ancestor, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
@@ -202,7 +203,7 @@ pub fn cmd_branch(args: &[String]) -> CliResult<()> {
     }
     if p.on("recurse-submodules") {
         let repo = open_repo()?;
-        let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
         if cfg.get_bool("submodule.propagateBranches") != Some(true) {
             return Err(CliError::fatal(
                 "branch with --recurse-submodules can only be used if submodule.propagateBranches is enabled",
@@ -214,7 +215,7 @@ pub fn cmd_branch(args: &[String]) -> CliResult<()> {
     let show_current = p.on("show-current");
     let mut list = p.on("list");
     let repo = open_repo()?;
-    if repo.refs().check_tables("HEAD").is_err() {
+    if repo.refs().check_tables("HEAD").is_err() || on_damaged_branch(&repo) {
         return Err(CliError::fatal("failed to resolve HEAD as a valid ref"));
     }
     let commit_arg = |r: &str| -> CliResult<Oid> {
@@ -451,7 +452,7 @@ fn edit_description(repo: &Repository, branch: Option<&str>) -> CliResult<()> {
     if repo.refs().resolve(&named(&name)).is_err() {
         return Err(CliError::fatal(format!("No branch named '{name}'.")));
     }
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let key = format!("branch.{name}.description");
     let mut seed = cfg.get(&key).unwrap_or_default();
     if !seed.is_empty() && !seed.ends_with('\n') {
@@ -500,7 +501,10 @@ fn list_branches(repo: &Repository, o: &ListOpts) -> CliResult<()> {
     let mut rows: Vec<BranchRow> = Vec::new();
     if let (RefTarget::Direct(h), false) = (&head, o.remotes) {
         rows.push((
-            format!("(HEAD detached at {})", abbrev_hex(repo, h, 7)),
+            match crate::cmd::bisect::shown_start(repo) {
+                Some(start) => format!("(no branch, bisect started on {start})"),
+                None => format!("(HEAD detached at {})", abbrev_hex(repo, h, 7)),
+            },
             *h,
             true,
             None,
@@ -843,7 +847,7 @@ pub(crate) fn column_mode(p: &crate::cmd::opt_parse::Parsed) -> CliResult<bool> 
     let spec = match p.last("column") {
         None => {
             let repo = open_repo()?;
-            let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+            let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
             match cfg.get("column.ui") {
                 Some(v) => v,
                 None => return Ok(false),

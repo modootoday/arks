@@ -20,8 +20,7 @@ fn git_available() -> bool {
 /// The transcripts follow the prompt set of the pin (git 2.39.5). Later git
 /// releases add hunk commands and change which letters a prompt lists, so the
 /// stdout and exit-code comparison applies only to oracles up to 2.43 (the pin
-/// and the host-advisory oracle; later `stash push -p` with nothing selected
-/// exits 128 instead of 1); the resulting state is compared always.
+/// and the host-advisory oracle); the resulting state is compared always.
 fn oracle_prompts_match_pin() -> bool {
     let out = Command::new("git").arg("--version").output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
@@ -125,7 +124,13 @@ fn compare(args: &[&str], answers: &str) {
             String::from_utf8_lossy(&go),
             "stdout of {args:?} with {answers:?}"
         );
-        assert_eq!(ac, gc, "exit of {args:?} with {answers:?}");
+        // Later releases end `stash push -p` with 128 instead of 1 when nothing is selected, and
+        // so does arks.
+        let is_later = args[..2] == ["stash", "push"] && (gc, ac) == (1, 128);
+        assert!(
+            is_later || ac == gc,
+            "exit {ac}, git {gc}: {args:?} with {answers:?}"
+        );
     }
     assert_eq!(
         state(a.path()),

@@ -13,6 +13,7 @@
 mod closing;
 mod picks;
 
+use crate::cmd::index_refresh::IndexRefresh;
 use crate::cmd::shared::{
     collapse_untracked_dirs_sorted, collect_untracked_sorted, commit_tree_fast, file_mode,
     index_contains_path,
@@ -97,6 +98,7 @@ pub enum Untracked {
 
 #[derive(Clone, Copy)]
 struct WorktreeCheckCtx<'a> {
+    refresh: Option<&'a IndexRefresh>,
     repo: &'a arks_repo::Repository,
     work: &'a Path,
     eol_cfg: &'a crate::cmd::attr::EolConfig,
@@ -105,19 +107,24 @@ struct WorktreeCheckCtx<'a> {
     records: crate::cmd::file_record::FileRecords,
     check_filemode: bool,
     check_symlinks: bool,
+    present: bool,
 }
 
 fn check_worktree_entry(
     ctx: WorktreeCheckCtx<'_>,
     e: &arks_index::IndexEntry,
 ) -> CliResult<Option<(String, char)>> {
+    if crate::cmd::marked::is_passed_over(e, ctx.present) {
+        return Ok(None);
+    }
     let meta = if ctx.cwd_is_work {
         fs::symlink_metadata(Path::new(&e.path))
     } else {
         fs::symlink_metadata(ctx.work.join(&e.path))
     };
     let Ok(meta) = meta else {
-        return Ok(Some((e.path.clone(), 'D')));
+        // Outside a sparse checkout no file is there: that is no deletion.
+        return Ok((!e.is_skip_worktree()).then(|| (e.path.clone(), 'D')));
     };
     let ft = meta.file_type();
     if e.mode == 0o160000 {
@@ -144,6 +151,9 @@ fn check_worktree_entry(
     if ctx.records.hold(e, &meta) {
         return Ok(None);
     }
+    if crate::cmd::file_record::FileRecords::has_other_size(e, &meta) {
+        return Ok(Some((e.path.clone(), 'M')));
+    }
     let abs = if ctx.cwd_is_work {
         std::path::PathBuf::from(&e.path)
     } else {
@@ -164,22 +174,38 @@ fn check_worktree_entry(
     if oid != e.oid {
         return Ok(Some((e.path.clone(), 'M')));
     }
+    if let Some(refresh) = ctx.refresh {
+        refresh.note(e, &meta);
+    }
     Ok(None)
 }
 
+/// [`collect`], and newer stat data of unchanged files go into the index.
+pub(crate) fn collect_and_refresh(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
+    let refresh = IndexRefresh::new(repo, true);
+    let data = collect_for(repo, mode, false, Some(&refresh))?;
+    refresh.write(repo);
+    Ok(data)
+}
+
 pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
-    collect_for(repo, mode, false)
+    collect_for(repo, mode, false, None)
 }
 
 /// [`collect`]; with `amend`, for what `commit --amend` would record.
-pub fn collect_for(repo: &Repository, mode: Untracked, amend: bool) -> CliResult<StatusData> {
+/// Files that are read and found unchanged go into `refresh`.
+pub(crate) fn collect_for(
+    repo: &Repository,
+    mode: Untracked,
+    amend: bool,
+    refresh: Option<&IndexRefresh>,
+) -> CliResult<StatusData> {
     let work = work_tree(repo)?;
     let cwd_opt = crate::util::cwd().ok();
     let cwd_is_work = cwd_opt.as_deref() == Some(work.as_path());
     let records = crate::cmd::file_record::FileRecords::load(repo)?;
     let index = read_index(repo)?;
-    let common_dir = repo.common_dir().to_path_buf();
-    let eol_cfg = crate::cmd::attr::EolConfig::load(&common_dir);
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
     let trusted = crate::cmd::shared::TrustedModes::of(repo);
     let (check_filemode, check_symlinks) = (trusted.execute, trusted.links);
     let (branch, head_abbrev) = match crate::cmd::unreadable_refs::head(repo)? {
@@ -289,6 +315,7 @@ pub fn collect_for(repo: &Repository, mode: Untracked, amend: bool) -> CliResult
 
     let format = repo.object_format();
     let check_ctx = WorktreeCheckCtx {
+        refresh,
         repo,
         work: &work,
         eol_cfg: &eol_cfg,
@@ -297,6 +324,7 @@ pub fn collect_for(repo: &Repository, mode: Untracked, amend: bool) -> CliResult
         records,
         check_filemode,
         check_symlinks,
+        present: crate::cmd::marked::are_present_files_looked_at(repo),
     };
     let mut untracked = Vec::new();
     let stage0: Vec<&arks_index::IndexEntry> =

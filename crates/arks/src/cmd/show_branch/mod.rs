@@ -29,7 +29,7 @@ const COLUMN_COLOURS: [&str; 12] = [
 
 pub fn cmd_show_branch(args: &[String]) -> CliResult<()> {
     let repo = open_repo()?;
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let configured = if args.is_empty() {
         cfg.get_all("showbranch.default")
     } else {

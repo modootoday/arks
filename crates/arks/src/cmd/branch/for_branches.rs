@@ -4,6 +4,7 @@
 //! writes over the files that it names. Primary: <https://git-scm.com/docs/git-checkout>. The
 //! words are measured with git 2.56.1; 2.43.0 has others for `<commit>:<file>`.
 
+use super::start::{is_a_file, is_a_tree, is_plain, no_reference};
 use super::{SwitchOpts, branch_ref};
 use crate::cmd::opt_parse::Parsed;
 use crate::cmd::rev_spellings::branch_or_rev;
@@ -73,10 +74,7 @@ pub(super) fn is_for_branches(
         return refuse("'--orphan' cannot be used with '-t'".into());
     }
     if start == Start::Tree {
-        return refuse(format!(
-            "Cannot switch branch to a non-commit '{}'",
-            args[0]
-        ));
+        return Err(is_a_tree(&args[0]));
     }
     Ok(true)
 }
@@ -96,7 +94,7 @@ pub(super) fn refuse_no_commit(repo: &Repository, p: &Parsed) -> CliResult<()> {
     let name = if name == "-" { "@{-1}" } else { name };
     match super::expand_previous(name) {
         Ok(name) => Start::of(repo, Some(&name), true).map(drop),
-        Err(_) => refuse(format!("invalid reference: {name}")),
+        Err(_) => Err(no_reference(name)),
     }
 }
 
@@ -198,10 +196,9 @@ impl Start {
         match branch_or_rev(repo, start) {
             Ok(oid) if peel_to_kind(repo, &oid, ObjKind::Commit, start).is_ok() => Ok(Self::Commit),
             Ok(oid) if peel_to_kind(repo, &oid, ObjKind::Tree, start).is_ok() => Ok(Self::Tree),
-            Ok(oid) => refuse(format!("unable to read tree ({oid})")),
-            // This says already that there is no upstream, or that the log is too short.
-            Err(e @ CliError::Exit(128, _)) if start.contains("@{") => Err(e),
-            Err(_) if has_paths => refuse(format!("invalid reference: {start}")),
+            Ok(oid) => Err(is_a_file(&oid)),
+            Err(error) if is_plain(start, &error) => Err(error),
+            Err(_) if has_paths => Err(no_reference(start)),
             Err(_) => {
                 crate::cmd::core::refuse_empty_pathspec(start)?;
                 Ok(Self::Path)

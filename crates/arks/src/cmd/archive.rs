@@ -14,7 +14,8 @@ mod output;
 mod selected;
 
 use self::output::Output;
-use self::selected::{Place, Selected};
+use self::selected::{Place, Selected, is_left_out};
+use crate::cmd::attr::Attributes;
 use crate::cmd::opt_parse::{Mode, OptDef, Takes::*, o, parse};
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
@@ -153,25 +154,50 @@ fn archive_bytes(
             id: tree.to_hex(),
         });
     }
-    if let Some((top, base)) = selected.tree(repo, &tree)? {
-        collect_tree(repo, &top, &base, &prefix, &selected, &mut members)?;
+    // `export-ignore` comes from the `.gitattributes` files of the tree
+    // being archived and from `$GIT_DIR/info/attributes` (git-archive,
+    // "ATTRIBUTES").
+    let mut attr_files = Vec::new();
+    collect_attribute_files(repo, &tree, "", &mut attr_files)?;
+    let attrs = Attributes::from_texts(&attr_files, repo.git_dir());
+    if let Some((top, base)) = selected.tree(repo, &tree, &attrs)? {
+        let above = &mut Vec::new();
+        collect_tree(
+            repo,
+            &top,
+            &base,
+            &prefix,
+            &selected,
+            &attrs,
+            above,
+            &mut members,
+        )?;
     }
-    for spec in selected.names() {
-        let base = spec.trim_end_matches('/');
-        let hit = members.iter().any(|m| {
-            let rel = m.path.strip_prefix(prefix.as_str()).unwrap_or(&m.path);
-            rel.trim_end_matches('/') == base || rel.starts_with(&format!("{base}/"))
-        });
-        if !hit {
-            return Err(CliError::fatal(format!(
-                "pathspec '{spec}' did not match any files"
-            )));
+    add_given_files(p, tree.to_hex().len(), &mut members)?;
+    if p.count("verbose") > 0 {
+        for m in &members {
+            eprintln!("{}", m.path);
         }
     }
+
+    let comment = commit.as_ref().map(|c| c.0.to_hex());
+    Ok(match format.as_str() {
+        "zip" => zip_bytes(&members, mtime, comment.as_deref(), level.unwrap_or(6)),
+        "tar" => tar_bytes(&members, mtime, comment.as_deref()),
+        _ => gzip(&tar_bytes(&members, mtime, comment.as_deref())),
+    })
+}
+
+/// The members of `--add-file` and `--add-virtual-file`; their ids have
+/// `digits` digits.
+fn add_given_files(
+    p: &crate::cmd::opt_parse::Parsed,
+    digits: usize,
+    members: &mut Vec<Member>,
+) -> CliResult<()> {
     // `--add-file` takes the `--prefix` given before it; `--add-virtual-file`
     // paths are used as given.
     let mut cur_prefix = String::new();
-    let digits = tree.to_hex().len();
     let mut added = 0u64;
     let mut added_id = || {
         added += 1;
@@ -212,25 +238,14 @@ fn archive_bytes(
             _ => {}
         }
     }
-    if p.count("verbose") > 0 {
-        for m in &members {
-            eprintln!("{}", m.path);
-        }
-    }
-
-    let comment = commit.as_ref().map(|c| c.0.to_hex());
-    Ok(match format.as_str() {
-        "zip" => zip_bytes(&members, mtime, comment.as_deref(), level.unwrap_or(6)),
-        "tar" => tar_bytes(&members, mtime, comment.as_deref()),
-        _ => gzip(&tar_bytes(&members, mtime, comment.as_deref())),
-    })
+    Ok(())
 }
 
 /// `--remote=<repo>` for a local repository: the archive is built from that
 /// repository and written here (`-o` stays relative to this directory).
 fn remote_repo(remote: &str) -> CliResult<Repository> {
     let repo = open_repo().ok();
-    let cfg = arks_config::ConfigSet::load(repo.as_ref().map(|r| r.common_dir()));
+    let cfg = arks_config::ConfigSet::load(repo.as_ref().map(|r| r.git_dir()));
     let url = crate::cmd::fetch::configured_source(&cfg, remote)
         .map(|s| s.url)
         .unwrap_or_else(|| remote.to_string());
@@ -283,12 +298,50 @@ fn peel_tree(repo: &Repository, oid: &Oid) -> CliResult<(Option<(Oid, i64)>, Oid
     }
 }
 
+/// Every `.gitattributes` blob of `tree` as `(directory, text)`.
+fn collect_attribute_files(
+    repo: &Repository,
+    tree: &Oid,
+    base: &str,
+    out: &mut Vec<(String, String)>,
+) -> CliResult<()> {
+    let obj = repo.get_object(tree)?;
+    let t = Tree::decode(&obj.payload, repo.oid_kind())?;
+    for e in &t.entries {
+        match e.mode {
+            TreeMode::Tree => {
+                let rel = if base.is_empty() {
+                    e.name.clone()
+                } else {
+                    format!("{base}/{}", e.name)
+                };
+                collect_attribute_files(repo, &e.oid, &rel, out)?;
+            }
+            TreeMode::Gitlink | TreeMode::Symlink => {}
+            _ if e.name == ".gitattributes" => {
+                let data = repo.get_object(&e.oid)?.payload;
+                out.push((
+                    base.to_string(),
+                    String::from_utf8_lossy(&data).into_owned(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The members of `tree`, the directory `base` of the repository, that are `selected`. `above` has the directories that only lead to one: they are written when a
+/// member below them is, or would be without its `export-ignore`, as git does.
+#[allow(clippy::too_many_arguments)]
 fn collect_tree(
     repo: &Repository,
     tree: &Oid,
     base: &str,
     prefix: &str,
     selected: &Selected,
+    attrs: &Attributes,
+    above: &mut Vec<Member>,
     out: &mut Vec<Member>,
 ) -> CliResult<()> {
     let obj = repo.get_object(tree)?;
@@ -299,55 +352,59 @@ fn collect_tree(
         } else {
             format!("{base}/{}", e.name)
         };
-        match e.mode {
-            TreeMode::Tree => {
-                if selected.has(&rel, true) {
-                    out.push(Member {
-                        path: format!("{prefix}{}/", selected.name(&rel)),
-                        data: None,
-                        mode: 0o40775,
-                        symlink: None,
-                        id: e.oid.to_hex(),
-                    });
-                    collect_tree(repo, &e.oid, &rel, prefix, selected, out)?;
-                }
-            }
-            TreeMode::Gitlink => {
-                if selected.has(&rel, true) {
-                    out.push(Member {
-                        path: format!("{prefix}{}/", selected.name(&rel)),
-                        data: None,
-                        mode: 0o40775,
-                        symlink: None,
-                        id: e.oid.to_hex(),
-                    });
-                }
-            }
-            mode => {
-                if !selected.has(&rel, false) {
-                    continue;
-                }
-                let data = repo.get_object(&e.oid)?.payload;
-                let (mode, symlink) = match mode {
-                    TreeMode::Executable => (0o100775, None),
-                    TreeMode::Symlink => {
-                        (0o120777, Some(String::from_utf8_lossy(&data).to_string()))
-                    }
-                    _ => (0o100664, None),
-                };
-                out.push(Member {
-                    path: format!("{prefix}{}", selected.name(&rel)),
-                    data: if symlink.is_some() {
-                        Some(Vec::new())
-                    } else {
-                        Some(data)
-                    },
-                    mode,
-                    symlink,
-                    id: e.oid.to_hex(),
-                });
-            }
+        let is_directory = matches!(e.mode, TreeMode::Tree | TreeMode::Gitlink);
+        if !selected.has(&rel, is_directory) {
+            continue;
         }
+        // A path with `export-ignore` (a directory with everything below
+        // it) is left out of the archive.
+        let states = match is_directory {
+            true => attrs.for_directory(&rel),
+            false => attrs.for_path(&rel),
+        };
+        if is_left_out(&states) {
+            if !is_directory {
+                out.append(above);
+            }
+            continue;
+        }
+        if is_directory {
+            let member = Member {
+                path: format!("{prefix}{}/", selected.name(&rel)),
+                data: None,
+                mode: 0o40775,
+                symlink: None,
+                id: e.oid.to_hex(),
+            };
+            let depth = above.len();
+            above.push(member);
+            if selected.takes(&rel) {
+                out.append(above);
+            }
+            if e.mode == TreeMode::Tree {
+                collect_tree(repo, &e.oid, &rel, prefix, selected, attrs, above, out)?;
+            }
+            above.truncate(depth);
+            continue;
+        }
+        let data = repo.get_object(&e.oid)?.payload;
+        let (mode, symlink) = match e.mode {
+            TreeMode::Executable => (0o100775, None),
+            TreeMode::Symlink => (0o120777, Some(String::from_utf8_lossy(&data).to_string())),
+            _ => (0o100664, None),
+        };
+        out.append(above);
+        out.push(Member {
+            path: format!("{prefix}{}", selected.name(&rel)),
+            data: if symlink.is_some() {
+                Some(Vec::new())
+            } else {
+                Some(data)
+            },
+            mode,
+            symlink,
+            id: e.oid.to_hex(),
+        });
     }
     Ok(())
 }

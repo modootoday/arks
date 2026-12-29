@@ -10,7 +10,8 @@
 
 use super::{MODE_GITLINK, MODE_LINK, Side};
 use crate::cmd::file_record::FileRecords;
-use crate::error::CliResult;
+use crate::cmd::index_refresh::IndexRefresh;
+use crate::error::{CliError, CliResult};
 use crate::util::read_index;
 use arks_index::IndexEntry;
 use arks_object::{ObjectKind, RawObject};
@@ -18,6 +19,7 @@ use arks_repo::Repository;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Cached repository work-tree configuration shared across diff source checks.
 #[derive(Clone, Debug)]
@@ -27,13 +29,28 @@ pub struct WorktreeSourceCtx {
     pub check_filemode: bool,
     pub check_symlinks: bool,
     pub(crate) records: FileRecords,
+    /// A file that is there counts although its entry has the skip-worktree bit.
+    pub present: bool,
+    /// Where files go that are read and found unchanged.
+    pub(crate) refresh: Option<Arc<IndexRefresh>>,
 }
 
 impl WorktreeSourceCtx {
+    /// The context of `diff`, which writes newer stat data back.
+    pub(crate) fn for_diff(
+        repo: &Repository,
+        work: &Path,
+        refresh: &Arc<IndexRefresh>,
+    ) -> CliResult<Self> {
+        Ok(Self {
+            refresh: Some(refresh.clone()),
+            ..Self::load(repo, work)?
+        })
+    }
+
     /// To be asked for before the index is read.
     pub fn load(repo: &Repository, work: &Path) -> CliResult<Self> {
-        let common_dir = repo.common_dir();
-        let eol_cfg = crate::cmd::attr::EolConfig::load(common_dir);
+        let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
         let trusted = crate::cmd::shared::TrustedModes::of(repo);
         let (check_filemode, check_symlinks) = (trusted.execute, trusted.links);
         Ok(Self {
@@ -42,6 +59,8 @@ impl WorktreeSourceCtx {
             check_filemode,
             check_symlinks,
             records: FileRecords::load(repo)?,
+            present: crate::cmd::marked::are_present_files_looked_at(repo),
+            refresh: None,
         })
     }
 }
@@ -102,12 +121,19 @@ pub fn worktree_side_if_changed_at_with_ctx(
     e: &IndexEntry,
     refresh: bool,
 ) -> CliResult<Option<Option<Side>>> {
+    if crate::cmd::marked::is_passed_over(e, ctx.present) {
+        return Ok(None);
+    }
     let meta = if cwd_is_work {
         fs::symlink_metadata(Path::new(&e.path))
     } else {
         fs::symlink_metadata(ctx.work.join(&e.path))
     };
     let Ok(meta) = meta else {
+        // Outside a sparse checkout no file is there: that is no deletion.
+        if e.is_skip_worktree() {
+            return Ok(None);
+        }
         return Ok(Some(None));
     };
     if e.mode == MODE_GITLINK {
@@ -166,6 +192,9 @@ pub fn worktree_side_if_changed_at_with_ctx(
         // Keep `side.oid = None` (unstaged zero OID in `--raw`) for mode/type changes
         // (including `120000 -> 100644` with identical bytes).
         if oid == e.oid && mode == e.mode {
+            if let Some(refresh) = &ctx.refresh {
+                refresh.note(e, &meta);
+            }
             return Ok(None);
         }
     }
@@ -185,15 +214,18 @@ fn is_from_a_file(e: &IndexEntry, created: Option<(u32, u32)>) -> bool {
 }
 
 /// Whether the file with `meta` is the one that the entry describes, by what the index records
-/// of it and by its mode. The content is read only when the time cannot tell.
+/// of it and by its mode. The content is read only when the time cannot tell. `records` were
+/// asked for before the index was read.
 pub(crate) fn is_as_recorded(
     repo: &Repository,
     work: &Path,
     e: &IndexEntry,
     meta: &fs::Metadata,
+    records: FileRecords,
 ) -> CliResult<bool> {
     let (sec, nsec, ..) = crate::cmd::shared::file_times(meta);
-    is_as_recorded_of(repo, work, e, meta, (!cfg!(unix)).then_some((sec, nsec)))
+    let created = (!cfg!(unix)).then_some((sec, nsec));
+    is_as_recorded_of(repo, work, e, meta, records, created)
 }
 
 fn is_as_recorded_of(
@@ -201,9 +233,13 @@ fn is_as_recorded_of(
     work: &Path,
     e: &IndexEntry,
     meta: &fs::Metadata,
+    records: FileRecords,
     created: Option<(u32, u32)>,
 ) -> CliResult<bool> {
-    let ctx = WorktreeSourceCtx::load(repo, work)?;
+    let ctx = WorktreeSourceCtx {
+        records,
+        ..WorktreeSourceCtx::load(repo, work)?
+    };
     let fits = match created {
         None => ctx.records.fit(e, meta),
         Some(_) => FileRecords::fit_without_number(e, meta),
@@ -250,6 +286,21 @@ pub fn tree_sides(repo: &Repository, tree: &arks_oid::Oid) -> CliResult<BTreeMap
             (p, s)
         })
         .collect())
+}
+
+/// The content of the work-tree file at `file`. A file that is gone since has none. One that
+/// cannot be read ends the command: an empty side would be a patch that deletes its lines.
+pub(super) fn read_side(file: &Path, name: &str) -> CliResult<Vec<u8>> {
+    fs::read(file).or_else(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound || file.is_dir() {
+            return Ok(Vec::new());
+        }
+        eprintln!(
+            "error: open(\"{name}\"): {}",
+            crate::cmd::mail::plain_io(&e)
+        );
+        Err(CliError::fatal(format!("cannot hash {name}")))
+    })
 }
 
 #[cfg(test)]
@@ -323,7 +374,8 @@ mod tests {
                 (e.ctime_sec, e.ctime_nsec) = first;
                 (e.mtime_sec, e.mtime_nsec) = mtime;
                 let meta = fs::symlink_metadata(&path).unwrap();
-                let got = is_as_recorded_of(&repo, tmp.path(), &e, &meta, Some(created));
+                let records = FileRecords::load(&repo).unwrap();
+                let got = is_as_recorded_of(&repo, tmp.path(), &e, &meta, records, Some(created));
                 assert_eq!(got.unwrap(), expected, "{first:?} {mtime:?} {state}");
             }
         }
@@ -347,10 +399,12 @@ mod tests {
         let entry = make_entry("run.sh", 0o100755, oid, data.len() as u32);
         let ctx = WorktreeSourceCtx {
             work: work.to_path_buf(),
-            eol_cfg: crate::cmd::attr::EolConfig::load(repo.common_dir()),
+            eol_cfg: crate::cmd::attr::EolConfig::load(repo.git_dir()),
             check_filemode: false,
             check_symlinks: true,
             records: FileRecords::load(&repo).unwrap(),
+            present: false,
+            refresh: None,
         };
 
         let res = worktree_side_if_changed_at_with_ctx(&repo, &ctx, false, &entry, true).unwrap();

@@ -2,9 +2,10 @@
 //!
 //! Cite: <https://git-scm.com/docs/git-rebase#Documentation/git-rebase.txt---abort>.
 
+use super::commit::remove_commit_files;
 use super::{autostash, changes, refs};
 use crate::cmd::shared::resolve_rev;
-use crate::error::CliResult;
+use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
 use std::fs;
 use std::path::Path;
@@ -12,6 +13,10 @@ use std::path::Path;
 /// Put the files and the branch back, and bring back the edits that were set aside.
 pub(super) fn abort(dir: &Path) -> CliResult<()> {
     let mut repo = open_repo()?;
+    if let Err(e) = fs::read(dir.join("head-name")) {
+        autostash::warn_of_unreadable(&repo, &dir.join("head-name"), &e);
+        return Err(CliError::silent(1));
+    }
     let head_name = fs::read_to_string(dir.join("head-name"))?
         .trim()
         .to_string();
@@ -35,9 +40,8 @@ pub(super) fn abort(dir: &Path) -> CliResult<()> {
     }
     autostash::bring_back(&repo, dir)?;
     crate::cmd::merge_autostash::remove_state(dir)?;
-    for f in ["MERGE_MSG", "SQUASH_MSG", "CHERRY_PICK_HEAD", "REBASE_HEAD"] {
-        let _ = fs::remove_file(repo.git_dir().join(f));
-    }
+    remove_commit_files(&repo);
+    let _ = fs::remove_file(repo.git_dir().join("REBASE_HEAD"));
     Ok(())
 }
 

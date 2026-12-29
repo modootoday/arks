@@ -32,14 +32,14 @@ fn driver_for(repo: &Repository, path: &str) -> Driver {
     let Some(work) = repo.work_tree() else {
         return Driver::Text;
     };
-    let attrs = Attributes::load(work, repo.common_dir(), path).for_path(path);
+    let attrs = Attributes::load(work, repo.git_dir(), path).for_path(path);
     match attrs.get("merge") {
         Some(AttrValue::Unset) => Driver::Binary,
         Some(AttrValue::Value(name)) => match name.as_str() {
             "text" => Driver::Text,
             "binary" => Driver::Binary,
             "union" => Driver::Union,
-            name => arks_config::ConfigSet::load(Some(repo.common_dir()))
+            name => arks_config::ConfigSet::load(Some(repo.git_dir()))
                 .get(&format!("merge.{name}.driver"))
                 .filter(|c| !c.trim().is_empty())
                 .map_or(Driver::Text, Driver::Custom),
