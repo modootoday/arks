@@ -815,7 +815,11 @@ pub(crate) fn restore_paths_mode(
                             fs::set_permissions(&abs, fs::Permissions::from_mode(perm))?;
                         }
                     }
-                    written.push(entry_of_written(&work, &rel, *oid, *mode)?);
+                    // As in git, an entry that names another blob keeps its record, which the
+                    // file does not fit.
+                    if staged || idx_map.get(&rel) == Some(&(*oid, *mode)) {
+                        written.push(entry_of_written(&work, &rel, *oid, *mode)?);
+                    }
                 }
                 if staged && !super::restore_paths::has_entry(&index, &rel, oid, *mode) {
                     let entry = entry_without_times(&rel, *oid, *mode, 0);
