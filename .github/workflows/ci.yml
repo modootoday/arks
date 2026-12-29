@@ -500,7 +500,7 @@ jobs:
 
       - name: cargo test (workspace)
         if: needs.changes.outputs.code_changed == 'true'
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
       - name: cargo check & test (--features vfs + arks-vfs)
         if: needs.changes.outputs.code_changed == 'true'
@@ -549,7 +549,7 @@ jobs:
           RUSTUP_TOOLCHAIN: "1.89"
         run: |
           rustc --version
-          cargo test --locked --workspace
+          cargo test --locked --workspace --no-fail-fast
 
   clean-room-smoke:
     name: clean-room image smoke (advisory vs full matrix)
