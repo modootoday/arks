@@ -211,3 +211,39 @@ fn an_unedited_file_is_not_written_again() {
         assert_eq!(got, (true, String::new()), "{args:?}");
     }
 }
+
+/// A stopped merge or pick can be given up after a file that it wrote was put back.
+#[test]
+fn a_restored_file_does_not_stop_an_abort() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let outer = TempDir::new().unwrap();
+    let rows: [(&str, &[&str]); 4] = [
+        ("merge", &["checkout", "-q", "--", "same"]),
+        ("merge", &["restore", "same"]),
+        ("cherry-pick", &["checkout", "-q", "--", "same"]),
+        ("cherry-pick", &["restore", "same"]),
+    ];
+    for (i, (how, put_back)) in rows.iter().enumerate() {
+        for (program, name) in [("git", "g"), (ARKS, "a")] {
+            let case = format!("{program}: {how}, {put_back:?}");
+            let dir = repo(&outer.path().join(format!("{name}{i}")));
+            // `c` stops the command, and `same` is taken from the other side.
+            git(&dir, &["checkout", "-q", "clash"]);
+            fs::write(dir.join("same"), "clash\n").unwrap();
+            git(&dir, &["commit", "-q", "--amend", "-a", "-m", "clash"]);
+            git(&dir, &["checkout", "-q", "main"]);
+            let stopped = output(program, &dir, &[how, "clash"]);
+            assert_eq!(stopped.status.code(), Some(1), "{case}: {stopped:?}");
+            fs::remove_file(dir.join("same")).unwrap();
+            let out = output(program, &dir, put_back);
+            assert!(out.status.success(), "{case}: {out:?}");
+            assert_eq!(fs::read(dir.join("same")).unwrap(), b"clash\n", "{case}");
+            let out = output(program, &dir, &[how, "--abort"]);
+            assert_eq!(out.status.code(), Some(0), "{case}: {out:?}");
+            assert_eq!(fs::read(dir.join("same")).unwrap(), b"same\n", "{case}");
+            assert_eq!(git(&dir, &["status", "--porcelain"]), "", "{case}");
+        }
+    }
+}
