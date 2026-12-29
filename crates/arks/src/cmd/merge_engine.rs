@@ -17,7 +17,8 @@ pub(crate) use base_tree::{merge_base_tree, tree_of_bases};
 pub(crate) use check::may_merge_in_worktree;
 pub(crate) use edited::{edited, is_merged_by_lines, mode_counts, stays, touched};
 pub(crate) use untracked::{
-    ignored_in_the_way, in_the_place_of, is_tracked_by_other_case, refused_as, untracked_in_the_way,
+    ignored_in_the_way, in_the_place_of, is_same_place, is_tracked_by_other_case, refused_as,
+    untracked_in_the_way,
 };
 
 use crate::cmd::attr::EolConfig;

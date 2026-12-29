@@ -5,10 +5,10 @@
 //! <https://git-scm.com/docs/git-merge#_pre_merge_checks>.
 
 use crate::cmd::file_record::FileRecords;
-use crate::cmd::merge_engine::{is_tracked_by_other_case, touched};
+use crate::cmd::merge_engine::{is_same_place, is_tracked_by_other_case, touched};
 use crate::cmd::replay_room::{Room, non_directory_parent};
 use crate::error::{CliError, CliResult};
-use arks_index::Index;
+use arks_index::{Index, IndexEntry};
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::cell::Cell;
@@ -69,8 +69,19 @@ impl InTheWay {
 
     /// Look for `paths`, files that only the old commit has and the index no longer names. An
     /// ignored one stays, another one is in the way.
-    pub(crate) fn look_for_removed(&mut self, work: &Path, paths: &[String]) {
-        let mut room = Room::new(work, |_: &str| false);
+    pub(crate) fn look_for_removed(
+        &mut self,
+        repo: &Repository,
+        work: &Path,
+        index: &Index,
+        records: FileRecords,
+        paths: &[String],
+    ) {
+        let by_case = !paths.is_empty() && finds_any_case(repo);
+        let is_as_staged = |e: &IndexEntry| touched(repo, work, e, records).is_ok_and(|is| !is);
+        let mut room = Room::new(work, |path: &str| {
+            by_case && in_any_case(work, index, path).is_some_and(is_as_staged)
+        });
         for path in paths {
             match room.untracked_in_the_way(path, false) {
                 Some(way) if way.starts_with(&format!("{path}/")) => {
@@ -118,6 +129,25 @@ impl InTheWay {
         }
         format!("{}Aborting", parts.join("error: "))
     }
+}
+
+/// Whether git finds a file in the index by a name in another case. What stands in the place of a
+/// file that only the old commit has is found there with this setting alone, also by its very
+/// name, and is not in the way without an edit (measured, git 2.43.0 and 2.56.1).
+/// Cite: <https://git-scm.com/docs/git-config> (`core.ignoreCase`).
+pub(crate) fn finds_any_case(repo: &Repository) -> bool {
+    crate::util::settings(repo).get_bool("core.ignorecase") == Some(true)
+}
+
+/// The entry of the file at `path`. One with the name in another case counts when both names lead
+/// to the same file.
+pub(crate) fn in_any_case<'a>(work: &Path, index: &'a Index, path: &str) -> Option<&'a IndexEntry> {
+    let entries = || index.entries.iter().filter(|e| e.stage() == 0);
+    let same =
+        |e: &&IndexEntry| e.path.eq_ignore_ascii_case(path) && is_same_place(work, &e.path, path);
+    entries()
+        .find(|e| e.path == path)
+        .or_else(|| entries().find(same))
 }
 
 /// `switch --discard-changes` gives up edits, not a file that git does not know: refuse to go to

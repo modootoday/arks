@@ -2,6 +2,7 @@
 //! with them.
 
 use crate::cmd::file_record::FileRecords;
+use crate::cmd::in_the_way::{finds_any_case, in_any_case};
 use crate::cmd::marked::{is_marked, new_outside};
 use crate::cmd::merge_engine::{
     edited, ignored_in_the_way, in_the_place_of, mode_counts, untracked_in_the_way,
@@ -76,7 +77,17 @@ pub(crate) fn keep_or_merge_check(
     };
     let untracked = untracked_in_the_way(repo, work, tgt.keys().map(String::as_str))?;
     let mut room = Room::new(work, |path| known.contains(path));
-    let mut old_room = Room::new(work, |_: &str| false);
+    let by_case = keep && finds_any_case(repo);
+    // Unlike `switch`, this looks at the record of the file alone.
+    let is_as_recorded = |e: &IndexEntry| {
+        fs::symlink_metadata(work.join(&e.path)).is_ok_and(|m| {
+            looks_the_same(e, &m, records, mode_counts)
+                && (records.is_older(e) || edited(repo, work, e).is_ok_and(|is| !is))
+        })
+    };
+    let mut old_room = Room::new(work, |path: &str| {
+        by_case && in_any_case(work, &index, path).is_some_and(is_as_recorded)
+    });
     for p in paths {
         let side = |f: &crate::cmd::switch_tree::TreeFile| (f.oid, f.mode);
         let (h, t) = (head.get(p).map(side), tgt.get(p).map(side));

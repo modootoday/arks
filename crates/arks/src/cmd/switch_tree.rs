@@ -441,7 +441,7 @@ pub(crate) fn two_way_switch<'a>(
             || (below.is_some() && staged(path))
             || crate::cmd::merge_engine::is_tracked_by_other_case(work, path, &gone)
     });
-    in_the_way.look_for_removed(work, &only_old);
+    in_the_way.look_for_removed(repo, work, &index, records, &only_old);
     refuse(work, &conflicts, &in_the_way, &new)?;
     index_matches_to &= !leave_to_staged(work, [&mut updates, &mut gitlinks], &index.entries);
     look_above(work, &updates, staged)?;

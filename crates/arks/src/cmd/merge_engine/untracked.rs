@@ -19,7 +19,7 @@ pub(crate) fn is_tracked_by_other_case(work: &Path, path: &str, known: &HashSet<
 /// Do two names that differ in case only lead to the same file? Both are found
 /// then, and where they differ the directory lists one name, which can have a
 /// third spelling.
-fn is_same_place(work: &Path, one: &str, other: &str) -> bool {
+pub(crate) fn is_same_place(work: &Path, one: &str, other: &str) -> bool {
     let is_there = |path: &str| fs::symlink_metadata(work.join(path)).is_ok();
     if !is_there(one) || !is_there(other) {
         return false;
