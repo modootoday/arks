@@ -1,6 +1,6 @@
 //! Commands that change a configuration file, on a file with a name that is not UTF-8:
 //! `André` in Latin-1 and a Korean name in EUC-KR. No line of it may get lost. Most of them change
-//! the file as git does; the others refuse to.
+//! the file as git does.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -71,25 +71,6 @@ fn read(path: &Path) -> Vec<u8> {
     std::fs::read(path).unwrap()
 }
 
-/// Runs `args` with such a name in the file `rel` and expects a refusal that leaves it alone.
-fn refuses(rel: &str, prepare: &[&[&str]], args: &[&str]) {
-    for name in NAMES {
-        let f = Fixture::new();
-        for p in prepare {
-            f.ok(p);
-        }
-        let before = f.add_name(rel, name);
-        let out = f.run(args);
-        assert!(!out.status.success(), "{args:?}: {out:?}");
-        assert_eq!(read(&f.path(rel)), before, "{args:?} changed {rel}");
-        let err = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert!(err.contains("is not valid UTF-8"), "{args:?}: {err}");
-        assert!(err.contains("nothing was written"), "{args:?}: {err}");
-        let lock = f.path(&format!("{rel}.lock"));
-        assert!(!lock.exists(), "{args:?} left {}", lock.display());
-    }
-}
-
 const LOCAL: &str = "repo/.git/config";
 const GLOBAL: &str = "home/.gitconfig";
 
@@ -136,15 +117,18 @@ fn other_commands_change_a_file_with_such_a_name() {
     changes(LOCAL, &[], &["lfs", "install"]);
 }
 
+/// As git 2.43.0 and 2.56.1.
 #[test]
-fn sparse_checkout_keeps_the_file() {
-    refuses(LOCAL, &[], &["sparse-checkout", "set", "d"]);
-    refuses(LOCAL, &[], &["sparse-checkout", "init"]);
-    refuses(
-        LOCAL,
-        &[&["sparse-checkout", "set", "d"]],
-        &["sparse-checkout", "disable"],
-    );
+fn sparse_checkout_goes_on_beside_such_a_name() {
+    changes(LOCAL, &[], &["sparse-checkout", "set", "d"]);
+    changes(LOCAL, &[], &["sparse-checkout", "init"]);
+    for name in NAMES {
+        let f = Fixture::new();
+        f.ok(&["sparse-checkout", "set", "d"]);
+        let before = f.add_name(LOCAL, name);
+        f.ok(&["sparse-checkout", "disable"]);
+        assert_eq!(read(&f.path(LOCAL)), before);
+    }
 }
 
 /// As git 2.56.1.

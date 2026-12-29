@@ -72,6 +72,14 @@ enum Start {
 
 type State = (String, Vec<Option<String>>);
 
+fn slashed(path: &Path) -> String {
+    let path = path.display().to_string();
+    match cfg!(windows) {
+        true => path.replace('\\', "/"),
+        false => path,
+    }
+}
+
 /// Run a command with both programs. The exit code, the message, the index and the files have
 /// to be the same. `TOP` in an argument is the top of the work tree. The last value tells
 /// whether anything has changed.
@@ -86,7 +94,8 @@ fn same(start: Start, args: &[&str]) -> (Option<i32>, bool) {
             (git(&top, &["ls-files", "-s"]), files.to_vec())
         };
         let before = state();
-        let shown = top.display().to_string();
+        // With `/` on Windows too: the message has the path as it was typed.
+        let shown = slashed(&top);
         let args: Vec<String> = args.iter().map(|a| a.replace("TOP", &shown)).collect();
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let out = match start {
@@ -102,7 +111,8 @@ fn same(start: Start, args: &[&str]) -> (Option<i32>, bool) {
         let error = String::from_utf8(out.stderr).unwrap();
         let error = error
             .replace(&place.display().to_string(), "PLACE")
-            .replace(&dir.path().display().to_string(), "PLACE");
+            .replace(&dir.path().display().to_string(), "PLACE")
+            .replace(&slashed(dir.path()), "PLACE");
         // Windows: the directory of the message may be written in another way.
         let error = match cfg!(windows) {
             true => error.split(" at '").next().unwrap().to_string(),

@@ -126,6 +126,16 @@ pub fn dispatch_overlap(personality: Personality, leaf: &str, args: &[String]) -
     FacadeOutcome { exit }
 }
 
+/// The words of `config` that may ask for its help: its options. What stands behind the name of a
+/// setting is a value. Behind a single word such as `list` every word counts.
+pub(super) fn config_options(args: &[String]) -> &[String] {
+    let options = crate::cmd::config::options(args);
+    match args.get(options.len()) {
+        Some(word) if !options.is_empty() || word.contains('.') => options,
+        _ => args,
+    }
+}
+
 /// True when `arks config` arguments follow Git config grammar (`--get`, `-l`,
 /// `section.key`, etc.) rather than a bare `gh config` subcommand (`get`, `set`,
 /// `list`, `clear-cache`) or empty invocation.

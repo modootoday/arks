@@ -63,7 +63,9 @@ pub(super) fn apply_tracked(
     let labels = MergeLabels {
         ours: OURS_LABEL.into(),
         theirs: THEIRS_LABEL.into(),
-        line_ends: true,
+        // With `--index` git gives a new file outside of the sparse patterns its entry only
+        // (measured, git 2.43.0 and 2.56.1).
+        writes_outside: !with_index,
         ..Default::default()
     };
     let result = merge_trees_worktree(repo, &work, &base_tree, &ours, &wc.tree, true, &labels)

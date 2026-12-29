@@ -296,3 +296,43 @@ fn a_new_file_where_both_sides_removed_one_stays() {
         assert_eq!(git, arks, "{command}");
     }
 }
+
+/// The commit of the submodule may be in the repository or not: it is never read as a file.
+#[test]
+fn a_file_becomes_a_submodule() {
+    if Command::new("git").arg("--version").output().is_err() {
+        eprintln!("stock git not installed; skipped");
+        return;
+    }
+    let absent = "1234567890123456789012345678901234567890";
+    for from in ["echo f > d/p", "ln -s ../a d/p"] {
+        for id in [absent, "$(git rev-parse HEAD)"] {
+            let to =
+                format!("mkdir d/p; git update-index --add --replace --cacheinfo 160000,{id},d/p");
+            let fresh = "git update-index -q --refresh";
+            for sparse in ["true", "git sparse-checkout set in"] {
+                let mine = format!("{fresh}; {sparse}");
+                for command in [
+                    "$P switch other",
+                    "$P checkout other",
+                    "$P merge --ff-only other",
+                    "$P reset --keep other",
+                    "$P reset --hard other",
+                ] {
+                    let vars = [from, to.as_str(), mine.as_str()];
+                    let git = run("git", vars, command);
+                    let arks = run(env!("CARGO_BIN_EXE_arks"), vars, command);
+                    assert_eq!(arks, git, "{from}, {id}, {sparse}: {command}");
+                    assert!(arks.starts_with("= 0\n"), "{arks}");
+                    assert!(arks.contains("160000 "), "{arks}");
+                }
+            }
+            // An edit of the file is in the way.
+            let vars = [from, to.as_str(), "rm d/p; echo mine > d/p"];
+            let git = run("git", vars, "$P switch other");
+            let arks = run(env!("CARGO_BIN_EXE_arks"), vars, "$P switch other");
+            assert_eq!(arks, git, "{from}, {id}: edited");
+            assert!(arks.contains("d/p: mine"), "{arks}");
+        }
+    }
+}

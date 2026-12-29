@@ -14,6 +14,23 @@ use std::fs;
 /// The file of the message while the merge is open, and the argument of its hooks.
 const FILE: &str = "MERGE_MSG";
 
+const ABOVE_IS_KEPT: &str = "\
+# ------------------------ >8 ------------------------
+# Do not modify or remove the line above.
+# Everything below it will be ignored.
+#
+";
+const WHY: &str = "\
+# Please enter a commit message to explain why this merge is necessary,
+# especially if it merges an updated upstream into a topic branch.
+#
+";
+const COMMENTS_ARE_DROPPED: &str = "\
+# Lines starting with '#' will be ignored, and an empty message aborts
+# the commit.
+";
+const EMPTY_ABORTS: &str = "# An empty message aborts the commit.\n";
+
 /// What the command line says about the message.
 #[derive(Clone, Copy)]
 pub(crate) struct MessageRules {
@@ -42,10 +59,19 @@ pub(super) fn message_of_merge(
     }
     // From here on the merge is open, also for what a hook asks about the repository.
     leave_open(repo, first, heads, rules.no_ff)?;
-    // The hooks see the message without the end of its last line.
-    let mut msg = first.strip_suffix('\n').unwrap_or(first).to_string();
+    // The hooks see the message without the end of its last line, and the editor with it.
+    let mut msg = match rules.edit {
+        true => first.to_string(),
+        false => first.strip_suffix('\n').unwrap_or(first).to_string(),
+    };
     if rules.signoff {
-        msg = super::core::add_signoff(&msg, false);
+        // Blank lines at the end stay behind the trailer.
+        let body = msg.trim_end_matches('\n').to_string();
+        let blank = "\n".repeat((msg.len() - body.len()).saturating_sub(1));
+        msg = super::core::add_signoff(&format!("{body}\n"), false) + &blank;
+    }
+    if rules.edit {
+        msg.push_str(&notes(rules.cleanup));
     }
     let prepared = run_message_hook(repo, FILE, "prepare-commit-msg", &["merge"], &mut msg, &[]);
     if prepared.is_err() {
@@ -77,12 +103,21 @@ pub(super) fn message_of_merge(
     Ok(msg)
 }
 
+/// What the editor shows below the message.
+fn notes(cleanup: Cleanup) -> String {
+    match cleanup {
+        Cleanup::Scissors => format!("{ABOVE_IS_KEPT}{WHY}{EMPTY_ABORTS}"),
+        _ => format!("{WHY}{COMMENTS_ARE_DROPPED}"),
+    }
+}
+
 /// The message as the editor leaves it, or the editor that failed.
 fn edited(repo: &Repository, msg: &str) -> CliResult<Result<String, String>> {
     let path = repo.git_dir().join(FILE);
     fs::write(&path, msg)?;
-    let mut names = ["ARKS_EDITOR", "GIT_EDITOR", "EDITOR"].iter();
-    let editor = names.find_map(|name| std::env::var(name).ok().filter(|s| !s.is_empty()));
+    let config = arks_config::ConfigSet::load(Some(repo.git_dir()));
+    let own = std::env::var("ARKS_EDITOR").ok().filter(|s| !s.is_empty());
+    let editor = own.or_else(|| super::bridge::proc::named_editor(&config));
     if let Some(editor) = editor {
         let status = shell_command()
             .arg("-c")

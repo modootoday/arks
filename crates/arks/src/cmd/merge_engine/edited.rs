@@ -45,7 +45,8 @@ pub(super) fn refuse_edited(
         if e.stage() == 0
             && changed.contains(&e.path)
             && !stays(e)
-            && touched(repo, work, e, files)?
+            && (crate::cmd::marked::is_assumed_and_touched(repo, work, e)
+                || touched(repo, work, e, files)?)
         {
             list.push_str(&format!("\t{}\n", e.path));
         }
@@ -77,6 +78,14 @@ pub(crate) fn stays(work: &Path, path: &str, sides: [&HashMap<String, TreeFile>;
         return true;
     }
     theirs.is_none() && ours.is_some_and(|ours| ours.mode != 0o160000) && ours != base
+}
+
+/// Do both sides change the file, each in its own way? `sides` are as for [`stays`]. The merge of
+/// the lines can still give our version, which leaves an edit alone: only [`refuse_edited`] knows.
+pub(crate) fn is_merged_by_lines(path: &str, sides: [&HashMap<String, TreeFile>; 3]) -> bool {
+    let [base, ours, theirs] = sides.map(|side| side.get(path));
+    let is_file = |side: Option<&TreeFile>| side.is_some_and(|f| f.mode & 0o170000 == 0o100000);
+    [base, ours, theirs].into_iter().all(is_file) && base != ours && base != theirs
 }
 
 /// As `edited`, but a file that is unchanged by its record is not read.

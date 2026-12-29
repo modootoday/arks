@@ -11,10 +11,10 @@
 //! `--build-fake-ancestor` follow git-apply(1).
 //!
 //! Partial: binary patches are refused; `-C<n>`, `--ignore-space-change`,
-//! `--ignore-whitespace`, `--unidiff-zero`, `--inaccurate-eof`
+//! `--ignore-whitespace`, `--inaccurate-eof`
 //! and `--allow-overlap` are accepted but hunks still need exact context.
 
-use super::apply_counts::{Reading, checked};
+use super::apply_counts::{Checked, Reading, checked};
 use super::apply_whitespace::{Action, Whitespace};
 use super::attr::Attributes;
 use super::plumbing::quote_as_set;
@@ -24,7 +24,7 @@ use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
 use arks_index::sort_entries;
 use arks_object::{FilePatch, HunkLine, NameRules, ObjectKind, RawObject};
-use arks_object::{apply_hunks, parse_unified_diff_as};
+use arks_object::{parse_unified_diff_as, rejected_text};
 use arks_store::ObjectStore;
 use std::fs;
 use std::path::Path;
@@ -42,6 +42,7 @@ struct Opts {
     index: bool,
     cached: bool,
     recount: bool,
+    unidiff_zero: bool,
     apply: bool,
     no_add: bool,
     intent_to_add: bool,
@@ -56,6 +57,7 @@ struct Opts {
     /// `--include` / `--exclude` rules in order: (glob, include).
     rules: Vec<(String, bool)>,
     whitespace: Action,
+    ignores_blanks: bool,
     fake_ancestor: Option<String>,
     files: Vec<String>,
 }
@@ -84,6 +86,7 @@ fn parse_opts(args: &[String], whitespace: Action) -> CliResult<Opts> {
         index: p.on("index"),
         cached: p.on("cached"),
         recount: p.on("recount"),
+        unidiff_zero: p.on("unidiff-zero"),
         apply: p.on("apply"),
         no_add: p.on("no-add"),
         intent_to_add: p.on("intent-to-add"),
@@ -97,6 +100,7 @@ fn parse_opts(args: &[String], whitespace: Action) -> CliResult<Opts> {
         directory: p.value("directory"),
         rules: Vec::new(),
         whitespace,
+        ignores_blanks: p.on("ignore-whitespace") || p.on("ignore-space-change"),
         fake_ancestor: p.value("build-fake-ancestor"),
         files: p.args(),
     };
@@ -220,19 +224,29 @@ fn read_patches(o: &Opts) -> CliResult<(Vec<FilePatch>, Vec<usize>)> {
                 fs::read(f).map_err(|e| CliError::fatal(format!("can't open patch '{f}': {e}")))?;
             (patch, f.as_str())
         };
-        let text = checked(&patch, name)?;
+        let Checked { text, headers } = checked(&patch, name)?;
         // Text without a patch is no error of its own.
         let is_empty = text.iter().all(u8::is_ascii_whitespace);
-        let read = match parse_unified_diff_as(&text, &names) {
+        let mut read = match parse_unified_diff_as(&text, &names) {
             _ if is_empty => Vec::new(),
             Ok(read) => read,
             Err(e) => return Err(CliError::fatal(e.to_string())),
         };
+        for patch in &mut read {
+            patch.unidiff_zero = o.unidiff_zero;
+        }
+        if o.recount {
+            // The headers as they stood there, for a `.rej` file.
+            let hunks = read.iter_mut().flat_map(|patch| &mut patch.hunks);
+            for (hunk, header) in hunks.zip(headers) {
+                let end = hunk.text.iter().position(|b| *b == b'\n');
+                hunk.text.splice(..end.map_or(0, |end| end + 1), header);
+            }
+        }
         if read.is_empty() && !o.allow_empty {
             let error = "error: No valid patches in input (allow with \"--allow-empty\")";
             return Err(CliError::Exit(128, error.into()));
         }
-        let mut read = read;
         if o.reverse {
             // A file may be changed twice.
             read = read.iter().rev().map(FilePatch::reversed).collect();
@@ -405,6 +419,55 @@ fn refuse_start_directory<'a>(
     Ok(())
 }
 
+/// A file that `--index` finds in the index and not in the work tree is checked out before the
+/// patch is looked at. It stays there with `--check` and after a refusal too (measured with git
+/// 2.43.0 and 2.56.1).
+fn restore_missing(
+    repo: &arks_repo::Repository,
+    work: Option<&Path>,
+    path: &str,
+    entry: Option<(arks_oid::Oid, u32)>,
+) -> CliResult<()> {
+    let (Some(work), Some((oid, mode))) = (work, entry) else {
+        return Ok(());
+    };
+    let is_missing = fs::symlink_metadata(work.join(path))
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    if mode == 0o160000 || !is_missing {
+        return Ok(());
+    }
+    let file = crate::cmd::switch_tree::TreeFile { oid, mode };
+    crate::cmd::replay_undo::write_file(repo, work, path, &file)
+}
+
+/// `--reject`: say which hunks applied, and write the others to `<path>.rej`.
+fn write_rejects(
+    rejects: &[Reject],
+    work: Option<&Path>,
+    quoted: impl Fn(&str) -> String,
+) -> CliResult<()> {
+    for (path, bad, total, hunks) in rejects {
+        eprintln!(
+            "Applying patch {} with {} reject{}...",
+            quoted(path),
+            bad.len(),
+            if bad.len() == 1 { "" } else { "s" }
+        );
+        for k in 1..=*total {
+            if bad.contains(&k) {
+                eprintln!("Rejected hunk #{k}.");
+            } else {
+                eprintln!("Hunk #{k} applied cleanly.");
+            }
+        }
+        if let Some(w) = work {
+            let rej = rejected_text(path, hunks);
+            fs::write(w.join(format!("{path}.rej")), rej)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn cmd_apply(args: &[String]) -> CliResult<()> {
     let config = arks_config::ConfigSet::load_discovered(&std::env::current_dir()?);
     let core_rules = WhitespaceRules::from_config(&config)?;
@@ -414,11 +477,12 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
     let quote_high = arks_config::ConfigSet::load(common.as_deref()).get_bool("core.quotePath");
     let quote_high = quote_high.unwrap_or(true);
     let quoted = |name: &str| quote_as_set(name, quote_high);
-    let mut rules = whitespace_rules(&patches, core_rules)?;
-    let mut whitespace = Whitespace::new(o.whitespace);
-    for (p, rules) in patches.iter_mut().zip(&mut rules) {
-        whitespace.check_lines(p, rules);
-    }
+    let rules = whitespace_rules(&patches, core_rules)?;
+    let mut whitespace = Whitespace::new(o.whitespace, o.ignores_blanks);
+    let rules = patches.iter().zip(rules);
+    let rules: Vec<_> = rules
+        .map(|(p, rules)| whitespace.check_lines(p, rules, o.reverse))
+        .collect();
     if o.no_add {
         // `--no-add`: apply only the deletions.
         for p in &mut patches {
@@ -507,6 +571,9 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
         };
         let current = match &p.old_path {
             Some(op) => {
+                if o.index && use_work && patched.start(op, renames) == Start::Untouched {
+                    restore_missing(&repo, work.as_deref(), op, idx_blob(&index, op))?;
+                }
                 let cur = read_current(op)?;
                 if cur.is_none() {
                     let what = if use_work {
@@ -567,9 +634,10 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
                 continue;
             }
         }
-        match apply_hunks(&current, p) {
-            Ok(new) => {
-                let new = whitespace.check_end(&current, p, new, rules);
+        let applied = whitespace.apply(&current, p, rules);
+        match applied.rejected.first().map(|bad| p.hunks[*bad].old_start) {
+            None => {
+                let new = whitespace.check_end(&current, p, applied, rules);
                 let mode = p
                     .new_mode
                     .or_else(|| {
@@ -596,29 +664,23 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
                     }
                 }
             }
-            Err(line) => {
+            Some(line) => {
                 let op = p.old_path.as_deref().unwrap_or(&path).to_string();
+                if o.reject && p.new_path.is_none() {
+                    errors.push(format!(
+                        "error: patch failed: {op}:{line}\nerror: removal patch leaves file contents\nerror: {op}: patch does not apply"
+                    ));
+                    continue;
+                }
                 if o.reject {
                     // Apply what applies; keep the rest for `<path>.rej`.
-                    let mut content = current.clone();
-                    let mut bad = Vec::new();
-                    let mut bad_hunks = Vec::new();
-                    for (k, h) in p.hunks.iter().enumerate() {
-                        let single = FilePatch {
-                            hunks: vec![h.clone()],
-                            ..p.clone()
-                        };
-                        match apply_hunks(&content, &single) {
-                            Ok(n) => content = n,
-                            Err(_) => {
-                                bad.push(k + 1);
-                                bad_hunks.push(h.clone());
-                            }
-                        }
-                    }
+                    let (content, bad) = (applied.content, applied.rejected);
+                    let bad_hunks = bad.iter().map(|k| p.hunks[*k].clone()).collect();
+                    let bad = bad.iter().map(|k| k + 1).collect();
                     eprintln!("error: patch failed: {op}:{line}");
                     let np = p.new_path.clone().unwrap_or(op.clone());
-                    let mode = idx_blob(&index, &op).map(|(_, m)| m).unwrap_or(0o100644);
+                    let old_mode = idx_blob(&index, &op).map(|(_, m)| m);
+                    let mode = p.new_mode.or(old_mode).unwrap_or(0o100644);
                     patched.make(&np, content, mode);
                     rejects.push((np, bad, p.hunks.len(), bad_hunks));
                     continue;
@@ -626,7 +688,9 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
                 if o.three_way {
                     // Fall back to a three-way merge with the pre-image blob.
                     let base = pre_image(&repo, p);
-                    let theirs = base.as_ref().and_then(|b| apply_hunks(b, p).ok());
+                    let theirs = base.as_ref().map(|b| whitespace.apply(b, p, rules));
+                    let theirs = theirs.filter(|made| made.rejected.is_empty());
+                    let theirs = theirs.map(|made| made.content);
                     if let (Some(base), Some(theirs)) = (base, theirs) {
                         three_way_msgs.push(format!(
                             "error: patch failed: {op}:{line}\nFalling back to three-way merge..."
@@ -783,7 +847,9 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
     if o.intent_to_add && !use_index && use_work {
         add_intents(&patches, &mut index, &repo, work.as_deref())?;
     }
-    if use_index || !conflicts.is_empty() || o.intent_to_add {
+    // With a rejected hunk git leaves the index as it was.
+    let writes_index = use_index || !conflicts.is_empty() || o.intent_to_add;
+    if writes_index && rejects.is_empty() {
         sort_entries(&mut index.entries);
         write_index(&repo, &index)?;
     }
@@ -793,43 +859,7 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
         }
     }
     if !rejects.is_empty() {
-        for (path, bad, total, hunks) in &rejects {
-            eprintln!(
-                "Applying patch {} with {} reject{}...",
-                quoted(path),
-                bad.len(),
-                if bad.len() == 1 { "" } else { "s" }
-            );
-            for k in 1..=*total {
-                if bad.contains(&k) {
-                    eprintln!("Rejected hunk #{k}.");
-                } else {
-                    eprintln!("Hunk #{k} applied cleanly.");
-                }
-            }
-            if let Some(w) = &work {
-                let mut rej = format!("diff a/{path} b/{path}\t(rejected hunks)\n");
-                for h in hunks {
-                    rej.push_str(&format!(
-                        "@@ -{},{} +{},{} @@\n",
-                        h.old_start, h.old_count, h.new_start, h.new_count
-                    ));
-                    for l in &h.lines {
-                        let (c, b) = match l {
-                            HunkLine::Context(b) => (' ', b),
-                            HunkLine::Del(b) => ('-', b),
-                            HunkLine::Add(b) => ('+', b),
-                        };
-                        rej.push(c);
-                        rej.push_str(&String::from_utf8_lossy(b));
-                        if !b.ends_with(b"\n") {
-                            rej.push('\n');
-                        }
-                    }
-                }
-                fs::write(w.join(format!("{path}.rej")), rej)?;
-            }
-        }
+        write_rejects(&rejects, work.as_deref(), quoted)?;
         return Err(CliError::silent(1));
     }
     if !conflicts.is_empty() {

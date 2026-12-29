@@ -7,9 +7,33 @@
 //! Cite: <https://git-scm.com/docs/gitglossary#Documentation/gitglossary.txt-pathspec>
 
 use super::add::pathspec_rel;
+use super::add_outside::Named;
 use crate::error::{CliError, CliResult};
 use arks_index::IndexEntry;
 use std::path::Path;
+
+/// What the pathspecs of an `add` select.
+pub(super) struct Resolved {
+    /// The absolute literal paths, possibly none, when exclusions remove everything.
+    pub paths: Vec<String>,
+    /// For each pathspec that is no exclusion: its place among them, and the paths from the top
+    /// of the work tree.
+    by_spec: Vec<(usize, Vec<String>)>,
+}
+
+impl Resolved {
+    pub(super) fn named<'a>(&'a self, specs: &'a [&String]) -> Vec<Named<'a>> {
+        let named = |(at, paths): &'a (usize, Vec<String>)| -> Named<'a> {
+            let within = |path: &str, one: &String| {
+                let rest = path.strip_prefix(one.as_str());
+                rest.is_some_and(|rest| one.is_empty() || rest.is_empty() || rest.starts_with('/'))
+            };
+            let selects = move |path: &str| paths.iter().any(|one| within(path, one));
+            (specs[*at].as_str(), Box::new(selects))
+        };
+        self.by_spec.iter().map(named).collect()
+    }
+}
 
 struct Spec<'a> {
     orig: &'a str,
@@ -117,15 +141,14 @@ fn selects(spec: &Spec<'_>, pattern: &str, path: &str) -> bool {
 }
 
 /// Resolve globs and magic in `specs`. `None`: nothing to resolve, use the
-/// pathspecs as given. `Some(paths)`: the absolute literal paths selected
-/// (possibly none, when exclusions remove everything).
+/// pathspecs as given.
 pub(super) fn resolve(
     work: &Path,
     entries: &[IndexEntry],
     specs: &[&String],
     honour_ignore: bool,
     ignore_missing: bool,
-) -> CliResult<Option<Vec<String>>> {
+) -> CliResult<Option<Resolved>> {
     let parsed = specs
         .iter()
         .map(|s| parse(s))
@@ -179,18 +202,17 @@ pub(super) fn resolve(
             .zip(&patterns)
             .any(|(s, pat)| s.exclude && selects(s, pat, path))
     };
-    let absolute = |rel: &str| work.join(rel).to_string_lossy().into_owned();
+    let absolute = |rel: &String| match rel.as_str() {
+        "" => work.to_string_lossy().into_owned(),
+        rel => work.join(rel).to_string_lossy().into_owned(),
+    };
 
     let mut out: Vec<String> = Vec::new();
-    let mut any_positive = false;
+    let mut by_spec = Vec::new();
     let select = |s: &Spec<'_>, pat: &str, out: &mut Vec<String>| -> CliResult<()> {
         // Without exclusions a literal pathspec keeps its directory meaning.
         if !any_exclude && (s.literal || !has_glob_chars(pat)) {
-            out.push(if pat.is_empty() {
-                work.to_string_lossy().into_owned()
-            } else {
-                absolute(pat)
-            });
+            out.push(pat.to_string());
             return Ok(());
         }
         let mut matched = false;
@@ -198,7 +220,7 @@ pub(super) fn resolve(
             if selects(s, pat, c) {
                 matched = true;
                 if !excluded(c) {
-                    out.push(absolute(c));
+                    out.push(c.clone());
                 }
             }
         }
@@ -210,13 +232,15 @@ pub(super) fn resolve(
         }
         Ok(())
     };
-    for (s, pat) in parsed.iter().zip(&patterns) {
+    for (at, (s, pat)) in parsed.iter().zip(&patterns).enumerate() {
         if !s.exclude {
-            any_positive = true;
-            select(s, pat, &mut out)?;
+            let mut selected = Vec::new();
+            select(s, pat, &mut selected)?;
+            out.extend(selected.iter().map(absolute));
+            by_spec.push((at, selected));
         }
     }
-    if !any_positive {
+    if by_spec.is_empty() {
         // Only exclusions: they apply to the current directory.
         let here = pathspec_rel(work, ".")?;
         let implicit = Spec {
@@ -236,7 +260,8 @@ pub(super) fn resolve(
     }
     out.sort();
     out.dedup();
-    Ok(Some(out))
+    let paths = out;
+    Ok(Some(Resolved { paths, by_spec }))
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@ id: sot:root/arks-repository-layout-and-history-preservation
 title: arks Canonical Repository Layout, .arks/.github Symmetry & Portable History Preservation
 status: active
 created: 2026-11-30T09:30:00Z
-updated: 2026-11-30T11:15:00Z
+updated: 2026-12-23T00:30:00Z
 tags: [sot, layout, git-compat, zero-coercion, kinetic, notes, history, github-symmetry, config, v2, verified]
 verify: manual
 rel:
@@ -57,7 +57,7 @@ Version **0.1.0** (SoT document revision — **not** a Cargo or product release 
 | Shared (`$GIT_COMMON_DIR`) | `arks/sync/` | Portable history sync cache/watermarks | New canonical path |
 | Shared (`$GIT_COMMON_DIR`) | `arks/state/bundle-uris` | Server bundle URI list | Read-fallback from GA `v1.x` `arks-bundle-uris` |
 | Shared (`$GIT_COMMON_DIR`) | `arks/state/hooks-swap` | Hook swap state for `arks lock` | Read-fallback from GA `v1.x` `hooks/.arks-hooks-swap` |
-| Worktree (`$GIT_DIR`) | `arks/state/bisect/` | Worktree-local bisect metadata | Read-fallback from GA `v1.x` `arks-bisect/` |
+| Worktree (`$GIT_DIR`) | `BISECT_*`, `refs/bisect/*` | Bisect state, in the files that git-bisect(1) keeps, so that Git and arks go on with the same bisect | `bisect reset` ends a bisect that an earlier arks left in `arks-bisect/` or `arks/state/bisect/` |
 | Worktree (`$GIT_DIR`) | `arks/state/fsm-transition` | Worktree-local FSM marker | Read-fallback from GA `v1.x` `.arks-fsm-transition` |
 | Worktree (`$GIT_DIR`) | `rebase-apply/arks-opts` | `git am` option state | Preserved in Git's `rebase-apply/` lifecycle |
 | Multi-repo root | `<root>/.arks-server/auth/` | Multi-repo shared auth & global `authorized_keys` | Read-fallback from GA `v1.x` `<root>/.arks-global-auth/` |

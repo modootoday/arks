@@ -2,6 +2,7 @@
 //! stop.
 
 use super::Kind;
+use super::squash::melds;
 use crate::error::CliResult;
 use arks_object::Commit;
 use arks_oid::Oid;
@@ -110,6 +111,42 @@ pub(super) fn stopped_name(dir: &Path) -> &'static str {
 
 pub(super) fn read_oid(path: &Path) -> Option<Oid> {
     Oid::from_hex(fs::read_to_string(path).ok()?.trim()).ok()
+}
+
+/// The commit whose step stopped, for `--continue`. When a commit was already made at an `edit`
+/// or a `reword`, Git records that commit in `amend` and the step in `stopped-sha`: nothing is
+/// left to commit, what is staged goes into HEAD.
+pub(super) fn stopped_step(dir: &Path) -> Option<Oid> {
+    let is_made = dir.join("amend").exists() && !last_done(dir).is_some_and(|l| melds(&l));
+    read_oid(&dir.join(stopped_name(dir))).filter(|_| !is_made)
+}
+
+/// The step that stopped. Git writes no `kind`, but the line in `done`, and in `current-fixups`
+/// the run of squashes.
+pub(super) fn stopped_kind(dir: &Path) -> Kind {
+    // The messages of the steps before this one are in files that only Git reads.
+    if read_lines(&dir.join("current-fixups")).len() == 1 {
+        let line = last_done(dir).unwrap_or_default();
+        let mut words = line.split_whitespace();
+        return match (words.next().unwrap_or(""), words.next()) {
+            ("squash" | "s", _) => Kind::Squash,
+            ("fixup" | "f", Some("-C")) => Kind::FixupUseMsg,
+            ("fixup" | "f", Some("-c")) => Kind::FixupReword,
+            ("fixup" | "f", _) => Kind::Fixup,
+            _ => Kind::Pick,
+        };
+    }
+    match fs::read_to_string(dir.join("kind")).ok().as_deref() {
+        Some("squash") => Kind::Squash,
+        Some("fixup") => Kind::Fixup,
+        Some("fixup-C") => Kind::FixupUseMsg,
+        Some("fixup-c") => Kind::FixupReword,
+        _ => Kind::Pick,
+    }
+}
+
+fn last_done(dir: &Path) -> Option<String> {
+    read_lines(&dir.join("done")).pop()
 }
 
 pub(super) fn forget_stop(dir: &Path) {

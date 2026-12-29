@@ -264,7 +264,8 @@ pub(crate) fn merge_one_file(repo: &mut Repository, a: &[String]) -> CliResult<u
             mode: mode(bm),
             oid: parse(theirs)?,
         };
-        checkout_side(repo, &work, path, &side)?;
+        let line_ends = crate::cmd::attr::EolConfig::load(repo.common_dir());
+        checkout_side(repo, &work, &line_ends, path, &side)?;
         set_index_path(repo, path, Some(side))?;
         return Ok(0);
     }
@@ -288,7 +289,8 @@ pub(crate) fn merge_one_file(repo: &mut Repository, a: &[String]) -> CliResult<u
             mode: mode(am),
             oid: parse(ours)?,
         };
-        checkout_side(repo, &work, path, &side)?;
+        let line_ends = crate::cmd::attr::EolConfig::load(repo.common_dir());
+        checkout_side(repo, &work, &line_ends, path, &side)?;
         set_index_path(repo, path, Some(side))?;
         return Ok(0);
     }
@@ -412,10 +414,11 @@ pub(crate) fn entry_for(path: &str, s: &Side, stage: u16) -> IndexEntry {
     }
 }
 
-/// Write `side`'s blob to the work tree at `path`.
+/// Write `side`'s blob to the work tree at `path`, a text with the line ends of a checkout.
 pub(crate) fn checkout_side(
     repo: &Repository,
     work: &Path,
+    line_ends: &crate::cmd::attr::EolConfig,
     path: &str,
     side: &Side,
 ) -> CliResult<()> {
@@ -434,7 +437,7 @@ pub(crate) fn checkout_side(
     if side.mode == 0o120000 {
         return crate::cmd::entry_mode::write_link(repo, &abs, &payload);
     }
-    fs::write(&abs, payload)?;
+    line_ends.write_file(repo, work, path, &payload)?;
     set_exec(&abs, side.mode)
 }
 
@@ -484,7 +487,8 @@ pub(crate) fn tree_sides(repo: &Repository, tree: &Oid) -> CliResult<BTreeMap<St
 /// the work tree (git-read-tree -m -u --aggressive): a path both sides agree
 /// on, or that only one side changed, is taken; the rest stay as stages
 /// 1/2/3 for a file-level merge. `ours` must be the checked-out tree; the
-/// work tree is refused when a path this merge rewrites is not up to date.
+/// work tree is refused when a path that this merge or the file-level one
+/// rewrites is not up to date. A deleted file is no obstacle to the latter.
 pub(crate) fn trivial_merge(
     repo: &mut Repository,
     base: &Oid,
@@ -504,6 +508,7 @@ pub(crate) fn trivial_merge(
     let mut entries: Vec<IndexEntry> = Vec::new();
     let mut unmerged = Vec::new();
     let mut writes: Vec<(String, Option<Side>)> = Vec::new();
+    let mut rewritten: Vec<&String> = Vec::new();
     for k in keys {
         let (bs, os, ts) = (b.get(k), o.get(k), t.get(k));
         let taken = if os == ts {
@@ -519,6 +524,7 @@ pub(crate) fn trivial_merge(
             Some(side) => {
                 if side != os {
                     writes.push((k.clone(), side.copied()));
+                    rewritten.push(k);
                 }
                 if let Some(s) = side {
                     let kept = index
@@ -530,6 +536,10 @@ pub(crate) fn trivial_merge(
                 }
             }
             None => {
+                if os.is_some_and(|s| s.mode != 0o160000) && work.join(k).symlink_metadata().is_ok()
+                {
+                    rewritten.push(k);
+                }
                 let stages = [bs.copied(), os.copied(), ts.copied()];
                 for (i, s) in stages.iter().enumerate() {
                     if let Some(s) = s {
@@ -544,7 +554,7 @@ pub(crate) fn trivial_merge(
         }
     }
     let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
-    for (path, _) in &writes {
+    for path in rewritten {
         if !worktree_matches_index(repo, &work, &eol_cfg, &index.entries, records, path) {
             return Err(CliError::Exit(
                 2,
@@ -556,7 +566,7 @@ pub(crate) fn trivial_merge(
     for (path, side) in &writes {
         match side {
             Some(s) => {
-                checkout_side(repo, &work, path, s)?;
+                checkout_side(repo, &work, &eol_cfg, path, s)?;
                 written.push(entry_of_written(&work, path, s.oid, s.mode)?);
             }
             None => {

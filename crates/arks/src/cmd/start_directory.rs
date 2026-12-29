@@ -2,7 +2,7 @@
 //!
 //! git keeps it: a command that would leave it empty lets it stand, and a command that has to
 //! put a file in its place is refused before anything is changed. Measured with git 2.43.0 and
-//! 2.56.1. `pull` and the `stash` that saves do not keep it.
+//! 2.56.1. The `stash` that saves does not keep it, and `pull` only on a branch without a commit.
 //! Primary: <https://git-scm.com/docs/git-switch>, release notes of git 2.35.0.
 
 use crate::error::{CliError, CliResult};
@@ -12,16 +12,18 @@ use arks_repo::Repository;
 use std::fs;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 static START: OnceLock<Option<PathBuf>> = OnceLock::new();
+static GIVEN_UP: AtomicBool = AtomicBool::new(false);
 
 /// Note the directory before the command can leave it or take it away.
 pub(crate) fn remember(command: &str, args: &[String]) {
     START.get_or_init(|| {
+        GIVEN_UP.store(command == "pull", Ordering::Relaxed);
         let first = args.first().map_or("push", String::as_str);
         let saves = matches!(first, "push" | "save") || first.starts_with('-');
         match command {
-            "pull" => None,
             "stash" if saves => None,
             _ => here(),
         }
@@ -33,7 +35,18 @@ fn here() -> Option<PathBuf> {
 }
 
 fn start() -> Option<&'static Path> {
-    START.get_or_init(here).as_deref()
+    let start = START.get_or_init(here).as_deref();
+    start.filter(|_| !GIVEN_UP.load(Ordering::Relaxed))
+}
+
+/// `merge` on a branch without a commit does not keep the start directory.
+pub(crate) fn give_up() {
+    GIVEN_UP.store(true, Ordering::Relaxed);
+}
+
+/// `pull` on a branch without a commit keeps it.
+pub(crate) fn keep() {
+    GIVEN_UP.store(false, Ordering::Relaxed);
 }
 
 /// Work from the top of the work tree, as git does: what the command brings may not have the
@@ -110,10 +123,13 @@ pub(crate) fn refuse_a_target(repo: &Repository, work: &Path, target: &Oid) -> C
     if staged == files.get(&place).is_some_and(|file| is_file(file.mode)) {
         return Ok(());
     }
-    Err(CliError::Exit(
-        128,
-        format!("error: Refusing to remove '{place}' since it is the current working directory."),
-    ))
+    Err(refusal(&place))
+}
+
+pub(crate) fn refusal(place: &str) -> CliError {
+    let text =
+        format!("error: Refusing to remove '{place}' since it is the current working directory.");
+    CliError::Exit(128, text)
 }
 
 /// The same for `reset`, which ends with a line of its own.

@@ -500,7 +500,10 @@ fn list_branches(repo: &Repository, o: &ListOpts) -> CliResult<()> {
     let mut rows: Vec<BranchRow> = Vec::new();
     if let (RefTarget::Direct(h), false) = (&head, o.remotes) {
         rows.push((
-            format!("(HEAD detached at {})", abbrev_hex(repo, h, 7)),
+            match crate::cmd::bisect::shown_start(repo) {
+                Some(start) => format!("(no branch, bisect started on {start})"),
+                None => format!("(HEAD detached at {})", abbrev_hex(repo, h, 7)),
+            },
             *h,
             true,
             None,

@@ -10,7 +10,7 @@ use super::apply::Stop;
 use super::{put, stash_repo_flags, worktree_differs};
 use crate::cmd::attr::EolConfig;
 use crate::cmd::core::INTENT_TO_ADD;
-use crate::cmd::diffcore::{Content, DiffDriver, xdiff};
+use crate::cmd::diffcore::{Content, xdiff};
 use crate::cmd::written_file::entry_of_file;
 use crate::error::CliResult;
 use arks_index::{Index, IndexEntry};
@@ -219,11 +219,7 @@ fn does_not_fit(path: &str, line: usize) -> String {
 }
 
 fn is_binary(repo: &Repository, path: &str, old: &[u8], new: &[u8]) -> bool {
-    match Content::new(repo).diff_driver(path) {
-        DiffDriver::Binary => true,
-        DiffDriver::Text => false,
-        _ => xdiff::is_binary(old) || xdiff::is_binary(new),
-    }
+    Content::new(repo).is_binary(path, &[old, new])
 }
 
 /// The line difference as a patch with three lines of context.
@@ -263,10 +259,12 @@ fn patch(path: &str, old: &[u8], new: &[u8]) -> FilePatch {
                 new_start: h.b0 + usize::from(h.b_len > 0),
                 new_count: h.b_len,
                 lines,
+                text: Vec::new(),
             }
         })
         .collect();
     FilePatch {
+        unidiff_zero: false,
         old_path: Some(path.to_string()),
         new_path: Some(path.to_string()),
         new_mode: None,

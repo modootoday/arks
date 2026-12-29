@@ -176,12 +176,12 @@ fn commit_tree(repo: &Repository, oid: &Oid) -> CliResult<Oid> {
 }
 
 /// Resolve a branch argument to a commit, or fail like git's
-/// "not something we can merge" (exit 1).
-fn merge_commit(repo: &Repository, name: &str) -> CliResult<Oid> {
+/// "not something we can merge" (exit 1); `command` is the one that was asked.
+pub(crate) fn commit_to_merge(repo: &Repository, name: &str, command: &str) -> CliResult<Oid> {
     let fail = |extra: String| {
         CliError::Exit(
             1,
-            format!("{extra}merge-tree: {name} - not something we can merge"),
+            format!("{extra}{command}: {name} - not something we can merge"),
         )
     };
     let oid = resolve_rev(repo, name).map_err(|_| fail(String::new()))?;
@@ -305,8 +305,8 @@ fn write_tree_merge(
     stdin_mode: bool,
     out: &mut Vec<u8>,
 ) -> CliResult<bool> {
-    let ours_c = merge_commit(repo, b1)?;
-    let theirs_c = merge_commit(repo, b2)?;
+    let ours_c = commit_to_merge(repo, b1, "merge-tree")?;
+    let theirs_c = commit_to_merge(repo, b2, "merge-tree")?;
     let base_tree = match merge_base {
         Some(name) => {
             let c = lookup_commit(repo, name)?;

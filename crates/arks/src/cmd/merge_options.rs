@@ -165,12 +165,6 @@ pub(crate) fn upstreams(repo: &Repository, config: &ConfigSet) -> CliResult<Vec<
     merges.into_iter().map(kept_as).collect()
 }
 
-/// The error for a name that leads to no commit.
-pub(crate) fn not_mergeable(name: &str) -> CliError {
-    let error = format!("merge: {name} - not something we can merge");
-    CliError::Exit(1, error)
-}
-
 /// What the message of a merge calls `name`.
 pub(crate) fn label(repo: &Repository, name: &str) -> String {
     let is = |full: &str| repo.refs().resolve(full).is_ok();

@@ -4,8 +4,9 @@
 
 use crate::cmd::commit::tree_map;
 use crate::cmd::core::{cmd_add, pathspec_rel};
+use crate::cmd::marked;
 use crate::error::{CliError, CliResult};
-use crate::util::{open_repo, read_index, read_index_raw, work_tree};
+use crate::util::{open_repo, read_index, read_index_raw, work_tree, write_index};
 use std::fs;
 
 /// Take the named paths from the work tree, tracked files only: what the index
@@ -19,13 +20,19 @@ pub(super) fn stage_named_paths(pathspecs: &[String], include: bool) -> CliResul
         let merged = index.entries.iter().filter(|e| e.stage() == 0);
         merged.map(|e| e.path.as_str())
     };
+    let left = marked::not_taken(&repo, &work, &index.entries);
+    let has_file = |p: &str| left.contains(p) && work.join(p).symlink_metadata().is_ok();
     let literal = |p: &str| format!(":(top,literal){p}");
-    let mut update = vec!["-u".to_string(), "--".to_string()];
+    let mut update = vec!["-u".to_string(), "--sparse".into(), "--".into()];
     let mut specs = Vec::with_capacity(pathspecs.len());
     for spec in pathspecs {
         let rel = pathspec_rel(&work, spec)?;
         let one = [rel.clone()];
-        if tracked().any(|p| path_in_specs(p, &one)) {
+        let named: Vec<&str> = tracked().filter(|p| path_in_specs(p, &one)).collect();
+        let mut taken = named.iter().filter(|p| !left.contains(**p)).peekable();
+        if named.iter().any(|p| has_file(p)) {
+            update.extend(taken.map(|p| literal(p)));
+        } else if taken.peek().is_some() {
             update.push(spec.clone());
         }
         specs.push(rel);
@@ -60,7 +67,7 @@ pub(super) fn stage_named_paths(pathspecs: &[String], include: bool) -> CliResul
     if !include {
         other.extend(tree_map(&repo, repo.head_oid().ok().as_ref())?.into_keys());
     }
-    let mut add = vec!["-f".to_string(), "--".to_string()];
+    let mut add = vec!["-f".to_string(), "--sparse".into(), "--".into()];
     add.extend(
         other
             .iter()
@@ -69,7 +76,7 @@ pub(super) fn stage_named_paths(pathspecs: &[String], include: bool) -> CliResul
             .map(|p| literal(p)),
     );
     for args in [update, add] {
-        if args.len() > 2 {
+        if args.len() > 3 {
             cmd_add(&args)?;
         }
     }
@@ -82,7 +89,7 @@ pub(super) fn stage_named_paths(pathspecs: &[String], include: bool) -> CliResul
     if index.entries.iter().any(gone) {
         let mut index = read_index_raw(&repo)?;
         index.entries.retain(|e| !gone(e));
-        crate::util::write_index(&repo, &index)?;
+        write_index(&repo, &index)?;
     }
     Ok(())
 }
@@ -129,6 +136,32 @@ pub(super) fn check_pathspecs_known(specs: &[String]) -> CliResult<()> {
                 format!("error: pathspec '{s}' did not match any file(s) known to git"),
             ));
         }
+    }
+    Ok(())
+}
+
+/// Without `--include`, paths named to `commit` are taken from the work tree even when they have
+/// the assume-unchanged bit, and lose it.
+pub(super) fn clear_assume_unchanged(pathspecs: &[String]) -> CliResult<()> {
+    let repo = open_repo()?;
+    let _lock = crate::index_lock::hold(&repo)?;
+    let mut index = read_index_raw(&repo)?;
+    if !index.entries.iter().any(|e| e.is_assume_unchanged()) {
+        return Ok(());
+    }
+    let work = work_tree(&repo)?;
+    let specs = pathspecs.iter().map(|p| pathspec_rel(&work, p));
+    let specs = specs.collect::<CliResult<Vec<_>>>()?;
+    let named = |e: &&mut arks_index::IndexEntry| {
+        e.is_assume_unchanged() && crate::cmd::log_format::path_in_specs(&e.path, &specs)
+    };
+    let mut changed = false;
+    for e in index.entries.iter_mut().filter(named) {
+        e.flags &= !arks_index::CE_VALID;
+        changed = true;
+    }
+    if changed {
+        write_index(&repo, &index)?;
     }
     Ok(())
 }

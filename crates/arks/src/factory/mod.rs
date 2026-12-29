@@ -8,7 +8,7 @@ mod config_check;
 pub mod core;
 pub mod effects;
 mod exit_code;
-mod git_dispatch;
+pub(crate) mod git_dispatch;
 pub mod global_opts;
 pub mod help_render;
 pub mod layers;

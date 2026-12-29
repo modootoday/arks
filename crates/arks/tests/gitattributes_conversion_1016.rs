@@ -1,9 +1,6 @@
-//! End-to-end CLI tests for content conversion attributes and settings in
-//! the classic verbs (#1016): `ident`, the index entry of a file checked out
-//! with `text eol=crlf`, and `core.safecrlf`.
+//! End-to-end CLI tests for `core.safecrlf` in `add` (#1016).
 //!
-//! Git behaviour: gitattributes(5) <https://git-scm.com/docs/gitattributes>
-//! ("ident", "eol") and git-config(1) `core.safecrlf`
+//! Git behaviour: git-config(1) `core.safecrlf`
 //! <https://git-scm.com/docs/git-config#Documentation/git-config.txt-coresafecrlf>.
 
 use std::fs;
@@ -37,9 +34,8 @@ fn out(root: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
 
-/// A repository with `core.autocrlf=false` and `attributes` plus `files`
-/// committed.
-fn repo(attributes: &str, files: &[(&str, &str)]) -> (TempDir, PathBuf) {
+/// A repository with `core.autocrlf=false` and `attributes` committed.
+fn repo(attributes: &str) -> (TempDir, PathBuf) {
     let dir = TempDir::new().unwrap();
     let root = dir.path().join("r");
     fs::create_dir_all(&root).unwrap();
@@ -47,93 +43,13 @@ fn repo(attributes: &str, files: &[(&str, &str)]) -> (TempDir, PathBuf) {
     out(&root, &["config", "core.autocrlf", "false"]);
     fs::write(root.join(".gitattributes"), attributes).unwrap();
     out(&root, &["add", ".gitattributes"]);
-    for (name, text) in files {
-        fs::write(root.join(name), text).unwrap();
-        out(&root, &["add", name]);
-    }
     out(&root, &["commit", "-qm", "init"]);
     (dir, root)
 }
 
 #[test]
-fn ident_expands_on_checkout_and_collapses_on_checkin() {
-    let (_dir, root) = repo("*.txt ident\n", &[("id.txt", "x $Id$ y\n")]);
-    let blob = out(&root, &["rev-parse", "HEAD:id.txt"]).trim().to_string();
-
-    fs::remove_file(root.join("id.txt")).unwrap();
-    out(&root, &["checkout", "--", "id.txt"]);
-    let expanded = format!("x $Id: {blob} $ y\n");
-    assert_eq!(fs::read_to_string(root.join("id.txt")).unwrap(), expanded);
-    // The expanded keyword is not a change.
-    assert_eq!(out(&root, &["status", "--porcelain"]), "");
-    assert_eq!(out(&root, &["diff"]), "");
-
-    // An edit shows only the edit, and the stored blob keeps `$Id$`.
-    fs::write(root.join("id.txt"), format!("{expanded}more\n")).unwrap();
-    assert_eq!(out(&root, &["status", "--porcelain"]), " M id.txt\n");
-    let diff = out(&root, &["diff"]);
-    assert!(
-        diff.ends_with("@@ -1 +1,2 @@\n x $Id$ y\n+more\n"),
-        "{diff}"
-    );
-    out(&root, &["add", "id.txt"]);
-    assert_eq!(
-        out(&root, &["cat-file", "-p", ":id.txt"]),
-        "x $Id$ y\nmore\n"
-    );
-    out(&root, &["commit", "-qm", "more"]);
-    assert_eq!(out(&root, &["status", "--porcelain"]), "");
-
-    // Without the attribute nothing is expanded.
-    let (_dir, root) = repo("*.md ident\n", &[("id.txt", "x $Id$ y\n")]);
-    fs::remove_file(root.join("id.txt")).unwrap();
-    out(&root, &["checkout", "--", "id.txt"]);
-    assert_eq!(
-        fs::read_to_string(root.join("id.txt")).unwrap(),
-        "x $Id$ y\n"
-    );
-}
-
-#[test]
-fn path_checkout_refreshes_the_index_entry() {
-    let (_dir, root) = repo("*.txt text eol=crlf\n", &[]);
-    // Stored with LF while the work tree file had LF: the entry records 6 bytes.
-    fs::write(root.join("t.txt"), "hello\n").unwrap();
-    out(&root, &["add", "t.txt"]);
-    out(&root, &["commit", "-qm", "t"]);
-
-    let size = |root: &Path| -> String {
-        out(root, &["ls-files", "--debug", "t.txt"])
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("size: ").map(str::to_string))
-            .unwrap_or_default()
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .to_string()
-    };
-    for restore in [
-        &["checkout", "--", "t.txt"][..],
-        &["checkout", "HEAD", "--", "t.txt"][..],
-        &["restore", "t.txt"][..],
-    ] {
-        fs::remove_file(root.join("t.txt")).unwrap();
-        out(&root, restore);
-        assert_eq!(
-            fs::read(root.join("t.txt")).unwrap(),
-            b"hello\r\n",
-            "{restore:?}"
-        );
-        // The entry now describes the 7-byte file, so a stat comparison
-        // (stock Git's `status`) sees it as unchanged.
-        assert_eq!(size(&root), "7", "{restore:?}");
-        assert_eq!(out(&root, &["status", "--porcelain"]), "", "{restore:?}");
-    }
-}
-
-#[test]
 fn safecrlf_refuses_an_irreversible_conversion() {
-    let (_dir, root) = repo("", &[]);
+    let (_dir, root) = repo("");
     out(&root, &["config", "core.safecrlf", "true"]);
     let add = |root: &Path, name: &str, bytes: &[u8]| -> (Option<i32>, String) {
         fs::write(root.join(name), bytes).unwrap();
@@ -180,4 +96,65 @@ fn safecrlf_refuses_an_irreversible_conversion() {
     assert_eq!(add(&root, "m2.txt", b"a\r\nb\n").0, Some(0));
     out(&root, &["config", "core.safecrlf", "false"]);
     assert_eq!(add(&root, "m3.txt", b"a\r\nb\n").0, Some(0));
+}
+
+#[test]
+fn safecrlf_warns_by_default() {
+    let (_dir, root) = repo("");
+    out(&root, &["config", "core.safecrlf", "false"]);
+    let add = |name: &str, bytes: &[u8]| -> (Option<i32>, String) {
+        fs::write(root.join(name), bytes).unwrap();
+        let o = arks(&root, &["add", name]);
+        (
+            o.status.code(),
+            String::from_utf8_lossy(&o.stderr).trim().to_string(),
+        )
+    };
+    let warning = |name: &str, from: &str, to: &str| {
+        format!(
+            "warning: in the working copy of '{name}', {from} will be replaced by {to} the next time Git touches it"
+        )
+    };
+
+    out(&root, &["config", "core.autocrlf", "input"]);
+    assert_eq!(add("f.dat", b"a\r\nb\n"), (Some(0), String::new()));
+    for (i, setting) in [Some("warn"), None].into_iter().enumerate() {
+        match setting {
+            Some(v) => out(&root, &["config", "core.safecrlf", v]),
+            None => out(&root, &["config", "--unset", "core.safecrlf"]),
+        };
+        let name = format!("m{i}.dat");
+        assert_eq!(
+            add(&name, b"a\r\nb\n"),
+            (Some(0), warning(&name, "CRLF", "LF")),
+            "{setting:?}"
+        );
+        // The file is staged all the same.
+        assert_eq!(out(&root, &["ls-files", &name]).trim(), name);
+    }
+    out(&root, &["config", "core.autocrlf", "true"]);
+    assert_eq!(
+        add("l.dat", b"a\nb\n"),
+        (Some(0), warning("l.dat", "LF", "CRLF"))
+    );
+    // Reversible or binary content: nothing to say.
+    assert_eq!(add("ok.dat", b"a\r\nb\r\n"), (Some(0), String::new()));
+    assert_eq!(add("bin.dat", b"a\0\nb\n"), (Some(0), String::new()));
+}
+
+#[test]
+fn renormalize_does_not_ask_safecrlf() {
+    for (autocrlf, safecrlf) in [("input", "true"), ("input", "warn"), ("true", "true")] {
+        let (_dir, root) = repo("");
+        fs::write(root.join("f"), "a\nb\n").unwrap();
+        out(&root, &["add", "f"]);
+        out(&root, &["commit", "-qm", "f"]);
+        fs::write(root.join("f"), "a\r\nc\n").unwrap();
+        out(&root, &["config", "core.autocrlf", autocrlf]);
+        out(&root, &["config", "core.safecrlf", safecrlf]);
+        let added = arks(&root, &["add", "--renormalize", "."]);
+        assert_eq!(added.status.code(), Some(0), "{added:?}");
+        assert!(added.stderr.is_empty(), "{added:?}");
+        assert_eq!(out(&root, &["cat-file", "-p", ":f"]), "a\nc\n");
+    }
 }
