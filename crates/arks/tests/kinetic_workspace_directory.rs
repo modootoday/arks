@@ -338,3 +338,35 @@ fn promote_keeps_what_is_not_committed_in_memory() {
     ok(&repo, &["sandbox", "promote", "o", "--force"]);
     assert!(!repo.join("o").exists());
 }
+
+#[test]
+fn remove_keeps_what_is_not_committed_in_memory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("a");
+    repository(&repo);
+    ok(&repo, &["ws", "spawn", "m", "--in-memory"]);
+    ok(&repo, &["sandbox", "write", "m", "h", "--content", "1\n"]);
+    for keep in [&[][..], &["--keep-files"]] {
+        let error = refused(&repo, &[&["ws", "remove", "m"], keep].concat());
+        for part in ["sandbox commit m", "--force", "\n  h"] {
+            assert!(error.contains(part), "{part}: {error}");
+        }
+    }
+    assert_eq!(ok(&repo, &["ws", "exec", "m", "--read", "h"]), "1\n");
+    ok(&repo, &["sandbox", "commit", "m", "-m", "y"]);
+    ok(&repo, &["ws", "remove", "m"]);
+
+    ok(&repo, &["ws", "spawn", "m", "--in-memory"]);
+    ok(&repo, &["sandbox", "write", "m", "h", "--content", "1\n"]);
+    ok(&repo, &["ws", "remove", "m", "--force"]);
+
+    // Beside a directory, what 2.2.5 left in the overlay alone.
+    let tree = workspace(&repo);
+    overlay_of_2_2_5(&repo, serde_json::json!({ "h": put("1\n") }));
+    let error = refused(&repo, &["ws", "remove", "w"]);
+    assert!(error.contains("\n  h"), "{error}");
+    assert!(tree.join("g").exists());
+    ok(&repo, &["sandbox", "commit", "w", "-m", "y"]);
+    ok(&repo, &["ws", "remove", "w"]);
+    assert!(!tree.exists());
+}

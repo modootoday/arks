@@ -1193,18 +1193,14 @@ fn cmd_ws_remove(args: &[String]) -> CliResult<()> {
         arks_kinetic::acquire_workspace_lock(repo.common_dir(), &ws_id, "workspace remove")
             .map_err(|e| CliError::Msg(e.to_string()))?;
     let cur_ws = colocated::workspace_id_for_repo(&repo);
-    let rec_dir = load_workspace_record(repo.common_dir(), &ws_id)
-        .ok()
-        .and_then(|r| r.root_path)
-        .map(PathBuf::from);
-    let has_record = load_workspace_record(repo.common_dir(), &ws_id).is_ok();
+    let rec = load_workspace_record(repo.common_dir(), &ws_id).ok();
     let has_admin = colocated::linked_worktree_admin_dir(&repo, &ws_id).exists();
     let has_view = KineticStore::open_readonly(repo.common_dir())
         .ok()
         .flatten()
         .and_then(|ks| ks.journal().current_view().ok())
         .is_some_and(|(_, v)| v.workspaces.contains_key(&ws_id));
-    if !has_record && !has_admin && !has_view {
+    if rec.is_none() && !has_admin && !has_view {
         return Err(CliError::NotFound(format!("workspace `{ws_id}` not found")));
     }
     if !keep_files && !force {
@@ -1212,7 +1208,12 @@ fn cmd_ws_remove(args: &[String]) -> CliResult<()> {
             changed: "use --force to delete it".into(),
             unknown: "use --keep-files to keep its directory or --force to delete it".into(),
         };
-        ws_changes::refuse(&repo, &ws_id, rec_dir.as_deref(), &way)?;
+        let dir = rec.as_ref().and_then(|rec| rec.root_path.as_deref());
+        ws_changes::refuse(&repo, &ws_id, dir.map(Path::new), &way)?;
+    }
+    if let Some(rec) = rec.as_ref().filter(|_| !force) {
+        let commit = format!("run `arks sandbox commit {ws_id} -m <message>` first");
+        ws_directory::refuse_overlay(rec, &format!("{commit}, or use --force to delete them"))?;
     }
     ws_submodules::cleanup_workspace_submodule_keeps(&repo, &ws_id);
     colocated::unregister_linked_worktree_for_workspace(&repo, &ws_id)?;

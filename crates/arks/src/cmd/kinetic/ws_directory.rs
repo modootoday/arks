@@ -116,6 +116,25 @@ pub(super) fn prepare(
     Ok((parent, outside))
 }
 
+/// Refuse when the overlay of a workspace has edits that are in no commit and in no directory.
+/// `way` is what the user can do.
+pub(super) fn refuse_overlay(rec: &WorkspaceRecord, way: &str) -> CliResult<()> {
+    let edits: Vec<_> = match (&rec.in_memory, rec.directory()) {
+        (Some(mem), Some(root)) => unsaved(mem, root).into_iter().map(|e| e.0).collect(),
+        (Some(mem), None) => mem.overlay.keys().collect(),
+        (None, _) => Vec::new(),
+    };
+    if edits.is_empty() {
+        return Ok(());
+    }
+    let edits: Vec<&str> = edits.into_iter().take(10).map(String::as_str).collect();
+    Err(CliError::Msg(format!(
+        "workspace `{}` has edits that are not committed, {way}:\n  {}",
+        rec.workspace_id,
+        edits.join("\n  ")
+    )))
+}
+
 /// Refuse to promote a workspace that has something that the promoted commit does not have, in its
 /// directory or in its overlay: it would be deleted with the workspace.
 pub(crate) fn refuse_promote(
@@ -135,18 +154,9 @@ pub(crate) fn refuse_promote(
     };
     ws_changes::refuse(repo, id, rec.root_path.as_deref().map(Path::new), &way)?;
     let changed = &way.changed;
-    let edits: Vec<_> = match (&rec.in_memory, rec.directory()) {
-        (Some(mem), Some(root)) => unsaved(mem, root).into_iter().map(|e| e.0).collect(),
-        // The promotion over MCP commits the overlay of a workspace without a directory itself.
-        (Some(mem), None) if can_force => mem.overlay.keys().collect(),
-        _ => Vec::new(),
-    };
-    if !edits.is_empty() {
-        let edits: Vec<&str> = edits.into_iter().take(10).map(String::as_str).collect();
-        return Err(CliError::Msg(format!(
-            "workspace `{id}` has edits that are not committed, {changed}:\n  {}",
-            edits.join("\n  ")
-        )));
+    // The promotion over MCP commits the overlay of a workspace without a directory itself.
+    if can_force || rec.directory().is_some() {
+        refuse_overlay(rec, changed)?;
     }
     let promoted = Oid::from_hex(&rec.current_commit_oid)?;
     if let Some(head) = head(repo, id)
