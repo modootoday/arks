@@ -574,9 +574,10 @@ pub(crate) fn update_index(args: &[String]) -> CliResult<()> {
     let mut repo = open_repo()?;
     let lock = lock_for(&repo)?;
     let work = work_tree(&repo)?;
+    // Before the index: another command can write it in between when this one has no lock.
+    let known = Known::load(&repo)?;
     let index = read_index(&repo)?;
     let disk_version = index.version;
-    let known = Known::load(&repo)?;
     let mut ui = Ui {
         repo: &mut repo,
         work: work.clone(),
