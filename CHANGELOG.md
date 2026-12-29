@@ -10,6 +10,7 @@ Changes slated for future `2.x` maintenance releases will be recorded here.
 
 ### Fixed
 
+- `read-tree --reset -u` with two or three trees keeps an edited file outside of a sparse checkout whose entry does not change, and goes on beside an untracked directory in the place of a file outside. With `sparse.expectFilesOutsideOfPatterns` it keeps the files outside. As with git; it deleted these edits or ended with 128.
 - `core.checkStat` in the `config.worktree` of a linked work tree counts only with `extensions.worktreeConfig`, as with git. Without it, a command that writes files could take an edited file for an unchanged one (`#1196`).
 - `core.fileMode` in the `config.worktree` of a linked work tree counts there with `extensions.worktreeConfig`, as with git: `checkout`, `merge`, `cherry-pick`, `read-tree -m -u`, `reset --keep` and `reset --merge` stop at a changed execute bit, and `status`, `diff`, `commit -a`, `stash` and `add` see it (part of `#1196`).
 - `commit -a`, `commit -i`, `commit -p` and `commit <path>` keep `index.lock` until the branch has moved, and their hooks and their editor get the lock file in `GIT_INDEX_FILE`, as with git. A `commit -p` that a hook or an empty message stops leaves the index as it was; arks had left the chosen parts staged (part of `#1946`). A hook that unsets `GIT_INDEX_FILE` and calls `add` gets git's error beside such a commit, where arks had staged the file.

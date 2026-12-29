@@ -1012,9 +1012,6 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
         true => crate::util::read_index_to_replace(&repo)?,
         false => read_index(&repo)?,
     };
-    if merging && let Some(w) = work.as_ref() {
-        crate::cmd::marked::look_at_present_files(&repo, w, &mut old.entries);
-    }
     if trees.is_empty() && !empty && !merging {
         eprintln!(
             "warning: read-tree: emptying the index with no arguments is deprecated; use --empty"
@@ -1028,10 +1025,15 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
     if merging && trees.is_empty() {
         return Err(CliError::Exit(129, "usage: git read-tree [(-m [--trivial] [--aggressive] | --reset | --prefix=<prefix>) [-u | -i]] [--index-output=<file>] [--no-sparse-checkout] (--empty | <tree-ish1> [<tree-ish2> [<tree-ish3>]])".into()));
     }
-    let mut tset = Vec::new();
-    for t in &trees {
-        tset.push(tree_files(&repo, t)?);
-    }
+    let tset = trees.iter().map(|t| tree_files(&repo, t));
+    let tset = tset.collect::<CliResult<Vec<_>>>()?;
+    let how = outside::How {
+        update,
+        reset,
+        one_tree: trees.len() == 1,
+    };
+    let look = work.as_deref().filter(|_| merging);
+    let sparse = outside::Outside::of(&repo, look, how, &mut old.entries);
     let cur: BTreeMap<String, IndexEntry> = old
         .entries
         .iter()
@@ -1041,18 +1043,17 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
     let mut result: Vec<IndexEntry> = Vec::new();
     // Paths whose work-tree file must be (re)written or removed with -u.
     let mut writes: Vec<(String, Option<Blob>)> = Vec::new();
-    let mut sparse = outside::Outside::of(&repo, update && merging, reset);
     // `make_room` looks at what is not tracked.
     let check_clean = |p: &str, repo: &Repository| -> CliResult<()> {
         let is_marked = |e: &IndexEntry| e.is_assume_unchanged() || e.is_skip_worktree();
-        if index_only || reset && !cur.get(p).is_some_and(is_marked) {
+        if index_only || sparse.leaves(p) || reset && !cur.get(p).is_some_and(is_marked) {
             return Ok(());
         }
         let Some(w) = work.as_ref() else {
             return Ok(());
         };
         if let Some(e) = cur.get(p)
-            && !stat_uptodate(repo, w, records, e)
+            && (sparse.has_come_back(e) || !stat_uptodate(repo, w, records, e))
         {
             return Err(CliError::Exit(
                 128,
@@ -1060,6 +1061,12 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
             ));
         }
         Ok(())
+    };
+    let is_edited = |e: &IndexEntry| {
+        let work = work.as_ref().filter(|_| update);
+        work.is_some_and(|w| {
+            fs::symlink_metadata(w.join(&e.path)).is_err() || !stat_uptodate(&repo, w, records, e)
+        })
     };
     if empty || (trees.is_empty() && !merging) {
         // Empty index.
@@ -1102,14 +1109,6 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
             result.push(zero_entry(&p, b.oid, b.mode, 0));
         }
     } else {
-        let is_edited = |e: &IndexEntry| {
-            let work = work.as_ref().filter(|_| update);
-            work.is_some_and(|w| {
-                !outside::is_without_file(w, e)
-                    && (fs::symlink_metadata(w.join(&e.path)).is_err()
-                        || !stat_uptodate(&repo, w, records, e))
-            })
-        };
         let mut merge = Merge {
             cur: &cur,
             old: &old,
@@ -1127,7 +1126,7 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
     sort_entries(&mut result);
     result.dedup_by(|a, b| a.path == b.path && a.stage() == b.stage());
     if update && let Some(w) = work.as_ref() {
-        sparse.take_out(w, &mut result, &mut writes);
+        sparse.take_out(w, &is_edited, &mut result, &mut writes);
         let unedited = |e: &IndexEntry| check_clean(&e.path, &repo);
         make_room(&repo, w, &old, &mut result, &mut writes, reset, &unedited)?;
     }
@@ -1135,7 +1134,6 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
         return Ok(());
     }
     if update && let Some(w) = work.as_ref() {
-        sparse.leave_out(w, &old.entries, &mut result, &writes);
         let links = crate::cmd::submodule_state::gitlink_paths(&old.entries);
         crate::cmd::submodule_state::remove_gitlink_dirs(w, &links, &writes);
         for (p, v) in &writes {
@@ -1167,6 +1165,7 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
                 }
             }
         }
+        sparse.leave_out(w, &is_edited, &old.entries, &mut result);
     }
     let _ = &mut repo;
     write_read_tree(&repo, merging, old.version, result, index_output)

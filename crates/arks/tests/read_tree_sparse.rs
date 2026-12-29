@@ -108,3 +108,48 @@ fn a_changed_file_inside_loses_its_mark() {
     assert!(left.contains("out/f: two"), "{left}");
     assert!(left.contains("out/new: new"), "{left}");
 }
+
+/// Edits outside that `--reset` keeps: an entry that does not change, beside two or three trees.
+#[test]
+fn an_edited_file_outside_with_reset() {
+    for edit in [
+        "echo mine > out/f",
+        "echo staged > out/f; git add --sparse out/f; echo mine > out/f",
+        "echo mine > out/f; git update-index --no-skip-worktree --assume-unchanged out/f",
+    ] {
+        let edited = format!("{PLAIN}; mkdir -p out; {edit}");
+        for form in ["--reset -u HEAD main", "--reset -u main HEAD HEAD"] {
+            let left = same(&edited, form);
+            assert!(left.contains("./out/f: mine"), "{left}");
+        }
+        same(&edited, "--reset -u HEAD");
+    }
+}
+
+#[test]
+fn a_directory_in_the_place_of_a_file_outside() {
+    for set in [PLAIN, "git sparse-checkout set in"] {
+        let there = format!("{set}; mkdir -p out/f; echo mine > out/f/x");
+        for form in [FORMS[1], FORMS[2], "--reset -u HEAD dirs"] {
+            let left = same(&there, form);
+            assert!(left.contains("= 0\n"), "{left}");
+            assert!(left.contains("./out/f/x: mine"), "{left}");
+        }
+    }
+}
+
+/// `sparse.expectFilesOutsideOfPatterns`: files with the mark are not looked at.
+#[test]
+fn files_that_are_expected_outside() {
+    let expect = "git config sparse.expectFilesOutsideOfPatterns true; mkdir -p out";
+    for form in FORMS {
+        let left = same(&format!("{PLAIN}; {expect}; echo mine > out/f"), form);
+        assert!(left.contains("= 0\n"), "{left}");
+        assert!(left.contains("./out/f: mine"), "{left}");
+        same(&format!("{PLAIN}; {expect}; echo mine > out/new"), form);
+    }
+    let gone = format!("{PLAIN}; {expect}; echo mine > out/f");
+    for form in ["--reset -u dirs", "-m -u HEAD dirs"] {
+        same(&gone, form);
+    }
+}
