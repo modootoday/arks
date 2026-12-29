@@ -1,6 +1,7 @@
-use super::engine::{LineBuf, alnum_score, merge_adjacent};
+use super::lines::{LineBuf, alnum_score};
+use super::output::date_width;
 use super::*;
-use arks_object::RawObject;
+use arks_object::{Commit, RawObject, Signature};
 
 #[test]
 fn date_widths() {

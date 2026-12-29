@@ -97,7 +97,6 @@ duplicate	crates/arks-vfs/src/watcher.rs	40
 duplicate	crates/arks-vfs/src/watcher_fanotify.rs	40
 duplicate	crates/arks/src/cmd/archive.rs	20
 duplicate	crates/arks/src/cmd/attr.rs	40
-duplicate	crates/arks/src/cmd/blame/engine.rs	20
 duplicate	crates/arks/src/cmd/branch_cmd.rs	20
 duplicate	crates/arks/src/cmd/bridge/instaweb/gitweb/html.rs	20
 duplicate	crates/arks/src/cmd/bridge/instaweb/gitweb/params.rs	30
@@ -144,7 +143,7 @@ duplicate	crates/arks/src/cmd/replay.rs	20
 duplicate	crates/arks/src/cmd/request_pull.rs	10
 duplicate	crates/arks/src/cmd/rev_list.rs	60
 duplicate	crates/arks/src/cmd/revwalk.rs	80
-duplicate	crates/arks/src/cmd/shared.rs	70
+duplicate	crates/arks/src/cmd/shared.rs	60
 duplicate	crates/arks/src/cmd/sign.rs	60
 duplicate	crates/arks/src/cmd/stash.rs	10
 duplicate	crates/arks/src/cmd/submodule/context.rs	50
@@ -204,8 +203,6 @@ file	crates/arks-vfs/src/nfs_v3/mod.rs	1450
 file	crates/arks-vfs/src/projection/mod.rs	1800
 file	crates/arks-vfs/src/watcher.rs	1350
 file	crates/arks/src/cmd/add_patch.rs	1300
-file	crates/arks/src/cmd/blame/engine.rs	1050
-file	crates/arks/src/cmd/blame/mod.rs	1100
 file	crates/arks/src/cmd/bridge/filter_branch/mod.rs	1050
 file	crates/arks/src/cmd/bridge/send_email/mod.rs	1150
 file	crates/arks/src/cmd/commit_graph.rs	1150
@@ -215,7 +212,7 @@ file	crates/arks/src/cmd/fast_export.rs	1150
 file	crates/arks/src/cmd/for_each_ref.rs	1700
 file	crates/arks/src/cmd/gitk/tui.rs	1200
 file	crates/arks/src/cmd/gitk/web.rs	1350
-file	crates/arks/src/cmd/grep.rs	1750
+file	crates/arks/src/cmd/grep.rs	1700
 file	crates/arks/src/cmd/index_plumbing.rs	1450
 file	crates/arks/src/cmd/kinetic/colocated.rs	2000
 file	crates/arks/src/cmd/kinetic/lane.rs	2650
@@ -235,7 +232,7 @@ file	crates/arks/src/cmd/pick.rs	1050
 file	crates/arks/src/cmd/rebase.rs	1550
 file	crates/arks/src/cmd/revwalk.rs	1350
 file	crates/arks/src/cmd/server/mod.rs	1150
-file	crates/arks/src/cmd/shared.rs	1400
+file	crates/arks/src/cmd/shared.rs	1300
 file	crates/arks/src/cmd/status_report.rs	1050
 file	crates/arks/src/cmd/update_self.rs	1600
 file	crates/arks/src/cmd/working_tree.rs	1150
@@ -347,8 +344,6 @@ function	crates/arks/src/cmd/add_patch.rs::ask_file	250
 function	crates/arks/src/cmd/am.rs::am_one	200
 function	crates/arks/src/cmd/am.rs::cmd_am	200
 function	crates/arks/src/cmd/apply.rs::cmd_apply	400
-function	crates/arks/src/cmd/blame/engine.rs::<'a>Engine<'a>::pass_blame	300
-function	crates/arks/src/cmd/blame/mod.rs::run_inner	850
 function	crates/arks/src/cmd/branch_cmd.rs::cmd_branch	200
 function	crates/arks/src/cmd/branch_cmd.rs::list_branches	200
 function	crates/arks/src/cmd/bridge/filter_branch/mod.rs::<'a>Rewrite<'a>::rewrite_one	200
