@@ -2,7 +2,7 @@
 //!
 //! git keeps it: a command that would leave it empty lets it stand, and a command that has to
 //! put a file in its place is refused before anything is changed. Measured with git 2.43.0 and
-//! 2.56.1. `pull` and the `stash` that saves do not keep it.
+//! 2.56.1. The `stash` that saves does not keep it, and `pull` only on a branch without a commit.
 //! Primary: <https://git-scm.com/docs/git-switch>, release notes of git 2.35.0.
 
 use crate::error::{CliError, CliResult};
@@ -20,10 +20,10 @@ static GIVEN_UP: AtomicBool = AtomicBool::new(false);
 /// Note the directory before the command can leave it or take it away.
 pub(crate) fn remember(command: &str, args: &[String]) {
     START.get_or_init(|| {
+        GIVEN_UP.store(command == "pull", Ordering::Relaxed);
         let first = args.first().map_or("push", String::as_str);
         let saves = matches!(first, "push" | "save") || first.starts_with('-');
         match command {
-            "pull" => None,
             "stash" if saves => None,
             _ => here(),
         }
@@ -42,6 +42,11 @@ fn start() -> Option<&'static Path> {
 /// `merge` on a branch without a commit does not keep the start directory.
 pub(crate) fn give_up() {
     GIVEN_UP.store(true, Ordering::Relaxed);
+}
+
+/// `pull` on a branch without a commit keeps it.
+pub(crate) fn keep() {
+    GIVEN_UP.store(false, Ordering::Relaxed);
 }
 
 /// Work from the top of the work tree, as git does: what the command brings may not have the

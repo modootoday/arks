@@ -118,6 +118,45 @@ fn ignored_files_of_the_user_stay() {
     }
 }
 
+/// Refused as by git when the directory it was started in would have to become a file.
+#[test]
+fn the_start_directory_does_not_become_a_file() {
+    for (file, staged, code) in [
+        ("f/z", true, 1),
+        ("f/z", false, 1),
+        ("f", false, 1),
+        ("f/a/z", true, 0),
+    ] {
+        let tmp = two_repositories();
+        let r = tmp.path().join("r");
+        let s = tmp.path().join("s");
+        let start = match file {
+            "f" => r.join("f"),
+            _ => r.join(file).parent().unwrap().to_path_buf(),
+        };
+        std::fs::create_dir_all(&start).unwrap();
+        if file != "f" {
+            std::fs::write(r.join(file), "z").unwrap();
+        }
+        if staged {
+            say(&r, &["add", file]);
+        }
+        let index = say(&r, &["ls-files", "-s"]);
+        let out = arks(&start, &["pull", "-q", s.to_str().unwrap(), "main"]);
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{file} {staged}: {text}");
+        if code == 0 {
+            assert_eq!(std::fs::read_to_string(r.join("f")).unwrap(), "2");
+            continue;
+        }
+        let refusal = "error: Refusing to remove the current working directory:\n\tf\n";
+        assert_eq!(text.contains(refusal), staged || file == "f", "{text}");
+        assert!(start.is_dir(), "{file} {staged}");
+        assert_eq!(say(&r, &["ls-files", "-s"]), index, "{file} {staged}");
+        assert!(!arks(&r, &["rev-parse", "HEAD"]).status.success());
+    }
+}
+
 #[test]
 fn several_branches_have_no_common_start() {
     let tmp = two_repositories();
