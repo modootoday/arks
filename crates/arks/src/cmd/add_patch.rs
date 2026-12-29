@@ -19,9 +19,9 @@ use arks_object::{ObjectKind, RawObject, Tree, TreeMode};
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
 use std::io::{self, BufRead, Write};
 
+mod edited;
 mod files;
 
 use files::{set_index, set_worktree};
@@ -156,6 +156,7 @@ struct Hunk {
     /// A mode change pseudo-hunk (no lines; shows the mode header).
     mode: Option<(u32, u32)>,
     use_: Use,
+    edited: bool,
 }
 
 impl Hunk {
@@ -258,6 +259,7 @@ impl Hunk {
                 lines,
                 mode: None,
                 use_: Use::Undecided,
+                edited: self.edited,
             });
         }
         out
@@ -307,6 +309,7 @@ fn parse_hunks(text: &[u8]) -> Vec<Hunk> {
                 lines: Vec::new(),
                 mode: None,
                 use_: Use::Undecided,
+                edited: false,
             });
             continue;
         }
@@ -712,6 +715,7 @@ fn build_file(path: String, old: Side, new: Side) -> CliResult<FileDiff> {
             lines: Vec::new(),
             mode: Some((*m1, *m2)),
             use_: Use::Undecided,
+            edited: false,
         });
     }
     let a = old.as_ref().map(|s| s.1.as_slice()).unwrap_or(b"");
@@ -731,6 +735,7 @@ fn build_file(path: String, old: Side, new: Side) -> CliResult<FileDiff> {
                 lines: Vec::new(),
                 mode: None,
                 use_: Use::Undecided,
+                edited: false,
             });
         } else {
             let mut text = Vec::new();
@@ -765,57 +770,6 @@ impl Input {
 enum Outcome {
     Next,
     Quit,
-}
-
-fn edit_hunk(repo: &Repository, h: &Hunk, mode: PatchMode) -> CliResult<Option<Hunk>> {
-    let path = repo.git_dir().join("addp-hunk-edit.diff");
-    let mut text = b"# Manual hunk edit mode -- see bottom for a quick guide.\n".to_vec();
-    h.render(&mut text);
-    let (minus, plus) = if mode.applies_selected() || mode == PatchMode::Stash {
-        ("'-'", "'+'")
-    } else {
-        ("'+'", "'-'")
-    };
-    let verb = match mode {
-        PatchMode::Stage => "staging",
-        PatchMode::Stash => "stashing",
-        PatchMode::ResetHead => "unstaging",
-        PatchMode::ResetNothead | PatchMode::CheckoutNothead | PatchMode::WorktreeNothead => {
-            "applying"
-        }
-        _ => "discarding",
-    };
-    text.extend_from_slice(
-        format!(
-            "# ---\n# To remove {minus} lines, make them ' ' lines (context).\n# To remove {plus} lines, delete them.\n# Lines starting with # will be removed.\n# If the patch applies cleanly, the edited hunk will immediately be marked for {verb}.\n# If it does not apply cleanly, you will be given an opportunity to\n# edit again.  If all lines of the hunk are removed, then the edit is\n# aborted and the hunk is left unchanged.\n"
-        )
-        .as_bytes(),
-    );
-    fs::write(&path, &text)?;
-    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
-    let res = crate::cmd::bridge::proc::edit(&crate::cmd::bridge::proc::editor(&cfg), &path);
-    let edited = fs::read(&path).unwrap_or_default();
-    let _ = fs::remove_file(&path);
-    res?;
-    let kept: Vec<u8> = edited
-        .split_inclusive(|c| *c == b'\n')
-        .filter(|l| !l.starts_with(b"#"))
-        .flatten()
-        .copied()
-        .collect();
-    if kept.iter().all(|c| c.is_ascii_whitespace()) {
-        return Ok(None);
-    }
-    let mut parsed = parse_hunks(&kept);
-    let Some(mut nh) = parsed.pop() else {
-        return Ok(None);
-    };
-    nh.old_start = h.old_start;
-    nh.new_start = h.new_start;
-    nh.old_count = nh.lines.iter().filter(|l| l.sign != b'+').count();
-    nh.new_count = nh.lines.iter().filter(|l| l.sign != b'-').count();
-    nh.extra = h.extra.clone();
-    Ok(Some(nh))
 }
 
 /// Ask about each hunk of `f`; returns whether the user quit.
@@ -1027,10 +981,8 @@ fn ask_file(
             Some('s') => eprintln!("Sorry, cannot split this hunk"),
             Some('e') if editable => {
                 flush(out)?;
-                if let Some(nh) = edit_hunk(repo, &h, mode)? {
-                    let mut nh = nh;
-                    nh.use_ = Use::Yes;
-                    f.hunks[i] = nh;
+                if let Some(hunk) = edited::edit(repo, mode, f, i, input)? {
+                    f.hunks[i] = hunk;
                     i = next_index(f, i);
                 }
             }
@@ -1121,22 +1073,25 @@ fn result_side(f: &FileDiff, take: &dyn Fn(usize) -> bool) -> Side {
     }
 }
 
-/// Run interactive selection for `mode`; returns the per-file results that
-/// were applied (path, result side) — used by `stash -p`.
-pub(crate) fn run(
-    mode: PatchMode,
-    rev: Option<&str>,
-    specs: &[String],
-) -> CliResult<Vec<(String, Side, Side)>> {
-    Ok(run_files(mode, rev, specs)?.unwrap_or_default())
+/// One file of `stash -p`.
+pub(crate) struct ToStash {
+    pub(crate) path: String,
+    pub(crate) stashed: Side,
+    /// What stays in the work tree, or why the stashed changes cannot be taken out of it.
+    pub(crate) rest: Result<Side, String>,
 }
 
-/// [`run`], with `None` when there was nothing to ask about.
+/// Run interactive selection for `mode`.
+pub(crate) fn run(mode: PatchMode, rev: Option<&str>, specs: &[String]) -> CliResult<()> {
+    run_files(mode, rev, specs).map(|_| ())
+}
+
+/// [`run`] with the files for `stash -p`; `None` when there was nothing to ask about.
 pub(crate) fn run_files(
     mode: PatchMode,
     rev: Option<&str>,
     specs: &[String],
-) -> CliResult<Option<Vec<(String, Side, Side)>>> {
+) -> CliResult<Option<Vec<ToStash>>> {
     let mut repo = crate::util::open_repo()?;
     let work = work_tree(&repo)?;
     let changed = collect(&repo, mode, rev, specs)?;
@@ -1173,7 +1128,19 @@ pub(crate) fn run_files(
             } else {
                 &not_yes
             };
-            let result = result_side(f, take);
+            let result = if edited::is_in(f) {
+                edited::result(f, mode)
+            } else {
+                Ok(result_side(f, take))
+            };
+            let result = match result {
+                Ok(side) => side,
+                Err(why) => {
+                    eprintln!("{why}\nerror: 'git apply' failed");
+                    println!();
+                    continue;
+                }
+            };
             match mode {
                 PatchMode::Stage | PatchMode::ResetHead | PatchMode::ResetNothead => {
                     if let Some(_lock) = lock_or_say(&repo, "\nerror: 'git apply' failed") {
@@ -1193,11 +1160,23 @@ pub(crate) fn run_files(
                     // To one that cannot be read they do not.
                     let index_side = contents(&repo, entry, &None);
                     let reverse = mode == PatchMode::CheckoutHead;
+                    let gone = if reverse { &f.new } else { &f.old };
                     let index_result = match (&index_side, &result) {
-                        (_, None) => Some(None),
+                        // A file goes when the index has the same content.
+                        (Ok(Some((_, b))), None) => gone
+                            .as_ref()
+                            .is_none_or(|(_, bytes)| bytes == b)
+                            .then_some(None),
+                        (Ok(None), None) => Some(None),
+                        (Err(_), None) => None,
                         (Ok(Some((m, b))), Some((rm, _))) => {
-                            apply_checked(b, &f.hunks, &yes, reverse)
-                                .map(|bytes| Some((if *m == *rm { *m } else { *rm }, bytes)))
+                            let bytes = if edited::is_in(f) {
+                                let chosen = f.hunks.iter().filter(|h| h.use_ == Use::Yes);
+                                edited::applied(&f.path, b, chosen, reverse).ok()
+                            } else {
+                                apply_checked(b, &f.hunks, &yes, reverse)
+                            };
+                            bytes.map(|bytes| Some((if *m == *rm { *m } else { *rm }, bytes)))
                         }
                         (Ok(None), Some(_)) if f.old.is_none() != reverse => Some(result.clone()),
                         (_, Some(_)) => None,
@@ -1213,10 +1192,9 @@ pub(crate) fn run_files(
                             eprintln!(
                                 "error: patch failed: {}:{}\nerror: {}: patch does not apply\nThe selected hunks do not apply to the index!",
                                 f.path,
-                                f.hunks
-                                    .iter()
-                                    .find(|h| h.mode.is_none())
-                                    .map_or(1, |h| h.old_start),
+                                f.hunks.iter().find(|h| h.mode.is_none()).map_or(1, |h| {
+                                    if reverse { h.new_start } else { h.old_start }
+                                }),
                                 f.path
                             );
                             out.extend_from_slice(b"Apply them to the worktree anyway? ");
@@ -1237,8 +1215,17 @@ pub(crate) fn run_files(
                     }
                 }
                 PatchMode::Stash => {
-                    let stashed = result_side(f, &yes);
-                    applied.push((f.path.clone(), stashed, result));
+                    let (stashed, rest) = if edited::is_in(f) {
+                        let rest = edited::rest(f, &result)?;
+                        (result, rest)
+                    } else {
+                        (result_side(f, &yes), Ok(result))
+                    };
+                    applied.push(ToStash {
+                        path: f.path.clone(),
+                        stashed,
+                        rest,
+                    });
                 }
             }
         }

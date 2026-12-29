@@ -830,7 +830,7 @@ pub fn cmd_restore_patch(
 
 /// `stash push -p [-m <message>] [-q] [--] [<pathspec>...]`: stash the
 /// selected hunks (index kept), then roll them back from the work tree.
-/// `refused` is the status when the entry cannot be stored.
+/// `refused` is the status when nothing is stashed, or when the changes stay in the work tree.
 pub fn cmd_stash_patch(args: &[String], refused: u8) -> CliResult<()> {
     let mut message: Option<String> = None;
     let mut quiet = false;
@@ -856,21 +856,34 @@ pub fn cmd_stash_patch(args: &[String], refused: u8) -> CliResult<()> {
         }
         return Ok(());
     };
+    let said = |why: &str| {
+        let why = if quiet { "" } else { why };
+        CliError::Exit(refused, why.into())
+    };
     if applied.is_empty() {
-        return Err(CliError::Exit(1, "No changes selected".into()));
+        return Err(said("No changes selected"));
     }
     let selected: Vec<(String, add_patch::Side)> = applied
         .iter()
-        .map(|(p, st, _)| (p.clone(), st.clone()))
+        .map(|file| (file.path.clone(), file.stashed.clone()))
         .collect();
     crate::cmd::stash::push_patch_stash(&selected, message.as_deref(), quiet, refused)?;
+    // No file changes when one of them cannot.
+    let mut fits = true;
+    for why in applied.iter().filter_map(|file| file.rest.as_ref().err()) {
+        eprintln!("{why}");
+        fits = false;
+    }
+    if !fits {
+        return Err(said("Cannot remove worktree changes"));
+    }
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
-    for (p, _, remain) in &applied {
-        let abs = work.join(p);
-        match remain {
+    for file in &applied {
+        let abs = work.join(&file.path);
+        match file.rest.as_ref().ok().and_then(Option::as_ref) {
             Some((mode, bytes)) => {
-                let bytes = crate::cmd::converted::for_file(&repo, &work, p, *mode, bytes);
+                let bytes = crate::cmd::converted::for_file(&repo, &work, &file.path, *mode, bytes);
                 fs::write(&abs, bytes)?
             }
             None => {
