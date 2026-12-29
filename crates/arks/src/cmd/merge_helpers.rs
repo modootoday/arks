@@ -412,7 +412,7 @@ pub(crate) fn entry_for(path: &str, s: &Side, stage: u16) -> IndexEntry {
     }
 }
 
-/// Write `side`'s blob to the work tree at `path`.
+/// Write `side`'s blob to the work tree at `path`, a text with the line ends of a checkout.
 pub(crate) fn checkout_side(
     repo: &Repository,
     work: &Path,
@@ -434,7 +434,8 @@ pub(crate) fn checkout_side(
     if side.mode == 0o120000 {
         return crate::cmd::entry_mode::write_link(repo, &abs, &payload);
     }
-    fs::write(&abs, payload)?;
+    let line_ends = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    line_ends.write_file(repo, work, path, &payload)?;
     set_exec(&abs, side.mode)
 }
 
