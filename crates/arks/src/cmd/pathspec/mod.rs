@@ -300,6 +300,30 @@ impl Pathspec {
         on
     }
 
+    /// The arguments as typed with the names that they stand for, when no wildcard, exclusion,
+    /// attribute or `icase` is among them.
+    pub(crate) fn plain_names(&self) -> Option<Vec<(&str, &str)>> {
+        let is_plain = |item: &Item| {
+            !(item.exclude || item.icase) && item.wildcard.is_none() && item.attributes.is_empty()
+        };
+        let names = self.items.iter().map(|item| {
+            let name = (item.typed.as_str(), item.name.as_str());
+            is_plain(item).then_some(name)
+        });
+        names.collect()
+    }
+
+    /// Each argument that selects, as typed, alone with all the exclusions.
+    pub(crate) fn each_with_exclusions(&self) -> impl Iterator<Item = (String, Pathspec)> + '_ {
+        let (without, that_select): (Vec<&Item>, Vec<&Item>) =
+            self.items.iter().partition(|item| item.exclude);
+        that_select.into_iter().map(move |item| {
+            let items = std::iter::once(item).chain(without.iter().copied());
+            let items = items.cloned().collect();
+            (item.typed.clone(), Pathspec { items })
+        })
+    }
+
     /// Begin to choose among the paths of an index.
     pub(crate) fn selection(self) -> Selection {
         Selection {

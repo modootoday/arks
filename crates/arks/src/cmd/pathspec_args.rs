@@ -67,6 +67,17 @@ fn setting(name: &'static str) -> CliResult<bool> {
     })
 }
 
+/// Whether all arguments are names, so that nothing of them is a pattern or magic. The options of
+/// git(1) that change what an argument means count too.
+pub(crate) fn are_names(args: &[&String]) -> CliResult<bool> {
+    if setting(GLOB)? || setting(NOGLOB)? || setting(ICASE)? {
+        return Ok(false);
+    }
+    let is_special = |c| matches!(c, '*' | '?' | '[') || cfg!(unix) && c == '\\';
+    let is_name = |arg: &&String| !arg.starts_with(':') && !arg.contains(is_special);
+    Ok(setting(LITERAL)? || args.iter().all(is_name))
+}
+
 /// Read the path arguments of a command that runs in the work tree `work`.
 pub(crate) fn read(work: &Path, args: &[String], everything: Everything) -> CliResult<Pathspec> {
     read_in(work, &cwd()?, args, everything)

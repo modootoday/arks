@@ -1,307 +1,149 @@
-//! Pathspec globs and magic for `add`.
+//! Patterns and path magic for `add`.
 //!
-//! `add` itself works on literal paths. A pathspec with glob characters or
-//! with magic (`:/`, `:(top)`, `:(exclude)` / `:!` / `:^`, `:(glob)`,
-//! `:(literal)`) is resolved here into the literal paths it selects, among the
-//! tracked paths and the untracked files of the work tree.
+//! `add` itself works on literal paths. Arguments with wildcards or magic are resolved here into
+//! the literal paths that they select, among the tracked paths and the untracked files of the
+//! work tree.
 //! Cite: <https://git-scm.com/docs/gitglossary#Documentation/gitglossary.txt-pathspec>
 
-use super::add::pathspec_rel;
-use super::add_outside::Named;
+use super::add_outside::{Named, named};
+use crate::cmd::pathspec::{Everything, Kind};
+use crate::cmd::pathspec_args::{are_names, attributes, read};
 use crate::error::{CliError, CliResult};
-use arks_index::IndexEntry;
+use arks_index::Index;
+use arks_repo::Repository;
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::Path;
 
 /// What the pathspecs of an `add` select.
 pub(super) struct Resolved {
     /// The absolute literal paths, possibly none, when exclusions remove everything.
     pub paths: Vec<String>,
-    /// For each pathspec that is no exclusion: its place among them, and the paths from the top
-    /// of the work tree.
-    by_spec: Vec<(usize, Vec<String>)>,
+    /// For each pathspec that is no exclusion: how it was typed, and what it selects.
+    by_spec: Vec<(String, Selected)>,
+}
+
+enum Selected {
+    /// This path and all below it.
+    Below(String),
+    Paths(HashSet<String>),
 }
 
 impl Resolved {
-    pub(super) fn named<'a>(&'a self, specs: &'a [&String]) -> Vec<Named<'a>> {
-        let named = |(at, paths): &'a (usize, Vec<String>)| -> Named<'a> {
-            let within = |path: &str, one: &String| {
-                let rest = path.strip_prefix(one.as_str());
-                rest.is_some_and(|rest| one.is_empty() || rest.is_empty() || rest.starts_with('/'))
-            };
-            let selects = move |path: &str| paths.iter().any(|one| within(path, one));
-            (specs[*at].as_str(), Box::new(selects))
-        };
-        self.by_spec.iter().map(named).collect()
+    pub(super) fn named(&self) -> Vec<Named<'_>> {
+        self.by_spec.iter().map(selection).collect()
     }
 }
 
-struct Spec<'a> {
-    orig: &'a str,
-    top: bool,
-    exclude: bool,
-    glob: bool,
-    literal: bool,
-    magic: bool,
-    pattern: &'a str,
+fn selection((spec, selected): &(String, Selected)) -> Named<'_> {
+    match selected {
+        Selected::Below(name) => named(spec, name.clone()),
+        Selected::Paths(paths) => (spec, Box::new(move |path: &str| paths.contains(path))),
+    }
 }
 
-fn has_glob_chars(s: &str) -> bool {
-    s.contains(['*', '?', '['])
-}
-
-fn parse(orig: &str) -> CliResult<Spec<'_>> {
-    let mut spec = Spec {
-        orig,
-        top: false,
-        exclude: false,
-        glob: false,
-        literal: false,
-        magic: false,
-        pattern: orig,
-    };
-    if let Some(long) = orig.strip_prefix(":(") {
-        let Some(end) = long.find(')') else {
-            return Err(CliError::fatal(format!(
-                "Missing ')' at the end of pathspec magic in '{orig}'"
-            )));
-        };
-        for word in long[..end].split(',').filter(|w| !w.is_empty()) {
-            match word {
-                "top" => spec.top = true,
-                "exclude" => spec.exclude = true,
-                "glob" => spec.glob = true,
-                "literal" => spec.literal = true,
-                other => {
-                    return Err(CliError::fatal(format!(
-                        "pathspec magic '{other}' in '{orig}' is not supported by add"
-                    )));
-                }
-            }
-        }
-        if spec.glob && spec.literal {
-            return Err(CliError::fatal(format!(
-                "{orig}: 'literal' and 'glob' are incompatible"
-            )));
-        }
-        spec.magic = true;
-        spec.pattern = &long[end + 1..];
-    } else if orig.len() > 1 && orig.starts_with(':') {
-        let mut rest = &orig[1..];
-        loop {
-            match rest.chars().next() {
-                Some('/') => spec.top = true,
-                Some('!' | '^') => spec.exclude = true,
-                Some(':') => {
-                    rest = &rest[1..];
-                    break;
-                }
-                _ => break,
-            }
-            rest = &rest[1..];
-        }
-        spec.magic = spec.top || spec.exclude;
-        if spec.magic {
-            spec.pattern = rest;
-        }
-    }
-    Ok(spec)
-}
-
-/// Whether work-tree-relative `path` is selected by `pattern` (also relative
-/// to the top of the work tree).
-fn selects(spec: &Spec<'_>, pattern: &str, path: &str) -> bool {
-    if pattern.is_empty() {
-        return true;
-    }
-    let below = |dir: &str| {
-        path.len() > dir.len() && path.starts_with(dir) && path.as_bytes()[dir.len()] == b'/'
-    };
-    if path == pattern || below(pattern.trim_end_matches('/')) {
-        return true;
-    }
-    if spec.literal || !has_glob_chars(pattern) {
-        return false;
-    }
-    // The pattern may also name a leading directory of the path.
-    let mut candidates = vec![path];
-    candidates.extend(
-        path.match_indices('/')
-            .map(|(i, _)| &path[..i])
-            .filter(|d| !d.is_empty()),
-    );
-    candidates.into_iter().any(|c| {
-        if spec.glob {
-            // `:(glob)`: `*` stops at `/`, `**` crosses directories.
-            crate::cmd::ignore::wildmatch(pattern.as_bytes(), c.as_bytes())
-        } else {
-            // Default: fnmatch without FNM_PATHNAME, `*` also matches `/`.
-            crate::cmd::ls_remote::glob_match(pattern.as_bytes(), c.as_bytes())
-        }
-    })
-}
-
-/// Resolve globs and magic in `specs`. `None`: nothing to resolve, use the
-/// pathspecs as given.
+/// Resolve patterns and magic in `specs`. `None`: nothing to resolve, use the pathspecs as given.
 pub(super) fn resolve(
+    repo: &Repository,
     work: &Path,
-    entries: &[IndexEntry],
+    index: &Index,
     specs: &[&String],
     honour_ignore: bool,
     ignore_missing: bool,
 ) -> CliResult<Option<Resolved>> {
-    let parsed = specs
-        .iter()
-        .map(|s| parse(s))
-        .collect::<CliResult<Vec<_>>>()?;
-    let any_exclude = parsed.iter().any(|s| s.exclude);
-    // A name with glob characters that exists as a file is still that file.
-    let is_plain = |s: &Spec<'_>| {
-        !s.magic
-            && (!has_glob_chars(s.pattern)
-                || pathspec_rel(work, s.pattern)
-                    .is_ok_and(|rel| std::fs::symlink_metadata(work.join(rel)).is_ok()))
-    };
-    if !any_exclude && parsed.iter().all(is_plain) {
+    if specs.is_empty() || are_names(specs)? {
         return Ok(None);
     }
-
-    // Patterns relative to the top of the work tree.
-    let mut patterns = Vec::with_capacity(parsed.len());
-    for s in &parsed {
-        let rel = if s.top {
-            s.pattern
-                .replace('\\', "/")
-                .trim_start_matches('/')
-                .to_string()
-        } else if s.pattern.is_empty() {
-            pathspec_rel(work, ".")?
-        } else {
-            pathspec_rel(work, s.pattern)?
-        };
-        patterns.push(rel);
-    }
-
-    // Candidates: every tracked path, then the untracked files.
-    let mut candidates: Vec<String> = Vec::with_capacity(entries.len());
-    for e in entries {
-        if candidates.last() != Some(&e.path) {
-            candidates.push(e.path.clone());
-        }
-    }
-    crate::cmd::shared::collect_untracked_sorted(
-        work,
-        work,
-        entries,
-        &mut candidates,
-        honour_ignore,
-    )?;
-
-    let excluded = |path: &str| {
-        parsed
-            .iter()
-            .zip(&patterns)
-            .any(|(s, pat)| s.exclude && selects(s, pat, path))
-    };
-    let absolute = |rel: &String| match rel.as_str() {
+    let args: Vec<String> = specs.iter().map(|spec| (*spec).clone()).collect();
+    let pathspec = read(work, &args, Everything::WorkTree)?;
+    let absolute = |rel: &str| match rel {
         "" => work.to_string_lossy().into_owned(),
         rel => work.join(rel).to_string_lossy().into_owned(),
     };
-
-    let mut out: Vec<String> = Vec::new();
-    let mut by_spec = Vec::new();
-    let select = |s: &Spec<'_>, pat: &str, out: &mut Vec<String>| -> CliResult<()> {
-        // Without exclusions a literal pathspec keeps its directory meaning.
-        if !any_exclude && (s.literal || !has_glob_chars(pat)) {
-            out.push(pat.to_string());
-            return Ok(());
-        }
-        let mut matched = false;
-        for c in &candidates {
-            if selects(s, pat, c) {
-                matched = true;
-                if !excluded(c) {
-                    out.push(c.clone());
+    let missing =
+        |typed: &str| CliError::fatal(format!("pathspec '{typed}' did not match any files"));
+    if let Some(names) = pathspec.plain_names() {
+        // A name keeps its meaning of a directory. One with a `/` at its end is no file.
+        let (mut paths, mut by_spec) = (Vec::new(), Vec::new());
+        for (typed, name) in names {
+            let rel = name.trim_end_matches('/');
+            if rel != name && work.join(rel).symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+                if ignore_missing {
+                    continue;
                 }
+                return Err(missing(typed));
             }
+            paths.push(absolute(rel));
+            by_spec.push((typed.to_string(), Selected::Below(rel.to_string())));
         }
-        if !matched && !ignore_missing {
-            return Err(CliError::fatal(format!(
-                "pathspec '{}' did not match any files",
-                s.orig
-            )));
-        }
-        Ok(())
+        return Ok(Some(Resolved { paths, by_spec }));
+    }
+
+    // Every tracked path, and the untracked files. An untracked repository ends with a `/`.
+    let kind = |mode| match mode {
+        0o160_000 => Kind::Submodule,
+        _ => Kind::File,
     };
-    for (at, (s, pat)) in parsed.iter().zip(&patterns).enumerate() {
-        if !s.exclude {
-            let mut selected = Vec::new();
-            select(s, pat, &mut selected)?;
-            out.extend(selected.iter().map(absolute));
-            by_spec.push((at, selected));
+    let mut candidates: Vec<(String, Kind)> = Vec::with_capacity(index.entries.len());
+    for e in &index.entries {
+        if candidates.last().is_none_or(|(path, _)| *path != e.path) {
+            candidates.push((e.path.clone(), kind(e.mode)));
         }
     }
-    if by_spec.is_empty() {
-        // Only exclusions: they apply to the current directory.
-        let here = pathspec_rel(work, ".")?;
-        let implicit = Spec {
-            orig: ".",
-            top: false,
-            exclude: false,
-            glob: false,
-            literal: true,
-            magic: false,
-            pattern: ".",
-        };
-        for c in &candidates {
-            if selects(&implicit, &here, c) && !excluded(c) {
-                out.push(absolute(c));
-            }
+    let mut untracked = Vec::new();
+    crate::cmd::shared::collect_untracked_sorted(
+        work,
+        work,
+        &index.entries,
+        &mut untracked,
+        honour_ignore,
+    )?;
+    candidates.extend(
+        untracked
+            .into_iter()
+            .map(|path| match path.strip_suffix('/') {
+                Some(repository) => (repository.to_string(), Kind::Submodule),
+                None => (path, Kind::File),
+            }),
+    );
+
+    let attributes = attributes(repo, work, index);
+    let mut selection = pathspec.clone().selection();
+    let mut selected: Vec<(String, Kind)> = Vec::new();
+    for (path, kind) in &candidates {
+        if selection.take(path, *kind, &attributes) {
+            selected.push((path.clone(), *kind));
         }
     }
-    out.sort();
-    out.dedup();
-    let paths = out;
+    // The name of an ignored file, or of an empty directory: `add` itself says what that means.
+    let named_files = RefCell::new(Vec::new());
+    selection.accept(|name| {
+        let is_there = !name.is_empty() && work.join(name).symlink_metadata().is_ok();
+        let name = name.trim_end_matches('/');
+        if is_there && pathspec.matches(name, Kind::Submodule, &attributes) {
+            let file = (name.to_string(), Kind::Submodule);
+            named_files.borrow_mut().push(file);
+        }
+        is_there
+    });
+    if !ignore_missing {
+        let mut outcomes = selection.outcomes();
+        if let Some((typed, _)) = outcomes.find(|(_, found)| found.is_none()) {
+            return Err(missing(typed));
+        }
+    }
+    selected.extend(named_files.into_inner());
+    selected.sort_by(|(a, _), (b, _)| a.cmp(b));
+    selected.dedup_by(|(a, _), (b, _)| a == b);
+    let by_spec = pathspec.each_with_exclusions().map(|(typed, one)| {
+        let of = selected.iter();
+        let of = of.filter(|(path, kind)| one.matches(path, *kind, &attributes));
+        (
+            typed,
+            Selected::Paths(of.map(|(path, _)| path.clone()).collect()),
+        )
+    });
+    let by_spec = by_spec.collect();
+    let paths = selected.iter().map(|(path, _)| absolute(path)).collect();
     Ok(Some(Resolved { paths, by_spec }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{parse, selects};
-
-    fn hit(spec: &str, path: &str) -> bool {
-        let s = parse(spec).unwrap();
-        selects(&s, s.pattern.trim_start_matches('/'), path)
-    }
-
-    #[test]
-    fn magic_is_parsed() {
-        let s = parse(":/a").unwrap();
-        assert!(s.top && !s.exclude && s.pattern == "a");
-        let s = parse(":!new.txt").unwrap();
-        assert!(s.exclude && s.pattern == "new.txt");
-        let s = parse(":(exclude,top)d/x").unwrap();
-        assert!(s.exclude && s.top && s.pattern == "d/x");
-        let s = parse(":(glob)**/*.txt").unwrap();
-        assert!(s.glob && s.pattern == "**/*.txt");
-        assert!(!parse("plain").unwrap().magic);
-        assert!(parse(":(attr:x)a").is_err());
-        assert!(parse(":(glob").is_err());
-    }
-
-    #[test]
-    fn default_star_crosses_directories_and_glob_magic_does_not() {
-        assert!(hit("*.sh", "run.sh"));
-        assert!(hit("*.sh", "bin/run.sh"));
-        assert!(hit("e/*", "e/new"));
-        assert!(hit("e/*", "e/sub/new"));
-        assert!(!hit("e/*", "d/new"));
-        assert!(hit(":(glob)*.txt", "new.txt"));
-        assert!(!hit(":(glob)*.txt", "d/t.txt"));
-        assert!(hit(":(glob)**/*.txt", "d/t.txt"));
-        assert!(hit(":(glob)**/*.txt", "new.txt"));
-        // A literal names a file or everything below a directory.
-        assert!(hit("d", "d/t.txt"));
-        assert!(!hit("d", "dx/t.txt"));
-        assert!(!hit(":(literal)*.sh", "run.sh"));
-    }
 }
