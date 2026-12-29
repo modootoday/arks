@@ -5,7 +5,7 @@ use super::attr::{AttrValue, Attributes};
 use super::config::bool_value;
 use super::pathspec::{Everything, Pathspec, Place, Settings, below};
 use crate::error::{CliError, CliResult};
-use crate::util::cwd;
+use crate::util::{cwd, open_repo, work_tree};
 use arks_index::Index;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
@@ -88,6 +88,15 @@ pub(crate) fn read_again_at_top(
     read(work, args, everything)
 }
 
+/// [`read`] for a command that counts its arguments from the top, wherever it runs.
+pub(crate) fn read_at_top(
+    work: &Path,
+    args: &[String],
+    everything: Everything,
+) -> CliResult<Pathspec> {
+    read_in(work, work, args, everything)
+}
+
 fn read_in(
     work: &Path,
     cwd: &Path,
@@ -164,6 +173,38 @@ pub(crate) fn shown(directory: &Path) -> String {
     } else {
         text
     }
+}
+
+/// Whether a command without `--` takes `arg` as a path and not as a mistyped revision
+/// (gitcli(7)): something with that name is there, or it has wildcards or long magic. Then
+/// `:/x` is `x` at the top (outside of the work tree: `x` in the current directory), `:!x`
+/// and `:^x` are `x`, and the `--*-pathspecs` options change nothing (measured with `reset`,
+/// git 2.43.0 and 2.56.1).
+pub(crate) fn may_be_path(arg: &str) -> CliResult<bool> {
+    if arg.starts_with(":(") || arg.contains(['*', '?', '[']) {
+        return Ok(true);
+    }
+    let path = match arg.strip_prefix(":/") {
+        Some("") => return Ok(true),
+        Some(name) => {
+            let work = work_tree(&open_repo()?)?;
+            let top = if is_outside(&work)? { cwd()? } else { work };
+            top.join(name)
+        }
+        None => {
+            let name = arg.strip_prefix(":!").or_else(|| arg.strip_prefix(":^"));
+            match name.unwrap_or(arg) {
+                "" => return Ok(false),
+                name => cwd()?.join(name),
+            }
+        }
+    };
+    Ok(path.symlink_metadata().is_ok())
+}
+
+/// Whether the command was started outside of the work tree.
+pub(crate) fn is_outside(work: &Path) -> CliResult<bool> {
+    Ok(!real(&cwd()?).starts_with(real(work)))
 }
 
 /// The attributes of a path. gitattributes(5): "If the .gitattributes file is missing from

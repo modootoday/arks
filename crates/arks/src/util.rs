@@ -1,7 +1,7 @@
 //! Shared discovery / index helpers for Wave L commands.
 
 use crate::error::{CliError, CliResult};
-use arks_index::{Index, IndexError};
+use arks_index::{Checksum, Index, IndexError, IndexForm};
 use arks_object::{ObjectKind, RawObject};
 use arks_repo::Repository;
 use arks_store::ObjectFormat;
@@ -78,9 +78,7 @@ pub(crate) fn effective_git_dir() -> Option<PathBuf> {
     {
         return Some(p);
     }
-    env::var_os("GIT_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    env::var_os("GIT_DIR").map(PathBuf::from)
 }
 
 pub(crate) fn effective_work_tree() -> Option<PathBuf> {
@@ -89,9 +87,7 @@ pub(crate) fn effective_work_tree() -> Option<PathBuf> {
     {
         return Some(p);
     }
-    env::var_os("GIT_WORK_TREE")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    env::var_os("GIT_WORK_TREE").map(PathBuf::from)
 }
 
 /// The directories that the command line and the environment name, and the one the command
@@ -261,6 +257,9 @@ pub(crate) fn open_repo_unchecked() -> CliResult<Option<Repository>> {
         Err(arks_repo::RepoError::NotFound(_)) => return Ok(None),
         opened => opened?,
     };
+    if effective_work_tree().is_some_and(|dir| dir.as_os_str().is_empty()) {
+        return Err(CliError::fatal("The empty string is not a valid path"));
+    }
     if repo.bare_and_worktree_conflict() {
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| eprintln!("warning: core.bare and core.worktree do not make sense"));
@@ -483,7 +482,16 @@ pub fn work_tree_or_here(repo: &Repository, needs_one: bool) -> CliResult<PathBu
     cwd()
 }
 
+/// The index file for a command that goes through its names without [`read_index`]: the same
+/// settings end it.
+pub(crate) fn index_to_visit(repo: &Repository) -> CliResult<PathBuf> {
+    repo.index_settings()?;
+    Ok(repo.index_path())
+}
+
 pub fn read_index(repo: &Repository) -> CliResult<Index> {
+    // As in git, a value that is not accepted ends a command that only reads the index as well.
+    repo.index_settings()?;
     let path = repo.index_path();
     if let Some(first) = Index::first_read(&path, repo.oid_kind()) {
         return Ok(first?);
@@ -532,7 +540,7 @@ fn is_replaceable(repo: &Repository) -> bool {
 }
 
 pub fn write_index(repo: &Repository, index: &Index) -> CliResult<()> {
-    write_index_checked(repo, index, None)
+    write_index_checked(repo, index, index_form(repo)?, None)
 }
 
 pub fn write_index_with_cache_tree(
@@ -540,14 +548,45 @@ pub fn write_index_with_cache_tree(
     index: &Index,
     cache_tree: &arks_index::CacheTree,
 ) -> CliResult<()> {
-    write_index_checked(repo, index, Some(cache_tree))
+    write_index_checked(repo, index, index_form(repo)?, Some(cache_tree))
 }
 
+/// [`write_index`] where the command says the version.
+pub fn write_index_in(repo: &Repository, index: &Index, form: IndexForm) -> CliResult<()> {
+    write_index_checked(repo, index, form, None)
+}
+
+/// The form of an index that is changed: it keeps its version.
+pub fn index_form(repo: &Repository) -> CliResult<IndexForm> {
+    let settings = repo.index_settings()?;
+    let checksum = Checksum::left_out_if(settings.leaves_out_checksum());
+    let new_version = || settings.new_version();
+    Ok(IndexForm::at(&repo.index_path(), checksum, new_version))
+}
+
+/// The form of an index that is made anew, whatever the present one is.
+pub fn new_index_form(repo: &Repository) -> CliResult<IndexForm> {
+    let version = repo.index_settings()?.new_version();
+    index_form_of(repo, version)
+}
+
+pub fn index_form_of(repo: &Repository, version: u32) -> CliResult<IndexForm> {
+    let checksum = Checksum::left_out_if(repo.index_settings()?.leaves_out_checksum());
+    Ok(IndexForm { version, checksum })
+}
+
+/// Entries out of order, as a damaged index can have them, are written in order.
 fn write_index_checked(
     repo: &Repository,
     index: &Index,
+    form: IndexForm,
     cache_tree: Option<&arks_index::CacheTree>,
 ) -> CliResult<()> {
+    if !arks_index::entries_sorted(&index.entries) {
+        let mut index = index.clone();
+        arks_index::sort_entries(&mut index.entries);
+        return write_index_checked(repo, &index, form, None);
+    }
     let work = work_tree(repo).ok();
     let eol_cfg = std::cell::OnceCell::new();
     let unchanged = |e: &arks_index::IndexEntry| {
@@ -555,7 +594,9 @@ fn write_index_checked(
         work.as_deref()
             .is_some_and(|work| no_hidden_edit(repo, work, eol_cfg, e))
     };
-    Ok(index.write_path_checked(&repo.index_path(), repo.oid_kind(), cache_tree, &unchanged)?)
+    let path = repo.index_path();
+    index.write_path_checked(&path, form, repo.oid_kind(), cache_tree, &unchanged)?;
+    Ok(())
 }
 
 /// Whether the stat data of `e` hides no edit of its file: the file has the

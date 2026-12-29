@@ -5,7 +5,8 @@
 
 use super::put;
 use crate::cmd::attr::EolConfig;
-use crate::cmd::shared::{file_mode, index_stat_matches, read_link_git_bytes};
+use crate::cmd::file_record::FileRecords;
+use crate::cmd::shared::{file_mode, read_link_git_bytes};
 use crate::error::{CliError, CliResult};
 use arks_index::{CE_INTENT_TO_ADD, IndexEntry};
 use arks_object::{ObjectKind, RawObject};
@@ -29,6 +30,7 @@ pub(super) fn work_tree_entry(
     e: &IndexEntry,
     staged_change: bool,
     eol_cfg: &EolConfig,
+    records: FileRecords,
     (check_filemode, check_symlinks): (bool, bool),
 ) -> CliResult<Found> {
     let found = |entry, changed, beside| {
@@ -61,7 +63,7 @@ pub(super) fn work_tree_entry(
         return found(None, false, false);
     }
     let replaced_by_file = file_for_submodule || (check_symlinks && e.mode == 0o120000);
-    if replaced_by_file || !index_stat_matches(e, &meta) {
+    if replaced_by_file || !records.hold(e, &meta) {
         let raw = fs::read(&abs)?;
         let bytes = if e.mode == 0o120000 && !check_symlinks {
             raw.clone()
@@ -81,7 +83,7 @@ pub(super) fn work_tree_entry(
         };
     } else if check_filemode && e.mode != 0o120000 {
         // chmod updates st_mode/ctime without changing mtime or size, so mode
-        // must be checked even when index_stat_matches() skips content hashing.
+        // must be checked even when the content is not read.
         ent.mode = file_mode(&meta);
     }
     let changed = staged_change || ent.oid != e.oid || ent.mode != e.mode;

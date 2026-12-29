@@ -22,6 +22,7 @@ pub(crate) use untracked::{
 
 use crate::cmd::merge_driver::{MARKER, merge_content, merge_mode};
 use crate::cmd::merge_helpers::set_exec;
+use crate::cmd::written_file::{entry_of_written, record_written};
 use crate::error::{CliError, CliResult};
 use crate::util::write_index;
 use crate::write_tree::write_tree_from_index;
@@ -233,11 +234,13 @@ pub(crate) fn merge_trees_worktree(
             _ => {}
         }
     }
+    let mut fresh = Vec::new();
     for op in deferred {
         match op {
             WorkOp::Merged { path, bytes, mode } => {
                 let format = repo.object_format();
-                repo.store_mut()
+                let oid = repo
+                    .store_mut()
                     .put(format, &RawObject::new(ObjectKind::Blob, bytes.clone()))?;
                 crate::cmd::switch_tree::ensure_safe_parent_dir(work, &path)?;
                 let abs = work.join(&path);
@@ -246,6 +249,7 @@ pub(crate) fn merge_trees_worktree(
                 }
                 fs::write(&abs, bytes)?;
                 set_exec(&abs, mode)?;
+                fresh.push(entry_of_written(work, &path, oid, mode)?);
             }
             WorkOp::ConflictText { path, bytes, mode } => {
                 crate::cmd::switch_tree::ensure_safe_parent_dir(work, &path)?;
@@ -262,6 +266,9 @@ pub(crate) fn merge_trees_worktree(
                         crate::cmd::switch_tree::clear_moved(work, &path, &side.oid, &before)?;
                     }
                     write_blob(repo, work, &path, &side)?;
+                    if side.mode != 0o160000 {
+                        fresh.push(entry_of_written(work, &path, side.oid, side.mode)?);
+                    }
                 }
             }
             WorkOp::Remove(_) => {}
@@ -278,6 +285,7 @@ pub(crate) fn merge_trees_worktree(
     }
 
     records.keep(&mut entries);
+    record_written(&mut entries, fresh);
     let version = crate::cmd::marked::keep(repo, before.entries, &mut entries);
     sort_entries(&mut entries);
     let index = Index {

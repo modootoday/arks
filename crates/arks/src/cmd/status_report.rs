@@ -102,7 +102,7 @@ struct WorktreeCheckCtx<'a> {
     eol_cfg: &'a crate::cmd::attr::EolConfig,
     cwd_is_work: bool,
     format: arks_store::ObjectFormat,
-    index_mtime: Option<(u32, u32)>,
+    records: crate::cmd::file_record::FileRecords,
     check_filemode: bool,
     check_symlinks: bool,
 }
@@ -141,7 +141,7 @@ fn check_worktree_entry(
         return Ok(Some((e.path.clone(), 'M')));
     }
     // Skip re-hash when index stat cache matches and entry is not racily clean.
-    if crate::cmd::shared::index_stat_matches_clean(e, &meta, ctx.index_mtime) {
+    if ctx.records.hold(e, &meta) {
         return Ok(None);
     }
     let abs = if ctx.cwd_is_work {
@@ -152,7 +152,10 @@ fn check_worktree_entry(
     let bytes = if is_link {
         crate::cmd::shared::read_link_git_bytes(&abs)?
     } else {
-        let raw = fs::read(&abs)?;
+        // A file that cannot be read is not known to be the same.
+        let Ok(raw) = fs::read(&abs) else {
+            return Ok(Some((e.path.clone(), 'M')));
+        };
         ctx.eol_cfg
             .normalize_checkin_for_entry(ctx.repo, ctx.work, &e.path, Some(&e.oid), &raw)
             .into_owned()
@@ -173,12 +176,12 @@ pub fn collect_for(repo: &Repository, mode: Untracked, amend: bool) -> CliResult
     let work = work_tree(repo)?;
     let cwd_opt = crate::util::cwd().ok();
     let cwd_is_work = cwd_opt.as_deref() == Some(work.as_path());
+    let records = crate::cmd::file_record::FileRecords::load(repo)?;
     let index = read_index(repo)?;
     let common_dir = repo.common_dir().to_path_buf();
     let eol_cfg = crate::cmd::attr::EolConfig::load(&common_dir);
-    let repo_cfg = arks_config::ConfigSet::load(Some(&common_dir));
-    let check_filemode = cfg!(unix) && repo_cfg.get_bool("core.filemode").unwrap_or(true);
-    let check_symlinks = repo_cfg.get_bool("core.symlinks").unwrap_or(true);
+    let trusted = crate::cmd::shared::TrustedModes::of(repo);
+    let (check_filemode, check_symlinks) = (trusted.execute, trusted.links);
     let (branch, head_abbrev) = match crate::cmd::unreadable_refs::head(repo)? {
         None => (None, None),
         Some(RefTarget::Symbolic(s)) => (
@@ -285,14 +288,13 @@ pub fn collect_for(repo: &Repository, mode: Untracked, amend: bool) -> CliResult
     }
 
     let format = repo.object_format();
-    let index_mtime = crate::cmd::shared::index_file_mtime(repo);
     let check_ctx = WorktreeCheckCtx {
         repo,
         work: &work,
         eol_cfg: &eol_cfg,
         cwd_is_work,
         format,
-        index_mtime,
+        records,
         check_filemode,
         check_symlinks,
     };

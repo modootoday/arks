@@ -256,3 +256,62 @@ fn a_remote_of_one_work_tree_is_known_there() {
 fn a_remote_of_one_work_tree_does_not_count_without_the_extension() {
     as_git(stray_file, OF_ONE_WORK_TREE);
 }
+
+/// Whether the execute bit counts in `l`, when its `config.worktree` says the opposite of the
+/// shared file: with the extension the own value counts, and without it the shared one. A file
+/// with only this change is written over or not, as with git.
+#[cfg(unix)]
+#[test]
+fn whether_the_execute_bit_counts_is_a_setting_of_the_work_tree() {
+    use std::os::unix::fs::PermissionsExt;
+    let commands: &[&[&str]] = &[
+        &["read-tree", "-m", "-u", "HEAD", "other"],
+        &["checkout", "-q", "other"],
+        &["merge", "-q", "other"],
+        &["cherry-pick", "other"],
+        &["reset", "-q", "--keep", "other"],
+        &["reset", "-q", "--merge", "other"],
+        &["stash", "-q"],
+        &["commit", "-qam", "all"],
+        &["status", "--porcelain"],
+        &["diff", "--name-only"],
+    ];
+    let before = |root: &Path, own: bool, extension: bool| {
+        let file = root.join("l/a");
+        git(root, "l", &["checkout", "-q", "-b", "other"]);
+        fs::write(&file, "other\n").unwrap();
+        git(root, "l", &["commit", "-q", "-a", "-m", "other"]);
+        git(root, "l", &["checkout", "-q", "l"]);
+        if extension {
+            set(root, &[("extensions.worktreeConfig", "true")]);
+        }
+        set(
+            root,
+            &[("core.fileMode", if own { "false" } else { "true" })],
+        );
+        let text = format!("[core]\n\tfileMode = {own}\n");
+        fs::write(root.join(OWN).join("config.worktree"), text).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        // Where the bit does not count, the index learns the new time of the file: `reset` stops at
+        // an old one, which would depend on the second in which this runs.
+        run("git", root, "l", None, &["update-index", "-q", "--refresh"]);
+    };
+    for (own, extension) in [(true, true), (false, true), (true, false), (false, false)] {
+        for command in commands {
+            let (temp, stock) = (setup(), setup());
+            let [ours, theirs] =
+                [(ARKS, temp.path()), ("git", stock.path())].map(|(program, root)| {
+                    before(root, own, extension);
+                    let answer = run(program, root, "l", None, command);
+                    let files = ["-c", "core.fileMode=true", "diff", "--raw", "HEAD"];
+                    (
+                        answer,
+                        git(root, "l", &files),
+                        git(root, "l", &["ls-files", "-s"]),
+                        git(root, "l", &["log", "-1", "--format=%s %T"]),
+                    )
+                });
+            assert_eq!(ours, theirs, "{command:?}, {own}, extension {extension}");
+        }
+    }
+}

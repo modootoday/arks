@@ -90,18 +90,18 @@ pub fn remerge_pairs(
 }
 
 /// Insert `remerge <message>` after the `diff --git` line of each path.
-pub fn annotate(text: &str, msgs: &[(String, String)]) -> String {
+pub fn annotate(text: Vec<u8>, msgs: &[(String, String)]) -> Vec<u8> {
     if msgs.is_empty() {
-        return text.to_string();
+        return text;
     }
-    let mut out = String::new();
-    for line in text.split_inclusive('\n') {
-        out.push_str(line);
-        if let Some(rest) = line.strip_prefix("diff --git ") {
-            let rest = rest.trim_end_matches('\n');
+    let mut out = Vec::new();
+    for line in text.split_inclusive(|b| *b == b'\n') {
+        out.extend_from_slice(line);
+        if let Some(rest) = line.strip_prefix(b"diff --git ") {
+            let rest = rest.strip_suffix(b"\n").unwrap_or(rest);
             for (path, m) in msgs {
-                if rest.ends_with(&format!(" b/{path}")) {
-                    out.push_str(&format!("remerge {m}\n"));
+                if rest.ends_with(format!(" b/{path}").as_bytes()) {
+                    out.extend_from_slice(format!("remerge {m}\n").as_bytes());
                 }
             }
         }
@@ -115,14 +115,14 @@ mod tests {
 
     #[test]
     fn annotates_headers() {
-        let t = "diff --git a/x b/x\nindex 1..2\n";
+        let t = b"diff --git a/x b/x\nindex 1..2\n".to_vec();
         let m = vec![(
             "x".to_string(),
             "CONFLICT (content): Merge conflict in x".to_string(),
         )];
         assert_eq!(
             annotate(t, &m),
-            "diff --git a/x b/x\nremerge CONFLICT (content): Merge conflict in x\nindex 1..2\n"
+            b"diff --git a/x b/x\nremerge CONFLICT (content): Merge conflict in x\nindex 1..2\n"
         );
     }
 }

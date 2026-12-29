@@ -2,7 +2,7 @@
 
 use crate::error::IndexError;
 use crate::lock::replace_index;
-use crate::seen::{refuse_changed, wrote};
+use crate::seen::{let_go, refuse_put_back, save, wrote};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -24,12 +24,16 @@ fn time_of(path: &Path) -> Option<SystemTime> {
 }
 
 impl SavedIndex {
-    /// `None` when there is no index file.
+    /// `None` when there is no index file. [`Self::put_back`] fails when another process has
+    /// changed the entries since. What a hook changes counts as a change of this command.
+    /// One at a time for a path.
     pub fn take(path: &Path) -> Option<Self> {
         let time = time_of(path);
+        let bytes = fs::read(path).ok()?;
+        save(path, bytes.clone());
         Some(Self {
             path: path.to_path_buf(),
-            bytes: fs::read(path).ok()?,
+            bytes,
             time,
         })
     }
@@ -44,7 +48,7 @@ impl SavedIndex {
             return Ok(());
         }
         replace_index(&self.path, |file| {
-            refuse_changed(&self.path)?;
+            refuse_put_back(&self.path)?;
             self.fill(file).map_err(|e| IndexError::Io(e.to_string()))?;
             Ok(true)
         })?;
@@ -59,10 +63,19 @@ impl SavedIndex {
     }
 }
 
+impl Drop for SavedIndex {
+    fn drop(&mut self) {
+        let_go(&self.path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::SavedIndex;
-    use crate::lock::index_lock_path;
+    use crate::lock::{hold_index_lock, index_lock_path};
+    use crate::seen::{forget_seen_indexes, wrote};
+    use crate::{Index, IndexError};
+    use arks_oid::OidKind;
     use std::fs;
     use std::time::{Duration, SystemTime};
 
@@ -79,6 +92,7 @@ mod tests {
         let saved = SavedIndex::take(&path).unwrap();
 
         fs::write(&path, b"new").unwrap();
+        wrote(&path, b"new");
         let lock = index_lock_path(&path);
         fs::write(&lock, b"held").unwrap();
         assert!(saved.put_back().is_err());
@@ -95,5 +109,46 @@ mod tests {
         fs::write(&path, b"old").unwrap();
         saved.put_back().unwrap();
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), then);
+    }
+
+    #[test]
+    fn what_another_process_has_written_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index");
+        let index = |version| Index {
+            version,
+            entries: Vec::new(),
+            extensions: Vec::new(),
+        };
+        index(2).write_path(&path, OidKind::Sha1).unwrap();
+        let saved = SavedIndex::take(&path).unwrap();
+        fs::write(&path, b"of another").unwrap();
+        assert_eq!(saved.put_back(), Err(IndexError::Changed));
+        assert_eq!(fs::read(&path).unwrap(), b"of another");
+        assert!(!index_lock_path(&path).exists());
+
+        // Also when this command has gone on from it.
+        forget_seen_indexes();
+        let saved = SavedIndex::take(&path).unwrap();
+        index(4).write_path(&path, OidKind::Sha1).unwrap();
+        fs::write(&path, b"of another").unwrap();
+        let lock = hold_index_lock(&path).unwrap();
+        index(2).write_path(&path, OidKind::Sha1).unwrap();
+        drop(lock);
+        assert_eq!(saved.put_back(), Err(IndexError::Changed));
+
+        // Writes of this command alone are put back, and so is what a hook has changed.
+        let saved = SavedIndex::take(&path).unwrap();
+        for version in [4, 2, 4] {
+            let lock = hold_index_lock(&path).unwrap();
+            index(version).write_path(&path, OidKind::Sha1).unwrap();
+            drop(lock);
+        }
+        saved.put_back().unwrap();
+        assert_eq!(Index::read_path(&path, OidKind::Sha1).unwrap().version, 2);
+        fs::write(&path, b"of a hook").unwrap();
+        forget_seen_indexes();
+        saved.put_back().unwrap();
+        assert!(Index::read_path(&path, OidKind::Sha1).is_ok());
     }
 }

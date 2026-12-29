@@ -157,7 +157,7 @@ struct WorktreeRenderCtx {
 impl WorktreeRenderCtx {
     fn load(repo: &Repository) -> Option<Self> {
         let work = crate::util::work_tree(repo).ok()?;
-        let wt_ctx = crate::cmd::diffcore::sources::WorktreeSourceCtx::load(repo, &work);
+        let wt_ctx = crate::cmd::diffcore::sources::WorktreeSourceCtx::load(repo, &work).ok()?;
         let link_paths = if wt_ctx.check_symlinks {
             std::collections::HashSet::new()
         } else {

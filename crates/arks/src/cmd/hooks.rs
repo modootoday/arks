@@ -188,7 +188,15 @@ fn exec_hook_file(
     stdin: Option<&[u8]>,
     extra_envs: &[(&str, &OsStr)],
 ) -> CliResult<()> {
-    match hook_status(repo, path, name, args, stdin, extra_envs)? {
+    match hook_status(
+        &HookPlace::of(repo),
+        repo,
+        path,
+        name,
+        args,
+        stdin,
+        extra_envs,
+    )? {
         0 => Ok(()),
         code if !extra_envs.is_empty() => {
             Err(CliError::Msg(format!("hook {name} failed with {code}")))
@@ -199,6 +207,7 @@ fn exec_hook_file(
 
 /// The exit status of the hook in `path`; one that a signal ends has 128 and the signal.
 fn hook_status(
+    place: &HookPlace,
     repo: &Repository,
     path: &Path,
     name: &str,
@@ -210,7 +219,6 @@ fn hook_status(
     // Windows `sh.exe` (with Git `usr/bin` and `bin` on `PATH`) rather than
     // `bash` so we never hit the Windows System32 WSL `bash.exe` stub when
     // running `#!/bin/sh` hooks.
-    let place = HookPlace::of(repo);
     let start = |mut cmd: Command| {
         cmd.args(args);
         place.apply(&mut cmd, name);
@@ -273,7 +281,24 @@ fn through_shell(path: &Path) -> Command {
 /// Run the hook `name` and give its exit status; 0 when there is none.
 pub(crate) fn status_of_hook(repo: &Repository, name: &str, args: &[&str]) -> CliResult<i32> {
     match executable_hook_path(repo, name)? {
-        Some(path) => hook_status(repo, &path, name, args, None, &[]),
+        Some(path) => {
+            let place = HookPlace::of(repo);
+            hook_status(&place, repo, &path, name, args, None, &[])
+        }
+        None => Ok(0),
+    }
+}
+
+/// [`status_of_hook`] for a hook that starts at `place`.
+pub(crate) fn status_of_hook_at(
+    place: &HookPlace,
+    caller: &Repository,
+    repo: &Repository,
+    name: &str,
+    args: &[&str],
+) -> CliResult<i32> {
+    match executable_hook_path(caller, name)? {
+        Some(path) => hook_status(place, repo, &path, name, args, None, &[]),
         None => Ok(0),
     }
 }
@@ -311,20 +336,27 @@ pub(crate) fn run_commit_msg_hook(
     if no_verify {
         return Ok(());
     }
-    let Some(hook_path) = executable_hook_path(repo, "commit-msg")? else {
+    run_message_hook(repo, "COMMIT_EDITMSG", "commit-msg", &[], message, &[])
+}
+
+/// Run a hook that gets the message in `file` of the repository, before `args`, and may change it.
+pub(crate) fn run_message_hook(
+    repo: &Repository,
+    file: &str,
+    name: &str,
+    args: &[&str],
+    message: &mut String,
+    extra_envs: &[(&str, &OsStr)],
+) -> CliResult<()> {
+    let Some(hook_path) = executable_hook_path(repo, name)? else {
         return Ok(());
     };
-    let msg_path = repo.git_dir().join("COMMIT_EDITMSG");
+    let msg_path = repo.git_dir().join(file);
     fs::write(&msg_path, message.as_bytes()).map_err(|e| CliError::Msg(e.to_string()))?;
-    let arg_str = format_hook_arg_path(repo, &msg_path);
-    exec_hook_file(
-        repo,
-        &hook_path,
-        "commit-msg",
-        &[arg_str.as_str()],
-        None,
-        &[],
-    )?;
+    let shown = format_hook_arg_path(repo, &msg_path);
+    let mut hook_args = vec![shown.as_str()];
+    hook_args.extend(args);
+    exec_hook_file(repo, &hook_path, name, &hook_args, None, extra_envs)?;
     if let Ok(updated) = fs::read_to_string(&msg_path) {
         *message = updated;
     }
@@ -388,33 +420,14 @@ pub(crate) fn run_prepare_commit_msg_hook_with_env(
     if no_verify {
         return Ok(());
     }
-    let Some(hook_path) = executable_hook_path(repo, "prepare-commit-msg")? else {
-        return Ok(());
-    };
-    let msg_path = repo.git_dir().join("COMMIT_EDITMSG");
-    fs::write(&msg_path, message.as_bytes()).map_err(|e| CliError::Msg(e.to_string()))?;
-    let arg_str = format_hook_arg_path(repo, &msg_path);
     // Without a source (a plain `commit` that opens the editor) Git passes
     // the message file only.
-    let mut hook_args = vec![arg_str.as_str()];
-    if !source.is_empty() {
-        hook_args.push(source);
-        if let Some(s) = sha {
-            hook_args.push(s);
-        }
-    }
-    exec_hook_file(
-        repo,
-        &hook_path,
-        "prepare-commit-msg",
-        &hook_args,
-        None,
-        extra_envs,
-    )?;
-    if let Ok(updated) = fs::read_to_string(&msg_path) {
-        *message = updated;
-    }
-    Ok(())
+    let args: Vec<&str> = match source {
+        "" => Vec::new(),
+        _ => std::iter::once(source).chain(sha).collect(),
+    };
+    let name = "prepare-commit-msg";
+    run_message_hook(repo, "COMMIT_EDITMSG", name, &args, message, extra_envs)
 }
 
 /// Run `post-commit` best-effort per `githooks(5)` (exit code does not abort already-created commit).

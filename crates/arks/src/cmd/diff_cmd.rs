@@ -282,6 +282,7 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
         let cwd_is_work = crate::util::cwd().ok().is_some_and(|c| {
             diffcore::normalize_for_prefix(&c) == diffcore::normalize_for_prefix(&work)
         });
+        let wt_ctx = WorktreeSourceCtx::load(&repo, &work)?;
         let entries = read_index(&repo)?.entries;
         let mut unmerged = BTreeSet::new();
         let mut stage0 = Vec::with_capacity(entries.len());
@@ -294,8 +295,6 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
                 stage0.push(e);
             }
         }
-        let wt_ctx = WorktreeSourceCtx::load(&repo, &work);
-        let index_mtime = wt_ctx.index_mtime;
         let pairs = if stage0.len() >= 256 {
             let workers = std::thread::available_parallelism()
                 .map(|n| n.get())
@@ -317,7 +316,6 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
                                 cwd_is_work,
                                 e,
                                 true,
-                                index_mtime,
                             )? {
                                 local.push(Pair::new(Some(index_side(e)), changed));
                             }
@@ -337,14 +335,9 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
         } else {
             let mut pairs = Vec::new();
             for &e in &stage0 {
-                if let Some(changed) = worktree_side_if_changed_at_with_ctx(
-                    &repo,
-                    &wt_ctx,
-                    cwd_is_work,
-                    e,
-                    true,
-                    index_mtime,
-                )? {
+                if let Some(changed) =
+                    worktree_side_if_changed_at_with_ctx(&repo, &wt_ctx, cwd_is_work, e, true)?
+                {
                     pairs.push(Pair::new(Some(index_side(e)), changed));
                 }
             }
@@ -352,6 +345,7 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
         };
         (pairs, Vec::new(), unmerged)
     } else {
+        let wt_ctx = WorktreeSourceCtx::load(&repo, &work)?;
         let (index, unmerged) = index_entries(&repo)?;
         let index_map = || -> BTreeMap<String, Side> {
             index
@@ -360,7 +354,6 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
                 .collect()
         };
         let worktree_map = || -> CliResult<BTreeMap<String, Side>> {
-            let wt_ctx = WorktreeSourceCtx::load(&repo, &work);
             let mut m = BTreeMap::new();
             for (p, e) in &index {
                 if let Some(s) = worktree_side_with_ctx(&repo, &wt_ctx, e, true)? {

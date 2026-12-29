@@ -8,6 +8,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- `core.trustctime` and `core.checkStat` in the `config.worktree` of a linked work tree count only with `extensions.worktreeConfig`, as with git. Without it, a command that writes files could take an edited file for an unchanged one (`#1196`).
+- `core.fileMode` in the `config.worktree` of a linked work tree counts there with `extensions.worktreeConfig`, as with git: `checkout`, `merge`, `cherry-pick`, `read-tree -m -u`, `reset --keep` and `reset --merge` stop at a changed execute bit, and `status`, `diff`, `commit -a`, `stash` and `add` see it (part of `#1196`).
+- `commit -a`, `commit -i`, `commit -p` and `commit <path>` keep `index.lock` until the branch has moved, and their hooks and their editor get the lock file in `GIT_INDEX_FILE`, as with git. A `commit -p` that a hook or an empty message stops leaves the index as it was; arks had left the chosen parts staged (part of `#1946`). A hook that unsets `GIT_INDEX_FILE` and calls `add` gets git's error beside such a commit, where arks had staged the file.
+- `commit` writes the index before `pre-commit` runs, and not after it. Without an index file it makes one, as git does.
+- The editor of a commit message starts at the top of the work tree and gets `GIT_PREFIX` and `GIT_INDEX_FILE`, as with git. It had started in the directory of the caller.
+- `commit` and `stash` name an index that cannot be read before they name a lock of another command, and `stash` ends with 128 then, not with 1.
+- With `index.skipHash`, or `feature.manyFiles` without it, a written index has zeros in the place of its checksum, as with git. A value of these keys that is no boolean ends every command that reads the index with 128 (`#1993`).
+- An index that is made anew has the version of `GIT_INDEX_VERSION`, `index.version` or `feature.manyFiles`, and one that is there keeps its version, 4 as well, as with git. arks wrote version 2 always. A value of `index.version` that is no number ends every command that reads the index with 128 (`#1993`).
+- `read-tree <tree>` and `read-tree --empty` replace an index that cannot be read, as with git. They had ended with 128 (`#1993`).
+- `fsck` names an index whose entries are out of order or double and ends with 128, as with git. `rm --cached` and `checkout -b` write such an index in order; they had ended with 128 (`#1993`).
 - Two commands that change the index at the same time no longer drop each other's change while both end with status 0: `add`, `rm`, `mv`, `restore`, `checkout`, `switch`, `apply`, `stash`, `merge`, `rebase`, `cherry-pick` and the others take `index.lock` before they read the index. `reset` reads the index first and takes the lock then. Beside a lock of another command they end with git's words and status, before a file, a ref or the index has changed (`#1737`).
 - `update-index` ends with 128 and git's words when its output cannot be written, not with a crash. The files are staged, as in git (`#1737`).
 - `reset --merge <commit>` in a repository without an index keeps an edited file and ends with 128, as git does. It replaced the file and ended with 0 (`#1737`).

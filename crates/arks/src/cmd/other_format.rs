@@ -6,12 +6,32 @@ use crate::error::{CliError, CliResult};
 use arks_oid::Oid;
 use arks_repo::Repository;
 
-/// Refuse to fetch from a repository with another object format.
-pub(crate) fn refuse_fetch(repo: &Repository, src: &Repository) -> CliResult<()> {
-    let name = |r: &Repository| match r.oid_kind() {
+fn name(repo: &Repository) -> &'static str {
+    match repo.oid_kind() {
         arks_oid::OidKind::Sha1 => "sha1",
         arks_oid::OidKind::Sha256 => "sha256",
-    };
+    }
+}
+
+/// `rev-parse --show-object-format=<mode>`. There is no second format for `compat`, for which
+/// git prints an empty line then (measured: stock git 2.56.1; 2.43.0 refuses it).
+///
+/// Cite: https://git-scm.com/docs/git-rev-parse
+pub(crate) fn show(repo: &Repository, mode: &str) -> CliResult<()> {
+    match mode {
+        "storage" | "input" | "output" => println!("{}", name(repo)),
+        "compat" => println!(),
+        _ => {
+            return Err(CliError::fatal(format!(
+                "unknown mode for --show-object-format: {mode}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse to fetch from a repository with another object format.
+pub(crate) fn refuse_fetch(repo: &Repository, src: &Repository) -> CliResult<()> {
     if repo.oid_kind() == src.oid_kind() {
         return Ok(());
     }

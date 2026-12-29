@@ -11,14 +11,16 @@
 use crate::cmd::commit_amend::{leaves_nothing, show_nothing};
 use crate::cmd::commit_at_stop;
 use crate::cmd::commit_author::GivenAuthor;
+use crate::cmd::commit_lock::CommitLock;
 use crate::cmd::commit_paths::{
     check_pathspecs_known, partial_commit_blocker, stage_named_paths, unmerged_files,
 };
 use crate::cmd::commit_staged::{
-    HookIndex, after_pre_commit, move_head, staged, tree_of, tree_to_commit,
+    HookIndex, Staged, after_pre_commit, keep_tree, move_head, staged, tree_of, tree_to_commit,
 };
 use crate::cmd::core::{add_signoff, cmd_add, pathspec_rel, print_commit_summary_dated};
 use crate::cmd::dry_run_index::{self, DryRunIndex};
+use crate::cmd::hook_env::HookPlace;
 use crate::cmd::hook_points;
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse, read_pathspec_file};
 use crate::cmd::shared::{commit_signature, committer_signature, resolve_rev};
@@ -26,7 +28,6 @@ use crate::cmd::sign::{sign_commit, want_sign_commit};
 use crate::cmd::trailers::{self, Cleanup, IfExists, IfMissing, NewTrailer, Where};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree};
-use arks_index::SavedIndex;
 use arks_index::sort_entries;
 use arks_object::{Commit, ObjectKind, RawObject, Signature};
 use arks_oid::Oid;
@@ -118,11 +119,14 @@ fn run_editor(repo: &Repository, seed: &str, cleanup: Cleanup) -> CliResult<Stri
     if editor == ":" {
         return Ok(text);
     }
-    let status = crate::cmd::hooks::shell_command()
+    let mut command = crate::cmd::hooks::shell_command();
+    command
         .arg("-c")
         .arg(format!("{editor} \"$@\""))
         .arg(&editor)
-        .arg(crate::cmd::hooks::shell_path_arg(&path))
+        .arg(crate::cmd::hooks::shell_path_arg(&path));
+    HookPlace::of(repo).apply_to_editor(&mut command);
+    let status = command
         .status()
         .map_err(|e| CliError::Msg(format!("could not launch editor '{editor}': {e}")))?;
     if !status.success() {
@@ -482,7 +486,9 @@ pub(super) fn tree_map(
 
 /// Stage what the commit takes and return the index entries to commit (plus the
 /// original `Index` when committing the full stage-0 index cleanly for `TREE` stamping).
-fn prepare_index(o: &Opts) -> CliResult<(Vec<arks_index::IndexEntry>, Option<arks_index::Index>)> {
+///
+/// `lock` gets the one of the commit; a dry run has none.
+fn prepare_index(o: &Opts, lock: &mut Option<CommitLock>) -> CliResult<Staged> {
     // `--only` (the default with paths) commits HEAD plus the named paths: what
     // the merge brought into the other files would be missing from the result
     // while both parents are recorded. Git refuses too (git-commit(1)).
@@ -497,14 +503,15 @@ fn prepare_index(o: &Opts) -> CliResult<(Vec<arks_index::IndexEntry>, Option<ark
     if !o.pathspecs.is_empty() && !o.include && !o.patch && !o.interactive {
         check_pathspecs_known(&o.pathspecs)?;
     }
-    dry_run_index::refuse_locked(&open_repo()?)?;
+    let repo = open_repo()?;
+    if o.dry_run {
+        dry_run_index::refuse_locked(&repo)?;
+    } else {
+        *lock = Some(CommitLock::new(&repo, stages(o))?);
+    }
     if o.all {
         cmd_add(&["-u".into()])?;
     }
-    // git holds the lock while it asks, so that what others add does not come into the commit.
-    let asks = o.patch || o.interactive;
-    let lock = asks.then(|| crate::index_lock::keep(&open_repo()?));
-    let lock = lock.transpose()?;
     if o.patch {
         let mut a = vec!["-p".to_string(), "--".to_string()];
         a.extend(o.pathspecs.iter().cloned());
@@ -520,8 +527,6 @@ fn prepare_index(o: &Opts) -> CliResult<(Vec<arks_index::IndexEntry>, Option<ark
     }
     let repo = open_repo()?;
     let mut index = read_index(&repo)?;
-    // What others stage from here on is not in the commit.
-    drop(lock);
     // An unmerged path has no stage-0 entry, so committing now would record
     // it as deleted (#1003). Git refuses the same way (git-commit(1)), except
     // for `--dry-run`, which shows the status, and for named paths, which are
@@ -568,15 +573,26 @@ fn prepare_index(o: &Opts) -> CliResult<(Vec<arks_index::IndexEntry>, Option<ark
     Ok(staged(index, o.pathspecs.is_empty()))
 }
 
+/// Can the editor run for the message?
+fn may_ask_editor(o: &Opts) -> bool {
+    let given = !o.messages.is_empty() || o.file.is_some();
+    o.edit.unwrap_or(!given)
+}
+
+/// Does the commit stage something itself?
+fn stages(o: &Opts) -> bool {
+    o.all || o.patch || o.interactive || !o.pathspecs.is_empty()
+}
+
 /// `--dry-run` and the status formats: show what would be committed and exit 1
 /// when nothing would be. What it stages goes into an index of its own.
 fn dry_run(p: &Parsed, o: &Opts) -> CliResult<()> {
     let repo = open_repo()?;
-    let stages = o.all || o.patch || o.interactive || !o.pathspecs.is_empty();
+    let stages = stages(o);
     dry_run_index::refuse_locked(&repo)?;
     let _own_index = stages.then(|| DryRunIndex::new(&repo)).transpose()?;
     let committable = (|| -> CliResult<bool> {
-        let (entries, _) = prepare_index(o)?;
+        let (entries, _) = prepare_index(o, &mut None)?;
         let repo = open_repo()?;
         let mut index = read_index(&repo)?;
         index.entries = entries;
@@ -636,122 +652,8 @@ fn dry_run(p: &Parsed, o: &Opts) -> CliResult<()> {
     }
 }
 
-pub fn cmd_commit(args: &[String]) -> CliResult<()> {
-    let mut before = None;
-    let res = commit_with_index_snapshot(args, &mut before);
-    // A commit that fails after `-a` or paths staged content (a rejecting
-    // hook, a signing failure) leaves the index as it was: Git stages into a
-    // temporary index and discards it (#1017). Nothing is restored once a
-    // commit exists, whatever failed afterwards.
-    if res.is_err()
-        && let Some(index) = before
-        && let Err(e) = index.put_back()
-    {
-        eprintln!("warning: the index was not put back: {e}");
-    }
-    res
-}
-
-/// `before` gets the index as it is before `-a` or paths stage anything, until there is a
-/// commit.
-fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) -> CliResult<()> {
-    let p = parse(
-        "commit",
-        args,
-        crate::cmd::porcelain_opts::COMMIT,
-        Mode::default(),
-    )?;
-    let o = opts_from(&p)?;
-    if o.amend {
-        commit_at_stop::refuse_amend(&open_repo()?)?;
-    }
-    // REF-009 (M20 Cx-4): early refuse when reflog lock held (commit appends logs).
-    {
-        let repo = open_repo()?;
-        crate::reflog::refuse_if_reflog_locked(&repo, "HEAD")?;
-        if let Ok(RefTarget::Symbolic(name)) = repo.head_target() {
-            crate::reflog::refuse_if_reflog_locked(&repo, &name)?;
-        }
-    }
-    if o.dry_run {
-        return dry_run(&p, &o);
-    }
-    // The commit goes on top of this one, also when a hook moves `HEAD`.
-    let head = open_repo()?.head_oid().ok();
-    if o.amend && head.is_none() {
-        return Err(fatal("You have nothing to amend."));
-    }
-    // A bad `--author` or `--date` counts before the hook.
-    let given = GivenAuthor::read(o.author.as_deref(), o.date.as_deref())?;
-    let reword = o.fixup.as_deref().is_some_and(|f| f.starts_with("reword:"));
-    let (entries, index) = if reword {
-        // `--fixup=reword:` records only a message: the tree stays HEAD's.
-        let repo = open_repo()?;
-        dry_run_index::refuse_locked(&repo)?;
-        let mut v = Vec::new();
-        if let Ok(h) = repo.head_oid() {
-            let tree = crate::cmd::log_format::read_commit(&repo, &h)?.tree;
-            crate::cmd::plumbing::flatten_tree_to_index(&repo, &tree, "", &mut v)?;
-        }
-        (v, None)
-    } else {
-        if (o.all || !o.pathspecs.is_empty()) && !o.patch && !o.interactive {
-            *before = SavedIndex::take(&open_repo()?.index_path());
-        }
-        prepare_index(&o)?
-    };
-    let mut repo = open_repo()?;
-    let merge_heads: Vec<Oid> = fs::read_to_string(repo.git_dir().join("MERGE_HEAD"))
-        .map(|t| {
-            t.lines()
-                .filter_map(|l| Oid::from_hex(l.trim()).ok())
-                .collect()
-        })
-        .unwrap_or_default();
-    let first = tree_of(&mut repo, &entries)?;
-    let may_be_empty = !merge_heads.is_empty() || o.allow_empty || reword;
-    let paths = !o.pathspecs.is_empty() && !o.include && !o.patch && !o.interactive;
-    let whole = o.pathspecs.is_empty();
-    let staged_now = !reword && (o.all || !whole || o.patch || o.interactive);
-    let only = paths.then_some(&entries[..]);
-    let mut for_hooks = HookIndex::new(&repo, o.no_verify, only, staged_now)?;
-    let after = after_pre_commit(&repo, o.no_verify, &mut for_hooks, whole)?;
-    let prev = match head.filter(|_| o.amend) {
-        Some(h) => Some(crate::cmd::log_format::read_commit(&repo, &h)?),
-        None => None,
-    };
-    // A file or a commit that cannot be read counts before "nothing to commit".
-    let seed = message_seed(&repo, &o, prev.as_ref())?;
-    // What was staged before the hook, against the commit that is there now.
-    let nothing = !may_be_empty
-        && leaves_nothing(&repo, head.filter(|_| o.amend), first.0, entries.is_empty())?;
-    if nothing {
-        // git prints the status (what is not staged) and exits 1. For named paths that
-        // is the state on top of HEAD; the index comes back with the error.
-        if paths {
-            let mut index = read_index(&repo)?;
-            index.entries = entries;
-            crate::util::write_index(&repo, &index)?;
-        }
-        show_nothing(o.amend)?;
-        return Err(CliError::silent(1));
-    }
-    let after = after.filter(|_| !reword);
-    let tree = tree_to_commit(&mut repo, first, after, (entries, index))?;
-    let parents: Vec<Oid> = match &prev {
-        Some(c) => c.parents.clone(),
-        None => head
-            .into_iter()
-            .chain(merge_heads.iter().copied())
-            .collect(),
-    };
-    // Message.
-    let Some(seed) = seed else {
-        return Err(CliError::Exit(
-            1,
-            "Aborting commit due to empty commit message.".into(),
-        ));
-    };
+/// The message as the commit has it: `seed` with its trailers, and after the hooks and the editor.
+fn message_of(repo: &Repository, o: &Opts, seed: &Seed) -> CliResult<String> {
     let mut text = seed.text.clone();
     if o.signoff {
         text = add_signoff(&text, false);
@@ -773,14 +675,14 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
             .collect::<CliResult<Vec<_>>>()?;
         text = trailers::process(&text, &new, &trailers::Opts::default());
     }
-    prepare_message(&repo, &o, &seed, &mut text)?;
+    prepare_message(repo, o, seed, &mut text)?;
     let edited = seed.editor && editor_command().is_some();
     if seed.editor {
-        let raw = run_editor(&repo, &text, o.cleanup)?;
+        let raw = run_editor(repo, &text, o.cleanup)?;
         text = raw;
     }
     // The hook gets the message with its comments; the clean-up comes last.
-    crate::cmd::hooks::run_commit_msg_hook(&repo, o.no_verify, &mut text)?;
+    crate::cmd::hooks::run_commit_msg_hook(repo, o.no_verify, &mut text)?;
     let message = trailers::cleanup(&text, o.cleanup, edited);
     if message.trim().is_empty() && !o.allow_empty_message {
         return Err(CliError::Exit(
@@ -797,6 +699,113 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
             "Aborting commit; you did not edit the message.".into(),
         ));
     }
+    Ok(message)
+}
+
+/// REF-009 (M20 Cx-4): early refuse when reflog lock held (commit appends logs).
+fn refuse_locked_logs(repo: &Repository) -> CliResult<()> {
+    crate::reflog::refuse_if_reflog_locked(repo, "HEAD")?;
+    if let Ok(RefTarget::Symbolic(name)) = repo.head_target() {
+        crate::reflog::refuse_if_reflog_locked(repo, &name)?;
+    }
+    Ok(())
+}
+
+pub fn cmd_commit(args: &[String]) -> CliResult<()> {
+    let p = parse(
+        "commit",
+        args,
+        crate::cmd::porcelain_opts::COMMIT,
+        Mode::default(),
+    )?;
+    let o = opts_from(&p)?;
+    if o.amend {
+        commit_at_stop::refuse_amend(&open_repo()?)?;
+    }
+    refuse_locked_logs(&open_repo()?)?;
+    if o.dry_run {
+        return dry_run(&p, &o);
+    }
+    // The commit goes on top of this one, also when a hook moves `HEAD`.
+    let head = open_repo()?.head_oid().ok();
+    if o.amend && head.is_none() {
+        return Err(fatal("You have nothing to amend."));
+    }
+    // A bad `--author` or `--date` counts before the hook.
+    let given = GivenAuthor::read(o.author.as_deref(), o.date.as_deref())?;
+    let reword = o.fixup.as_deref().is_some_and(|f| f.starts_with("reword:"));
+    // What `-a` or paths stage is in `index.lock` until there is a commit (#1017).
+    let mut lock = None;
+    let (entries, index) = if reword {
+        // `--fixup=reword:` records only a message: the tree stays HEAD's.
+        let repo = open_repo()?;
+        dry_run_index::refuse_locked(&repo)?;
+        let mut v = Vec::new();
+        if let Ok(h) = repo.head_oid() {
+            let tree = crate::cmd::log_format::read_commit(&repo, &h)?.tree;
+            crate::cmd::plumbing::flatten_tree_to_index(&repo, &tree, "", &mut v)?;
+        }
+        (v, None)
+    } else {
+        prepare_index(&o, &mut lock)?
+    };
+    let mut repo = open_repo()?;
+    let merge_heads: Vec<Oid> = fs::read_to_string(repo.git_dir().join("MERGE_HEAD"))
+        .map(|t| {
+            t.lines()
+                .filter_map(|l| Oid::from_hex(l.trim()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let first = tree_of(&mut repo, &entries)?;
+    if let Some(index) = &index {
+        keep_tree(&repo, index, &first);
+    }
+    let lock = lock.and_then(CommitLock::after_writing);
+    let may_be_empty = !merge_heads.is_empty() || o.allow_empty || reword;
+    let paths = !o.pathspecs.is_empty() && !o.include && !o.patch && !o.interactive;
+    let whole = o.pathspecs.is_empty();
+    let staged_now = !reword && stages(&o);
+    let only = paths.then_some(&entries[..]);
+    let mut for_hooks = HookIndex::new(&repo, (o.no_verify, may_ask_editor(&o)), only, staged_now)?;
+    let after = after_pre_commit(&repo, o.no_verify, &mut for_hooks, whole)?;
+    let prev = match head.filter(|_| o.amend) {
+        Some(h) => Some(crate::cmd::log_format::read_commit(&repo, &h)?),
+        None => None,
+    };
+    // A file or a commit that cannot be read counts before "nothing to commit".
+    let seed = message_seed(&repo, &o, prev.as_ref())?;
+    // What was staged before the hook, against the commit that is there now.
+    let nothing = !may_be_empty
+        && leaves_nothing(&repo, head.filter(|_| o.amend), first.0, entries.is_empty())?;
+    if nothing {
+        // git prints the status (what is not staged) and exits 1. For named paths that
+        // is the state on top of HEAD; it goes with the lock.
+        if paths {
+            let mut index = read_index(&repo)?;
+            index.entries = entries;
+            crate::util::write_index(&repo, &index)?;
+        }
+        show_nothing(o.amend)?;
+        return Err(CliError::silent(1));
+    }
+    let after = after.filter(|_| !reword);
+    let tree = tree_to_commit(&mut repo, first, after, &entries)?;
+    let parents: Vec<Oid> = match &prev {
+        Some(c) => c.parents.clone(),
+        None => head
+            .into_iter()
+            .chain(merge_heads.iter().copied())
+            .collect(),
+    };
+    // Message.
+    let Some(seed) = seed else {
+        return Err(CliError::Exit(
+            1,
+            "Aborting commit due to empty commit message.".into(),
+        ));
+    };
+    let message = message_of(&repo, &o, &seed)?;
     // Author.
     let picked = commit_at_stop::picked(&repo)?;
     let mut author = author_before_options(&repo, &o, picked.as_ref(), prev.as_ref())?;
@@ -831,7 +840,10 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
     };
     let reflog_msg = format!("{what}: {subject}");
     move_head(&mut repo, head.as_ref(), &coid, &reflog_msg)?;
-    *before = None;
+    drop(for_hooks);
+    if let Some(lock) = lock {
+        lock.keep()?;
+    }
     crate::cmd::rerere::auto_rerere(&repo, None)?;
     crate::cmd::pick::leave(&repo, false);
     crate::cmd::operation::forget_merge(&repo);
@@ -841,7 +853,6 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
         let show = o.date.is_some() || taken && !o.reset_author;
         print_commit_summary_dated(&repo, &coid, Some(show))?;
     }
-    drop(for_hooks);
     hook_points::after_commit(&repo, head.as_ref().filter(|_| o.amend), &coid);
     crate::cmd::merge_autostash::bring_back(&repo)
 }

@@ -446,13 +446,13 @@ pub fn cmd_diff_index(args: &[String]) -> CliResult<()> {
         tree = read_commit(&repo, &base)?.tree;
     }
     let old = tree_sides(&repo, &tree)?;
-    let (index, unmerged) = index_entries(&repo)?;
-    let mut new: BTreeMap<String, Side> = BTreeMap::new();
     let wt_ctx = if o.cached {
         None
     } else {
-        Some(WorktreeSourceCtx::load(&repo, &work_tree(&repo)?))
+        Some(WorktreeSourceCtx::load(&repo, &work_tree(&repo)?)?)
     };
+    let (index, unmerged) = index_entries(&repo)?;
+    let mut new: BTreeMap<String, Side> = BTreeMap::new();
     for (p, e) in &index {
         match &wt_ctx {
             None => {
@@ -521,7 +521,7 @@ pub fn cmd_diff_files(args: &[String]) -> CliResult<()> {
     configured_limit(&repo, &mut o)?;
     resolve_cwd_context(&repo, &mut o)?;
     let work = work_tree(&repo)?;
-    let wt_ctx = WorktreeSourceCtx::load(&repo, &work);
+    let wt_ctx = WorktreeSourceCtx::load(&repo, &work)?;
     let (index, unmerged) = index_entries(&repo)?;
     let mut pairs = Vec::new();
     for (p, e) in &index {

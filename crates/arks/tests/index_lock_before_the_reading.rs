@@ -880,6 +880,58 @@ fn a_commit_keeps_what_others_add_meanwhile() {
     }
 }
 
+/// A commit that gets no lock leaves the index file as it is.
+#[test]
+fn a_commit_without_the_lock_does_not_touch_the_index() {
+    for line in [
+        "commit -q -a -m x",
+        "commit -q -m x -- a",
+        "commit -q -i -m x a",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        branches(dir);
+        write(dir, "a", "edited\n");
+        let head = ok(dir, "rev-parse HEAD");
+        let mut held = holder(dir);
+        let index = fs::read(dir.join(".git/index")).unwrap();
+        assert_eq!(run(dir, line).status.code(), Some(128), "{line}");
+        assert_eq!(fs::read(dir.join(".git/index")).unwrap(), index, "{line}");
+        drop(held.stdin.take());
+        assert!(held.wait().unwrap().success());
+        assert_eq!(ok(dir, "rev-parse HEAD"), head, "{line}");
+    }
+}
+
+/// The hook takes the lock away, stages another file in the index and refuses the commit.
+#[cfg(unix)]
+#[test]
+fn a_refused_commit_keeps_what_was_staged_meanwhile() {
+    use std::os::unix::fs::PermissionsExt;
+    for line in [
+        "commit -q -a -m x",
+        "commit -q -m x -- a",
+        "commit -q -i -m x a",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        branches(dir);
+        write(dir, "a", "edited\n");
+        write(dir, "h", "h\n");
+        let arks = env!("CARGO_BIN_EXE_arks");
+        let hook = dir.join(".git/hooks/pre-commit");
+        fs::create_dir_all(dir.join(".git/hooks")).unwrap();
+        let text = format!(
+            "#!/bin/sh\nrm -f .git/index.lock; unset GIT_INDEX_FILE; \"{arks}\" add h; exit 1\n"
+        );
+        fs::write(&hook, text).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(run(dir, line).status.code(), Some(1), "{line}");
+        assert_eq!(ok(dir, "diff --cached --name-only"), "h\n", "{line}");
+        assert!(!dir.join(".git/index.lock").exists(), "{line}");
+    }
+}
+
 /// A command that has the lock and waits for its input.
 fn holder(dir: &Path) -> Child {
     let mut held = command(dir);

@@ -11,22 +11,25 @@ mod checksum;
 mod entry;
 mod error;
 mod extension;
+mod form;
 mod header;
 mod index;
 mod lock;
 mod marks;
+mod record;
 mod saved;
 mod seen;
 mod young;
 
 pub use cache_tree::{CacheTree, TREE_SIGNATURE};
-pub use checksum::has_wrong_checksum;
+pub use checksum::{Checksum, has_wrong_checksum};
 pub use entry::{
     CE_EXTENDED, CE_INTENT_TO_ADD, CE_SKIP_WORKTREE, CE_STAGEMASK, CE_VALID, IndexEntry,
-    cmp_entries, entries_sorted,
+    cmp_entries, entries_sorted, wrong_order,
 };
 pub use error::IndexError;
 pub use extension::IndexExtension;
+pub use form::IndexForm;
 pub use index::{Index, sort_entries};
 pub use lock::{
     IndexLockGuard, before_index_lock, hold_index_lock, hold_index_lock_as_read,
@@ -35,6 +38,7 @@ pub use lock::{
     update_index_locked, write_index_locked,
 };
 pub use marks::has_cut_entries;
+pub use record::{RecordFields, file_times};
 pub use saved::SavedIndex;
 pub use seen::{forget_seen_indexes, index_metadata};
 

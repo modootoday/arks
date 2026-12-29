@@ -1021,96 +1021,7 @@ pub(crate) fn collapse_untracked_dirs_sorted(
     out
 }
 
-/// `(ctime_sec, ctime_nsec, mtime_sec, mtime_nsec)` for an index entry.
-/// ctime is the inode change time (`st_ctime`) git records, not the birth
-/// time. Cite: https://git-scm.com/docs/gitformat-index
-pub(crate) fn file_times(meta: &fs::Metadata) -> (u32, u32, u32, u32) {
-    let to_parts = |t: SystemTime| {
-        let dur = t.duration_since(UNIX_EPOCH).unwrap_or_default();
-        (dur.as_secs() as u32, dur.subsec_nanos())
-    };
-    let (mtime_sec, mtime_nsec) = meta.modified().ok().map(to_parts).unwrap_or((0, 0));
-    #[cfg(unix)]
-    let (ctime_sec, ctime_nsec) = {
-        use std::os::unix::fs::MetadataExt;
-        (meta.ctime() as u32, meta.ctime_nsec() as u32)
-    };
-    #[cfg(not(unix))]
-    let (ctime_sec, ctime_nsec) = meta
-        .created()
-        .ok()
-        .map(to_parts)
-        .unwrap_or((mtime_sec, mtime_nsec));
-    (ctime_sec, ctime_nsec, mtime_sec, mtime_nsec)
-}
-
-/// Pure mtime clean check shared across platforms:
-/// - Rejects smudged `(0, 0)` index entries so they always re-hash.
-/// - Rejects pre-epoch / negative timestamps.
-/// - Rejects same-second and future timestamps (`file_sec >= now_sec`) to guard
-///   against coarse kernel timer ticks (4ms Linux / 15.6ms Windows racy-git) and
-///   clock skew.
-pub(crate) fn stat_mtime_clean(
-    entry_sec: u32,
-    entry_nsec: u32,
-    file_sec: i64,
-    file_nsec: i64,
-    now_sec: u64,
-) -> bool {
-    if entry_sec == 0 && entry_nsec == 0 {
-        return false;
-    }
-    if file_sec < 0 || file_nsec < 0 {
-        return false;
-    }
-    let f_sec = file_sec as u64;
-    let f_nsec = file_nsec as u32;
-    if f_sec >= now_sec {
-        return false;
-    }
-    entry_sec == (f_sec as u32) && entry_nsec == f_nsec
-}
-
-/// Git-style index "up to date" short-circuit: matching size + mtime skips
-/// re-hash (racy-git class; claimed subset for status/diff hot paths).
-/// Cite: gitformat-index / `ce_match_stat` family in stock Git.
-pub(crate) fn index_stat_matches(entry: &arks_index::IndexEntry, meta: &fs::Metadata) -> bool {
-    let size = meta.len().min(u32::MAX as u64) as u32;
-    if entry.size != size {
-        return false;
-    }
-    let now_sec = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        stat_mtime_clean(
-            entry.mtime_sec,
-            entry.mtime_nsec,
-            meta.mtime(),
-            meta.mtime_nsec(),
-            now_sec,
-        )
-    }
-    #[cfg(not(unix))]
-    {
-        let Ok(modified) = meta.modified() else {
-            return false;
-        };
-        let Ok(dur) = modified.duration_since(UNIX_EPOCH) else {
-            return false;
-        };
-        stat_mtime_clean(
-            entry.mtime_sec,
-            entry.mtime_nsec,
-            dur.as_secs() as i64,
-            dur.subsec_nanos() as i64,
-            now_sec,
-        )
-    }
-}
+pub(crate) use arks_index::file_times;
 
 /// Index file mtime `(sec, nsec)` used to detect racily-clean index entries
 /// (primary: <https://git-scm.com/docs/racy-git>).
@@ -1118,27 +1029,6 @@ pub(crate) fn index_file_mtime(repo: &Repository) -> Option<(u32, u32)> {
     let meta = arks_index::index_metadata(&repo.index_path()).ok()?;
     let (_, _, mtime_sec, mtime_nsec) = file_times(&meta);
     Some((mtime_sec, mtime_nsec))
-}
-
-/// Racy-git aware stat short-circuit: returns `true` only when size and mtime
-/// match AND the entry's mtime is strictly older than `index_mtime`. When an
-/// entry's mtime is `>= index_mtime`, it is racily clean and callers must
-/// verify file content instead of trusting stat metadata.
-/// Primary: <https://git-scm.com/docs/racy-git>.
-pub(crate) fn index_stat_matches_clean(
-    entry: &arks_index::IndexEntry,
-    meta: &fs::Metadata,
-    index_mtime: Option<(u32, u32)>,
-) -> bool {
-    if !index_stat_matches(entry, meta) {
-        return false;
-    }
-    if let Some((idx_s, idx_ns)) = index_mtime
-        && (entry.mtime_sec, entry.mtime_nsec) >= (idx_s, idx_ns)
-    {
-        return false;
-    }
-    true
 }
 
 pub(crate) fn file_mode(meta: &fs::Metadata) -> u32 {
@@ -1168,16 +1058,19 @@ pub(crate) fn trust_filemode(repo: &Repository) -> bool {
 /// Which parts of the mode of a file in the work tree count for the index.
 #[derive(Clone, Copy)]
 pub(crate) struct TrustedModes {
-    execute: bool,
+    pub(crate) execute: bool,
     pub(crate) links: bool,
 }
 
 impl TrustedModes {
     pub(crate) fn of(repo: &Repository) -> Self {
-        let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        let shared = arks_config::ConfigSet::load(Some(repo.common_dir()));
         Self {
-            execute: cfg!(unix) && config.get_bool("core.filemode").unwrap_or(true),
-            links: config.get_bool("core.symlinks").unwrap_or(true),
+            execute: cfg!(unix)
+                && crate::util::settings(repo)
+                    .get_bool("core.filemode")
+                    .unwrap_or(true),
+            links: shared.get_bool("core.symlinks").unwrap_or(true),
         }
     }
 }
@@ -1308,61 +1201,5 @@ mod symlink_norm_tests {
             normalize_windows_symlink_target(r"\\server\share\repo"),
             "//server/share/repo"
         );
-    }
-}
-
-#[cfg(test)]
-mod stat_mtime_clean_tests {
-    use super::stat_mtime_clean;
-
-    #[test]
-    fn rejects_smudged_zero_pre_epoch_future_skew_and_coarse_racy_git() {
-        let now = 1_750_000_000u64;
-        // Normal past nanosecond timestamp matches cleanly.
-        assert!(stat_mtime_clean(
-            1_749_999_990,
-            123_456_789,
-            1_749_999_990,
-            123_456_789,
-            now
-        ));
-        // Different nsec must re-hash.
-        assert!(!stat_mtime_clean(
-            1_749_999_990,
-            123_456_789,
-            1_749_999_990,
-            123_456_790,
-            now
-        ));
-        // Smudged `(0, 0)` index entry must NEVER match clean (even if file mtime fell back to 0).
-        assert!(!stat_mtime_clean(0, 0, 0, 0, now));
-        // Pre-epoch / negative file mtime must force hash.
-        assert!(!stat_mtime_clean(0, 0, -1, 0, now));
-        assert!(!stat_mtime_clean(u32::MAX, 0, -1, 0, now));
-        // Future clock skew (> now + 1s) must force hash.
-        assert!(!stat_mtime_clean(
-            (now + 10) as u32,
-            500,
-            (now + 10) as i64,
-            500,
-            now
-        ));
-        // Same-second timestamps (even with subsec nsec) are racy-git prone under coarse kernel timers.
-        assert!(!stat_mtime_clean(
-            now as u32,
-            123_456_789,
-            now as i64,
-            123_456_789,
-            now
-        ));
-        assert!(!stat_mtime_clean(now as u32, 0, now as i64, 0, now));
-        // Coarse-second strictly in the past matches cleanly.
-        assert!(stat_mtime_clean(
-            (now - 5) as u32,
-            0,
-            (now - 5) as i64,
-            0,
-            now
-        ));
     }
 }

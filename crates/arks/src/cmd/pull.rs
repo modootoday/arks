@@ -7,10 +7,11 @@
 
 use crate::cmd::fetched_ref::Action;
 use crate::cmd::merge_autostash::has_person;
-use crate::cmd::merge_options::{Ff, cannot_fast_forward};
+use crate::cmd::merge_options::{Ff, cannot_fast_forward, makes_a_commit};
 use crate::cmd::opt_parse::{Mode, OptDef, Parsed, Takes::*, o, parse};
 use crate::cmd::pull_replay::{Aside, rebase_onto};
 use crate::cmd::shared::is_ancestor;
+use crate::cmd::switch_tree::worktree_clean;
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
 use arks_oid::Oid;
@@ -299,11 +300,13 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
         .flag("autostash")
         .unwrap_or_else(|| cfg.get_bool("merge.autostash").unwrap_or(false));
     crate::cmd::merge_unfinished::refuse_merge(&repo)?;
-    let (up_to_date, fast_forward) = how_heads_relate(&repo, head.as_ref(), &heads, no_ff)?;
+    let commits = makes_a_commit(&p.values("strategy"));
+    let (up_to_date, fast_forward) =
+        how_heads_relate(&repo, head.as_ref(), &heads, no_ff || commits)?;
     let squash = p.on("squash") && !up_to_date;
     let merge = || merge_heads(&p, &repo, &heads, head, &msg, ff_only, no_ff);
     crate::cmd::merge_autostash::after_a_squash(squash, || {
-        if !autostash || up_to_date || (ff_only && !fast_forward) {
+        if !autostash || up_to_date || (ff_only && !commits && !fast_forward) {
             return merge();
         }
         crate::cmd::merge_autostash::around(squash && !fast_forward, merge)
@@ -437,7 +440,8 @@ fn merge_heads(
             && !matches!(key, "edit" | "squash")
             && !(FF_SAFE_KEYS.contains(&key))
     });
-    if let (Some(h), [one], false, false) = (head, heads, no_ff, passthrough) {
+    let commits = no_ff || makes_a_commit(&p.values("strategy"));
+    if let (Some(h), [one], false, false) = (head, heads, commits, passthrough) {
         if h == one.oid || is_ancestor(repo, &one.oid, &h)? {
             if !quiet {
                 println!("Already up to date.");
@@ -447,9 +451,12 @@ fn merge_heads(
         if is_ancestor(repo, &h, &one.oid)? {
             let label = format!("pull {}", operands.join(" "));
             if squash {
-                return squash_fast_forward(repo, &h, &one.oid, quiet, stat);
+                squash_fast_forward(repo, &h, &one.oid, quiet, stat)?;
+            } else {
+                fast_forward(repo, &h, &one.oid, label.trim_end(), quiet, stat)?;
             }
-            return fast_forward(repo, &h, &one.oid, label.trim_end(), quiet, stat);
+            crate::cmd::hook_points::post_merge(repo, squash);
+            return Ok(());
         }
     }
     let mut merge_args: Vec<String> = vec!["--no-edit".into()];
@@ -466,6 +473,9 @@ fn merge_heads(
     }
     if p.on("-n") || p.flag("stat") == Some(false) || p.flag("summary") == Some(false) {
         merge_args.push("--no-stat".into());
+    }
+    if p.flag("verify") == Some(false) {
+        merge_args.push("--no-verify".into());
     }
     merge_args.extend(
         p.opts()
@@ -666,6 +676,7 @@ fn refuse_dirty_for_rebase(repo: &arks_repo::Repository, autostash: bool) -> Cli
         Ok(h) => crate::cmd::switch_tree::commit_files(repo, &h)?,
         Err(_) => Default::default(),
     };
+    let records = crate::cmd::file_record::FileRecords::load(repo)?;
     let index = crate::util::read_index(repo)?;
     let work = crate::util::work_tree(repo)?;
     let mut staged = index.entries.iter().filter(|e| e.stage() == 0).any(|e| {
@@ -675,31 +686,7 @@ fn refuse_dirty_for_rebase(repo: &arks_repo::Repository, autostash: bool) -> Cli
     staged |= head.len() != index.entries.iter().filter(|e| e.stage() == 0).count();
     let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     let unstaged = index.entries.iter().filter(|e| e.stage() == 0).any(|e| {
-        let abs = work.join(&e.path);
-        match std::fs::symlink_metadata(&abs) {
-            Ok(meta) if crate::cmd::merge_helpers::executable_bit_changed(repo, e, &meta) => true,
-            Ok(meta) if crate::cmd::shared::index_stat_matches(e, &meta) => false,
-            Ok(meta) if meta.file_type().is_symlink() => {
-                crate::cmd::shared::read_link_git_bytes(&abs)
-                    .ok()
-                    .and_then(|b| {
-                        arks_object::RawObject::new(arks_object::ObjectKind::Blob, b)
-                            .oid(repo.object_format())
-                            .ok()
-                    })
-                    != Some(e.oid)
-            }
-            Ok(_) => match std::fs::read(&abs) {
-                Ok(b) => {
-                    eol_cfg
-                        .worktree_blob_oid(repo, &work, &e.path, Some(&e.oid), &b)
-                        .ok()
-                        != Some(e.oid)
-                }
-                Err(_) => true,
-            },
-            Err(_) => true,
-        }
+        !worktree_clean(repo, &work, &eol_cfg, records, &e.path, Some(e)).unwrap_or(false)
     });
     if !staged && !unstaged {
         return Ok(());

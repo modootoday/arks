@@ -1,8 +1,9 @@
 //! Ref transaction helpers (`update-ref`) and object well-formedness checks (`hash-object -t`).
 
+use crate::cmd::person::log_identity;
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
-use crate::reflog::append_reflog;
+use crate::reflog::{append_reflog, log_path_for_ref};
 use arks_object::ObjectKind;
 use arks_oid::Oid;
 use arks_refs::RefTarget;
@@ -126,31 +127,29 @@ impl RefOp {
         target: &str,
         o: &RefUpdateOpts,
     ) -> CliResult<()> {
+        let Some(Some(new)) = self.new else {
+            self.write(repo, target)?;
+            return Ok(());
+        };
+        // core.logAllRefUpdates default (non-bare): heads, remotes, notes, HEAD.
+        let kinds = ["refs/heads/", "refs/remotes/", "refs/notes/"];
+        let logged = target == "HEAD" || kinds.iter().any(|kind| target.starts_with(kind));
+        let noted = logged || o.create_reflog || log_path_for_ref(repo, target).is_file();
+        // Updating the branch HEAD points at also logs HEAD (git
+        // splits the HEAD update out of the transaction).
+        let head_follows = target != "HEAD"
+            && matches!(repo.refs().read("HEAD"), Ok(RefTarget::Symbolic(ref t)) if t == target);
+        if noted || head_follows {
+            // The line is made first, before the ref is written.
+            log_identity()?;
+        }
         let current = self.write(repo, target)?;
-        if let Some(Some(new)) = self.new {
-            // core.logAllRefUpdates default (non-bare): heads, remotes, notes, HEAD.
-            let logged = |r: &str| {
-                r == "HEAD"
-                    || ["refs/heads/", "refs/remotes/", "refs/notes/"]
-                        .iter()
-                        .any(|p| r.starts_with(p))
-            };
-            let msg = o.message.as_deref().unwrap_or("");
-            let log_path = if target.starts_with("refs/") {
-                repo.common_dir().join("logs").join(target)
-            } else {
-                repo.git_dir().join("logs").join(target)
-            };
-            if logged(target) || o.create_reflog || log_path.is_file() {
-                append_reflog(repo, target, current.as_ref(), &new, msg)?;
-            }
-            // Updating the branch HEAD points at also logs HEAD (git
-            // splits the HEAD update out of the transaction).
-            let head_follows = target != "HEAD"
-                && matches!(repo.refs().read("HEAD"), Ok(RefTarget::Symbolic(ref t)) if t == target);
-            if head_follows {
-                append_reflog(repo, "HEAD", current.as_ref(), &new, msg)?;
-            }
+        let msg = o.message.as_deref().unwrap_or("");
+        if noted {
+            append_reflog(repo, target, current.as_ref(), &new, msg)?;
+        }
+        if head_follows {
+            append_reflog(repo, "HEAD", current.as_ref(), &new, msg)?;
         }
         Ok(())
     }

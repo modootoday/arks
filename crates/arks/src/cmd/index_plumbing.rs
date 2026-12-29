@@ -10,9 +10,12 @@
 
 mod refresh;
 mod unread;
+mod written;
 
+use crate::cmd::file_record::FileRecords;
 use crate::cmd::opt_parse::{self, Item, OptDef, Takes::*, o};
-use crate::cmd::shared::{TrustedModes, effective_file_mode, index_stat_matches, resolve_rev};
+use crate::cmd::shared::{TrustedModes, effective_file_mode, resolve_rev};
+use crate::cmd::switch_tree::worktree_clean;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree};
 use arks_index::{CE_EXTENDED, CE_VALID, Index, IndexEntry, IndexLockGuard, sort_entries};
@@ -24,7 +27,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use unread::{Known, has_extension, index_file_mtime, is_marked, same_stat};
+use unread::{Known, has_extension, is_marked};
+use written::{write_read_tree, write_update_index};
 
 const CE_SKIP_WORKTREE: u16 = 0x4000;
 const CE_INTENT_TO_ADD: u16 = 0x2000;
@@ -773,7 +777,7 @@ pub(crate) fn update_index(args: &[String]) -> CliResult<()> {
         })?;
         sort_entries(&mut index.entries);
         index.extensions.clear();
-        crate::util::write_index(repo, &index)?;
+        write_update_index(repo, &index, new_version)?;
     }
     // The index is written: an output that cannot be written does not change that.
     let printed = print_all(&out);
@@ -900,58 +904,24 @@ pub(crate) fn write_worktree_file(
     Ok(())
 }
 
-fn worktree_matches(repo: &Repository, work: &Path, e: &IndexEntry) -> bool {
-    let abs = work.join(&e.path);
-    let Ok(meta) = fs::symlink_metadata(&abs) else {
-        return false;
-    };
-    if index_stat_matches(e, &meta) {
-        return true;
-    }
-    let bytes = if meta.file_type().is_symlink() {
-        match crate::cmd::shared::read_link_git_bytes(&abs) {
-            Ok(b) => b,
-            Err(_) => return false,
-        }
-    } else {
-        match fs::read(&abs) {
-            Ok(b) => b,
-            Err(_) => return false,
-        }
-    };
-    RawObject::new(ObjectKind::Blob, bytes)
-        .oid(repo.object_format())
-        .map(|o| o == e.oid)
-        .unwrap_or(false)
-}
-
-/// `verify_uptodate` (unpack-trees): a missing file is fine; otherwise the
-/// full stat data (mtime, ctime, inode, owner, size, mode) must match the
-/// entry, and a racily clean entry (mtime not older than the index file) is
-/// confirmed by content.
+/// Whether a file can be written over: it is missing, or it is the unchanged file of its entry. A
+/// file that only looks changed counts as changed; an entry that was made without a look at the
+/// file, and one of the second in which the index was written, are compared by content.
 fn stat_uptodate(
     repo: &Repository,
     work: &Path,
+    eol_cfg: &crate::cmd::attr::EolConfig,
+    records: FileRecords,
     e: &IndexEntry,
-    index_mtime: Option<(u32, u32)>,
 ) -> bool {
-    let abs = work.join(&e.path);
-    let Ok(meta) = fs::symlink_metadata(&abs) else {
+    let Ok(meta) = fs::symlink_metadata(work.join(&e.path)) else {
         return true;
     };
-    // Entries written without inode/owner data (arks tree switches) cannot be
-    // stat-compared strictly; confirm them by content instead.
-    if e.ino == 0 && e.uid == 0 && e.gid == 0 && e.dev == 0 {
-        return worktree_matches(repo, work, e);
-    }
-    if !same_stat(repo, e, &meta) {
+    let is_recorded = (e.dev, e.ino, e.uid, e.gid) != (0, 0, 0, 0);
+    if is_recorded && !records.fit(e, &meta) {
         return false;
     }
-    let racy = index_mtime.is_none_or(|(s, n)| (e.mtime_sec, e.mtime_nsec) >= (s, n));
-    if racy {
-        return worktree_matches(repo, work, e);
-    }
-    true
+    worktree_clean(repo, work, eol_cfg, records, &e.path, Some(e)).unwrap_or(false)
 }
 
 pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
@@ -1005,6 +975,12 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
         true => Some(work_tree(&repo)?),
         false => work_tree(&repo).ok(),
     };
+    if !merging {
+        // Nothing of the present index stays: one that cannot be read is no obstacle.
+        Index::count_as_empty(&repo.index_path());
+    }
+    let records = FileRecords::load(&repo)?;
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     let old = match reset {
         true => crate::util::read_index_to_replace(&repo)?,
         false => read_index(&repo)?,
@@ -1036,7 +1012,6 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
     let mut result: Vec<IndexEntry> = Vec::new();
     // Paths whose work-tree file must be (re)written or removed with -u.
     let mut writes: Vec<(String, Option<Blob>)> = Vec::new();
-    let idx_mtime = index_file_mtime(&repo);
     // unpack-trees `verify_uptodate` / `verify_absent` for a changed path.
     let check_clean = |p: &str, repo: &Repository| -> CliResult<()> {
         if index_only {
@@ -1046,7 +1021,7 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
             return Ok(());
         };
         if let Some(e) = cur.get(p) {
-            if !stat_uptodate(repo, w, e, idx_mtime) {
+            if !stat_uptodate(repo, w, &eol_cfg, records, e) {
                 return Err(CliError::Exit(
                     128,
                     format!("error: Entry '{p}' not uptodate. Cannot merge."),
@@ -1110,7 +1085,8 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
                     if reset
                         && update
                         && let Some(w) = work.as_ref()
-                        && !worktree_matches(&repo, w, e)
+                        && (fs::symlink_metadata(w.join(p)).is_err()
+                            || !stat_uptodate(&repo, w, &eol_cfg, records, e))
                     {
                         writes.push((p.clone(), Some(*b)));
                         keep = zero_entry(p, b.oid, b.mode, 0);
@@ -1282,20 +1258,8 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
             }
         }
     }
-    let new_index = Index {
-        version: old.version,
-        entries: result,
-        extensions: Vec::new(),
-    };
-    match index_output {
-        Some(path) => {
-            let bytes = new_index.write(repo.oid_kind())?;
-            fs::write(path, bytes)?;
-        }
-        None => crate::util::write_index(&repo, &new_index)?,
-    }
     let _ = &mut repo;
-    Ok(())
+    write_read_tree(&repo, merging, old.version, result, index_output)
 }
 
 // ---------------------------------------------------------------------------
@@ -1406,6 +1370,8 @@ pub(crate) fn checkout_index(args: &[String]) -> CliResult<()> {
         true => Some(crate::index_lock::hold(&repo)?),
         false => None,
     };
+    let records = FileRecords::load(&repo)?;
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     let mut index = read_index(&repo)?;
     let mut names = paths
         .iter()
@@ -1434,7 +1400,6 @@ pub(crate) fn checkout_index(args: &[String]) -> CliResult<()> {
     let mut failed = false;
     let mut out = String::new();
     let mut changed = false;
-    let idx_mtime = index_file_mtime(&repo);
     let base = if prefix.is_empty() {
         work.clone()
     } else {
@@ -1528,7 +1493,10 @@ pub(crate) fn checkout_index(args: &[String]) -> CliResult<()> {
         }
         let exists = fs::symlink_metadata(&abs).is_ok();
         if exists {
-            if prefix.is_empty() && e.stage() == 0 && stat_uptodate(&repo, &work, &e, idx_mtime) {
+            if prefix.is_empty()
+                && e.stage() == 0
+                && stat_uptodate(&repo, &work, &eol_cfg, records, &e)
+            {
                 continue;
             }
             if !force {

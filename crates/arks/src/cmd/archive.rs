@@ -10,6 +10,11 @@
 //! target that the ustar header has no room for; zip: PKWARE APPNOTE (local headers, central
 //! directory, `UT` extra field, bit 11 for names in UTF-8); gzip: RFC 1952.
 
+mod output;
+mod selected;
+
+use self::output::Output;
+use self::selected::{Place, Selected};
 use crate::cmd::opt_parse::{Mode, OptDef, Takes::*, o, parse};
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
@@ -19,7 +24,6 @@ use arks_oid::Oid;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
 use std::fs;
-use std::io::{self, Write};
 
 const ARCHIVE_OPTS: &[OptDef] = &[
     o("format", ' ', Req, true),
@@ -59,47 +63,38 @@ struct Member {
 
 pub fn cmd_archive(args: &[String]) -> CliResult<()> {
     let p = parse("archive", args, ARCHIVE_OPTS, Mode::default())?;
+    let name = p.value("output");
     if p.on("list") {
-        println!("tar\ntgz\ntar.gz\nzip");
-        return Ok(());
+        let repo = open_repo().ok();
+        return Output::open(name.as_deref(), repo.as_ref())?.write(b"tar\ntgz\ntar.gz\nzip\n");
     }
-    let output = p.value("output");
-    let repo = match p.value("remote") {
-        Some(remote) => remote_repo(&remote)?,
-        None => open_repo()?,
-    };
-    // git opens (and truncates) `--output` before reading the tree-ish.
-    if let Some(path) = &output {
-        // MISC-002 (M20 Cx-5): parallel archive to same occupied prefix refuse.
-        let outp = std::path::Path::new(path);
-        if outp.exists() {
-            return Err(CliError::Msg(format!(
-                "archive output '{}' exists (MISC-002 — parallel archive/checkout-index to same prefix refuse; choose a unique path)",
-                outp.display()
-            )));
+    let (repo, output, place) = match p.value("remote") {
+        Some(remote) => {
+            let here = open_repo().ok();
+            let output = Output::open(name.as_deref(), here.as_ref())?;
+            (remote_repo(&remote)?, output, Place::Top)
         }
-        fs::write(outp, b"")?;
-    }
-    let bytes = archive_bytes(&repo, &p)?;
-    match output {
-        Some(path) => fs::write(path, bytes)?,
         None => {
-            let mut out = io::stdout().lock();
-            out.write_all(&bytes)?;
-            out.flush()?;
+            let repo = open_repo()?;
+            let output = Output::open(name.as_deref(), Some(&repo))?;
+            (repo, output, Place::Here)
         }
-    }
-    Ok(())
+    };
+    output.write(&archive_bytes(&repo, &p, place)?)
 }
 
 /// The archive stream for `args` (stock `git archive` options, no
 /// `--remote`), read from `repo`; `upload-archive` serves the same bytes.
 pub(crate) fn archive_bytes_for_args(repo: &Repository, args: &[String]) -> CliResult<Vec<u8>> {
     let p = parse("archive", args, ARCHIVE_OPTS, Mode::default())?;
-    archive_bytes(repo, &p)
+    archive_bytes(repo, &p, Place::Served)
 }
 
-fn archive_bytes(repo: &Repository, p: &crate::cmd::opt_parse::Parsed) -> CliResult<Vec<u8>> {
+fn archive_bytes(
+    repo: &Repository,
+    p: &crate::cmd::opt_parse::Parsed,
+    place: Place,
+) -> CliResult<Vec<u8>> {
     let operands = p.operands();
     let output = p.value("output");
     let format = match p.value("format") {
@@ -146,7 +141,7 @@ fn archive_bytes(repo: &Repository, p: &crate::cmd::opt_parse::Parsed) -> CliRes
         None => commit_time,
     };
     let prefix = p.value("prefix").unwrap_or_default();
-    let pathspecs: Vec<String> = operands[1..].to_vec();
+    let selected = Selected::read(repo, &tree, &operands[1..], place)?;
 
     let mut members = Vec::new();
     if prefix.ends_with('/') {
@@ -158,8 +153,10 @@ fn archive_bytes(repo: &Repository, p: &crate::cmd::opt_parse::Parsed) -> CliRes
             id: tree.to_hex(),
         });
     }
-    collect_tree(repo, &tree, "", &prefix, &pathspecs, &mut members)?;
-    for spec in &pathspecs {
+    if let Some((top, base)) = selected.tree(repo, &tree)? {
+        collect_tree(repo, &top, &base, &prefix, &selected, &mut members)?;
+    }
+    for spec in selected.names() {
         let base = spec.trim_end_matches('/');
         let hit = members.iter().any(|m| {
             let rel = m.path.strip_prefix(prefix.as_str()).unwrap_or(&m.path);
@@ -286,32 +283,12 @@ fn peel_tree(repo: &Repository, oid: &Oid) -> CliResult<(Option<(Oid, i64)>, Oid
     }
 }
 
-/// Does `path` (a file or directory) fall under one of the pathspecs?
-fn wanted(path: &str, is_dir: bool, specs: &[String]) -> (bool, bool) {
-    if specs.is_empty() {
-        return (true, true);
-    }
-    let mut take = false;
-    let mut descend = false;
-    for s in specs {
-        let s = s.trim_end_matches('/');
-        if path == s || path.starts_with(&format!("{s}/")) {
-            take = true;
-            descend = true;
-        } else if is_dir && s.starts_with(&format!("{path}/")) {
-            descend = true;
-            take = true;
-        }
-    }
-    (take, descend)
-}
-
 fn collect_tree(
     repo: &Repository,
     tree: &Oid,
     base: &str,
     prefix: &str,
-    specs: &[String],
+    selected: &Selected,
     out: &mut Vec<Member>,
 ) -> CliResult<()> {
     let obj = repo.get_object(tree)?;
@@ -324,24 +301,21 @@ fn collect_tree(
         };
         match e.mode {
             TreeMode::Tree => {
-                let (take, descend) = wanted(&rel, true, specs);
-                if take {
+                if selected.has(&rel, true) {
                     out.push(Member {
-                        path: format!("{prefix}{rel}/"),
+                        path: format!("{prefix}{}/", selected.name(&rel)),
                         data: None,
                         mode: 0o40775,
                         symlink: None,
                         id: e.oid.to_hex(),
                     });
-                }
-                if descend {
-                    collect_tree(repo, &e.oid, &rel, prefix, specs, out)?;
+                    collect_tree(repo, &e.oid, &rel, prefix, selected, out)?;
                 }
             }
             TreeMode::Gitlink => {
-                if wanted(&rel, true, specs).0 {
+                if selected.has(&rel, true) {
                     out.push(Member {
-                        path: format!("{prefix}{rel}/"),
+                        path: format!("{prefix}{}/", selected.name(&rel)),
                         data: None,
                         mode: 0o40775,
                         symlink: None,
@@ -350,7 +324,7 @@ fn collect_tree(
                 }
             }
             mode => {
-                if !wanted(&rel, false, specs).0 {
+                if !selected.has(&rel, false) {
                     continue;
                 }
                 let data = repo.get_object(&e.oid)?.payload;
@@ -362,7 +336,7 @@ fn collect_tree(
                     _ => (0o100664, None),
                 };
                 out.push(Member {
-                    path: format!("{prefix}{rel}"),
+                    path: format!("{prefix}{}", selected.name(&rel)),
                     data: if symlink.is_some() {
                         Some(Vec::new())
                     } else {

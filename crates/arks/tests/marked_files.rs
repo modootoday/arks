@@ -57,6 +57,18 @@ fn repository(root: &Path) {
     ok(root, &["commit", "-q", "-m", "one"]);
 }
 
+/// The second of the last change of `path`: its ctime, or the clock where there is no ctime.
+#[cfg(unix)]
+fn changed(path: &Path) -> i64 {
+    std::os::unix::fs::MetadataExt::ctime(&fs::metadata(path).unwrap())
+}
+
+#[cfg(not(unix))]
+fn changed(_path: &Path) -> u64 {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    now.unwrap().as_secs()
+}
+
 fn has_git() -> bool {
     Command::new("git").arg("--version").output().is_ok()
 }
@@ -81,13 +93,21 @@ fn left(program: &str, mark: &str, state: &str, args: &[&str]) -> String {
             let time = SystemTime::now() - Duration::from_secs(100_000);
             file.set_times(FileTimes::new().set_modified(time)).unwrap();
         }
-        // As long as before and with the same time; the wait is for a git that compares seconds.
+        // As long as before and with the same time, but changed in a later second: a git that
+        // compares seconds sees it. A clock that is set back can make a fixed wait too short.
         "same-size" => {
-            let time = fs::metadata(root.join("x")).unwrap().modified().unwrap();
-            std::thread::sleep(Duration::from_millis(1100));
-            write(root, "x", "manual");
-            let file = File::options().write(true).open(root.join("x")).unwrap();
-            file.set_times(FileTimes::new().set_modified(time)).unwrap();
+            let x = root.join("x");
+            let time = fs::metadata(&x).unwrap().modified().unwrap();
+            let before = changed(&x);
+            loop {
+                write(root, "x", "manual");
+                let file = File::options().write(true).open(&x).unwrap();
+                file.set_times(FileTimes::new().set_modified(time)).unwrap();
+                if changed(&x) > before {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
         #[cfg(unix)]
         "executable" => {
