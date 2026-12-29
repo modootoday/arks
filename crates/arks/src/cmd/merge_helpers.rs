@@ -264,7 +264,8 @@ pub(crate) fn merge_one_file(repo: &mut Repository, a: &[String]) -> CliResult<u
             mode: mode(bm),
             oid: parse(theirs)?,
         };
-        checkout_side(repo, &work, path, &side)?;
+        let line_ends = crate::cmd::attr::EolConfig::load(repo.common_dir());
+        checkout_side(repo, &work, &line_ends, path, &side)?;
         set_index_path(repo, path, Some(side))?;
         return Ok(0);
     }
@@ -288,7 +289,8 @@ pub(crate) fn merge_one_file(repo: &mut Repository, a: &[String]) -> CliResult<u
             mode: mode(am),
             oid: parse(ours)?,
         };
-        checkout_side(repo, &work, path, &side)?;
+        let line_ends = crate::cmd::attr::EolConfig::load(repo.common_dir());
+        checkout_side(repo, &work, &line_ends, path, &side)?;
         set_index_path(repo, path, Some(side))?;
         return Ok(0);
     }
@@ -416,6 +418,7 @@ pub(crate) fn entry_for(path: &str, s: &Side, stage: u16) -> IndexEntry {
 pub(crate) fn checkout_side(
     repo: &Repository,
     work: &Path,
+    line_ends: &crate::cmd::attr::EolConfig,
     path: &str,
     side: &Side,
 ) -> CliResult<()> {
@@ -434,7 +437,6 @@ pub(crate) fn checkout_side(
     if side.mode == 0o120000 {
         return crate::cmd::entry_mode::write_link(repo, &abs, &payload);
     }
-    let line_ends = crate::cmd::attr::EolConfig::load(repo.common_dir());
     line_ends.write_file(repo, work, path, &payload)?;
     set_exec(&abs, side.mode)
 }
@@ -564,7 +566,7 @@ pub(crate) fn trivial_merge(
     for (path, side) in &writes {
         match side {
             Some(s) => {
-                checkout_side(repo, &work, path, s)?;
+                checkout_side(repo, &work, &eol_cfg, path, s)?;
                 written.push(entry_of_written(&work, path, s.oid, s.mode)?);
             }
             None => {
