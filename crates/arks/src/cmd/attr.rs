@@ -199,15 +199,13 @@ fn has_bare_cr(data: &[u8]) -> bool {
 /// `working-tree-encoding`).
 pub(crate) fn has_filter(repo: &arks_repo::Repository, work: &Path, rel: &str) -> bool {
     let attrs = Attributes::load(work, repo.git_dir(), rel).for_path(rel);
+    if names_an_encoding(&attrs) {
+        return true;
+    }
     let value = |name: &str| match attrs.get(name) {
         Some(AttrValue::Value(v)) if !v.is_empty() => Some(v.as_str()),
         _ => None,
     };
-    if value("working-tree-encoding")
-        .is_some_and(|v| !["utf-8", "utf8"].contains(&v.to_ascii_lowercase().as_str()))
-    {
-        return true;
-    }
     value("filter").is_some_and(|name| {
         let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
         name == "lfs"
@@ -216,6 +214,20 @@ pub(crate) fn has_filter(repo: &arks_repo::Repository, work: &Path, rel: &str) -
                     .is_some_and(|command| !command.trim().is_empty())
             })
     })
+}
+
+/// Whether `working-tree-encoding` names another encoding than UTF-8 for `rel`.
+pub(crate) fn has_encoding(repo: &arks_repo::Repository, work: &Path, rel: &str) -> bool {
+    names_an_encoding(&Attributes::load(work, repo.git_dir(), rel).for_path(rel))
+}
+
+fn names_an_encoding(attrs: &BTreeMap<String, AttrValue>) -> bool {
+    match attrs.get("working-tree-encoding") {
+        Some(AttrValue::Value(v)) => {
+            !["", "utf-8", "utf8"].contains(&v.to_ascii_lowercase().as_str())
+        }
+        _ => false,
+    }
 }
 
 /// Cached repository EOL config (`core.autocrlf`, `core.eol`) shared across
