@@ -15,7 +15,7 @@ mod untracked;
 
 pub(crate) use base_tree::{merge_base_tree, tree_of_bases};
 pub(crate) use check::may_merge_in_worktree;
-pub(crate) use edited::{edited, mode_counts, stays, touched};
+pub(crate) use edited::{edited, is_merged_by_lines, mode_counts, stays, touched};
 pub(crate) use untracked::{
     ignored_in_the_way, in_the_place_of, is_tracked_by_other_case, refused_as, untracked_in_the_way,
 };
@@ -458,7 +458,13 @@ fn merge_path_sides(
             if !conflicted {
                 let oid =
                     RawObject::new(ObjectKind::Blob, merged.clone()).oid(repo.object_format())?;
-                plan.entries.push(stage0(path, &Side { mode, oid }));
+                let side = Side { mode, oid };
+                if ours_at_target && side == *y && !labels.merged_as_stored {
+                    // Git does not touch the file then, also with an edit in it. `resolve` does.
+                    plan.ops.push(take(&mut plan.entries, path, y, true));
+                    return Ok(());
+                }
+                plan.entries.push(stage0(path, &side));
                 plan.ops.push(WorkOp::Merged {
                     path: path.to_string(),
                     bytes: merged,

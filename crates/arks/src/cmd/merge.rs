@@ -827,17 +827,18 @@ fn refuse_dirty_tracked(
 }
 
 /// Paths whose blob or file mode differs between the trees of `a` and `b`, except those
-/// that `b` left as they are in `base`: there the merge keeps the file of `a`.
+/// that `b` left as they are in `base`: there the merge keeps the file of `a`. Where both
+/// changed the lines, the merge itself looks for an edit.
 fn touched_paths(
     repo: &mut arks_repo::Repository,
     o: &MergeOpts,
     a: &arks_oid::Oid,
     b: &arks_oid::Oid,
 ) -> CliResult<std::collections::HashSet<String>> {
-    use crate::cmd::switch_tree::moves_submodule;
+    use crate::cmd::{merge_engine, switch_tree::moves_submodule};
     let base = match o.subtree_shift {
         Some(_) => None,
-        None => crate::cmd::merge_engine::merge_base_tree(repo, a, b)?,
+        None => merge_engine::merge_base_tree(repo, a, b)?,
     };
     let base = match base {
         Some(tree) => crate::cmd::switch_tree::commit_files(repo, &tree)?,
@@ -848,7 +849,10 @@ fn touched_paths(
     let work = work_tree(repo)?;
     let stays = |k: &String| match o.subtree_shift {
         Some(_) => false,
-        None => crate::cmd::merge_engine::stays(&work, k, [&base, &x, &y]),
+        None => {
+            let sides = [&base, &x, &y];
+            merge_engine::stays(&work, k, sides) || merge_engine::is_merged_by_lines(k, sides)
+        }
     };
     Ok(x.keys()
         .chain(y.keys())
