@@ -161,7 +161,7 @@ pub fn cmd_ws(args: &[String]) -> CliResult<()> {
 /// cannot be listed counts as not empty, so nothing is written into it.
 ///
 /// Cite: <https://git-scm.com/docs/git-worktree>.
-fn refuse_non_empty_target_dir(target_dir: &Path) -> CliResult<()> {
+pub(super) fn refuse_non_empty_target_dir(target_dir: &Path) -> CliResult<()> {
     if !target_dir.exists() {
         return Ok(());
     }
@@ -175,6 +175,25 @@ fn refuse_non_empty_target_dir(target_dir: &Path) -> CliResult<()> {
         "workspace directory `{}` already exists and is not empty; choose a new or empty directory (nothing was written)",
         target_dir.display()
     )))
+}
+
+/// Refuse a new workspace under the name of one that is there.
+pub(crate) fn refuse_existing(repo: &Repository, ws_id: &str) -> CliResult<()> {
+    let existing_rec = load_workspace_record(repo.common_dir(), ws_id).ok();
+    if let Some(rec) = existing_rec.as_ref()
+        && workspace_worktree_missing(repo, rec)
+    {
+        // Stale entry (#951): keep it, and name the command that clears it.
+        return Err(CliError::Msg(format!(
+            "workspace `{ws_id}` already exists but its worktree is missing (stale entry, e.g. after `git worktree remove`); clear it with `arks ws remove {ws_id}`, then spawn again, or choose a different workspace id"
+        )));
+    }
+    if existing_rec.is_some() || colocated::linked_worktree_admin_dir(repo, ws_id).exists() {
+        return Err(CliError::Msg(format!(
+            "workspace `{ws_id}` already exists; remove it first (`arks ws remove {ws_id}`) or choose a different workspace id"
+        )));
+    }
+    Ok(())
 }
 
 fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
@@ -368,20 +387,7 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
     let _ws_lock =
         arks_kinetic::acquire_workspace_lock(repo.common_dir(), &ws_id, "workspace spawn")
             .map_err(|e| CliError::Msg(e.to_string()))?;
-    let existing_rec = load_workspace_record(repo.common_dir(), &ws_id).ok();
-    if let Some(rec) = existing_rec.as_ref()
-        && workspace_worktree_missing(&repo, rec)
-    {
-        // Stale entry (#951): keep it, and name the command that clears it.
-        return Err(CliError::Msg(format!(
-            "workspace `{ws_id}` already exists but its worktree is missing (stale entry, e.g. after `git worktree remove`); clear it with `arks ws remove {ws_id}`, then spawn again, or choose a different workspace id"
-        )));
-    }
-    if existing_rec.is_some() || colocated::linked_worktree_admin_dir(&repo, &ws_id).exists() {
-        return Err(CliError::Msg(format!(
-            "workspace `{ws_id}` already exists; remove it first (`arks ws remove {ws_id}`) or choose a different workspace id"
-        )));
-    }
+    refuse_existing(&repo, &ws_id)?;
     if let Some(ref dir) = resolved_target_dir {
         refuse_non_empty_target_dir(dir)?;
     }

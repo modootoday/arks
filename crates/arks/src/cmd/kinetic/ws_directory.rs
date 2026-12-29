@@ -1,6 +1,6 @@
 //! A workspace whose files are in a directory: its commit, and what `sandbox promote` keeps.
 
-use super::ws::ensure_within_workspace_root;
+use super::ws::{ensure_within_workspace_root, refuse_existing, refuse_non_empty_target_dir};
 use super::{colocated, ws_changes};
 use crate::cmd::shared::is_ancestor;
 use crate::error::{CliError, CliResult};
@@ -12,7 +12,40 @@ use arks_repo::Repository;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// The name of a new sandbox, and its directory when it has one.
+type Place = (String, Option<PathBuf>);
+
+/// The places of new sandboxes, `count` of them with names that begin with `prefix`. Refuses, before
+/// one is made, when a workspace of such a name exists or a directory is not empty. The names are
+/// locked as long as the second value lives.
+pub(super) fn reserve(
+    repo: &Repository,
+    (prefix, count): (&str, usize),
+    use_cow: bool,
+    dir: Option<&Path>,
+) -> CliResult<(Vec<Place>, Vec<arks_kinetic::LaneLockGuard>)> {
+    let mut places = Vec::with_capacity(count);
+    let mut locks = Vec::with_capacity(count);
+    for n in 0..count {
+        let id = format!("{prefix}-{n:02}");
+        colocated::validate_workspace_id(&id)?;
+        let lock = arks_kinetic::acquire_workspace_lock(repo.common_dir(), &id, "sandbox fork");
+        locks.push(lock.map_err(|e| CliError::Msg(e.to_string()))?);
+        refuse_existing(repo, &id)?;
+        let place = use_cow.then(|| match dir {
+            Some(dir) => dir.to_path_buf(),
+            None => colocated::default_external_workspace_root(repo, &format!("{id}-wt")),
+        });
+        if let Some(place) = &place {
+            colocated::validate_external_workspace_dir(repo, place)?;
+            refuse_non_empty_target_dir(place)?;
+        }
+        places.push((id, place));
+    }
+    Ok((places, locks))
+}
 
 /// The commit that the directory is at.
 fn head(repo: &Repository, id: &str) -> Option<Oid> {

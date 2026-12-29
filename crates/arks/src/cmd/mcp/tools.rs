@@ -9,6 +9,7 @@ use crate::cmd::kinetic::lane::{
     format_lease_held_error, is_lane_lease_required, lease_covers_path,
 };
 use crate::cmd::kinetic::undo_op::undo_steps_in_repo;
+use crate::cmd::kinetic::ws::refuse_existing;
 use crate::cmd::kinetic::ws_submodules::cleanup_workspace_submodule_keeps;
 use crate::cmd::kinetic::{
     build_revset_ctx, colocated, default_actor, flatten_tree_local, load_view_and_dag,
@@ -708,6 +709,9 @@ fn tool_sandbox_spawn(ctx: &McpContext, args: &Map<String, Value>) -> Result<Val
         validate_identifier("sparse profile name", p)?;
     }
     let (repo, kstore, _) = open_kinetic_for_write(&ctx.repo_path, false, &default_actor())?;
+    let _lock = arks_kinetic::acquire_workspace_lock(repo.common_dir(), name, "sandbox spawn")
+        .map_err(exec_err)?;
+    refuse_existing(&repo, name).map_err(exec_err)?;
     let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore).map_err(exec_err)?;
     let cur_ws = colocated::workspace_id_for_repo(&repo);
     let base_oid = match opt_str(args, "from")? {

@@ -370,3 +370,42 @@ fn remove_keeps_what_is_not_committed_in_memory() {
     ok(&repo, &["ws", "remove", "w"]);
     assert!(!tree.exists());
 }
+
+#[test]
+fn fork_does_not_replace_a_workspace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("a");
+    repository(&repo);
+    ok(&repo, &["ws", "spawn", "s-01", "--in-memory"]);
+    ok(
+        &repo,
+        &["sandbox", "write", "s-01", "h", "--content", "1\n"],
+    );
+    let fork = ["sandbox", "fork", "--prefix", "s", "--count"];
+    let is_free = || !ok(&repo, &["ws", "list"]).contains("s-00");
+    for how in ["--in-memory", "--cow"] {
+        let error = refused(&repo, &[&fork[..], &["2", how]].concat());
+        assert!(error.contains("`s-01` already exists"), "{error}");
+        // Not even the first one is made, whose name is free.
+        assert!(is_free(), "{how}");
+    }
+    let spawn = serde_json::json!({ "name": "s-01" });
+    let reply = tool(&repo, "arks_sandbox_spawn", spawn);
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert_eq!(ok(&repo, &["ws", "exec", "s-01", "--read", "h"]), "1\n");
+
+    // A directory with files in it, in the place that is taken without `--dir` and with it.
+    let taken = tmp.path().join(".arks-workspaces/a/s-00-wt");
+    fs::create_dir_all(&taken).unwrap();
+    fs::write(taken.join("g"), "mine\n").unwrap();
+    for place in [&[][..], &["--dir", taken.to_str().unwrap()]] {
+        let error = refused(&repo, &[&fork[..], &["1", "--cow"], place].concat());
+        assert!(error.contains("not empty"), "{error}");
+        assert_eq!(fs::read_to_string(taken.join("g")).unwrap(), "mine\n");
+        assert!(is_free());
+    }
+
+    ok(&repo, &["sandbox", "discard", "--all"]);
+    ok(&repo, &["ws", "remove", "s-01", "--force"]);
+    ok(&repo, &[&fork[..], &["2", "--in-memory"]].concat());
+}

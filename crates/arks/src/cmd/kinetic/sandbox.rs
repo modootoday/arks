@@ -360,9 +360,8 @@ fn cmd_sandbox_fork(args: &[String]) -> CliResult<()> {
 
     // OD-1: `arks sandbox` enables Kinetic mode automatically.
     let (repo, kstore, _) = open_kinetic_and_sync(false)?;
-    if let Some(ref dir) = dir_override {
-        colocated::validate_external_workspace_dir(&repo, dir)?;
-    }
+    let dir = dir_override.as_deref();
+    let (places, _locks) = ws_directory::reserve(&repo, (&prefix, count), use_cow, dir)?;
     let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore)?;
     let cur_ws = colocated::workspace_id_for_repo(&repo);
     let base_oid = match from_rev.as_deref() {
@@ -417,14 +416,8 @@ fn cmd_sandbox_fork(args: &[String]) -> CliResult<()> {
     }
 
     let mut spawned: Vec<ForkedSandboxRow> = Vec::with_capacity(count);
-    for idx in 0..count {
-        let id = format!("{prefix}-{idx:02}");
-        if use_cow {
-            let wt_dir = match dir_override.clone() {
-                Some(d) => d,
-                None => colocated::default_external_workspace_root(&repo, &format!("{id}-wt")),
-            };
-            colocated::validate_external_workspace_dir(&repo, &wt_dir)?;
+    for (id, wt_dir) in places {
+        if let Some(wt_dir) = wt_dir {
             let cow_src = primary_wt.as_deref();
             materialize_sparse_cone(
                 &repo,
