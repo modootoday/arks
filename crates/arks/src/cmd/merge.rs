@@ -549,8 +549,13 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     }
     let lock = hold_to_merge(&repo)?;
     let touched = touched_paths(&mut repo, o, &head, &theirs)?;
-    refuse_dirty_tracked(&repo, &touched)?;
     let strategy = o.strategy.clone().unwrap_or_else(|| "ort".to_string());
+    if let Err(refusal) = refuse_dirty_tracked(&repo, &touched) {
+        if !matches!(strategy.as_str(), "resolve" | "octopus") {
+            crate::cmd::sparse_checkout::after_a_refused_merge()?;
+        }
+        return Err(refusal);
+    }
     let work = work_tree(&repo)?;
     let mut trivial = false;
     let tree = if strategy == "ours" {
