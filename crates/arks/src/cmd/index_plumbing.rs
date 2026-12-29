@@ -11,6 +11,7 @@
 mod outside;
 mod refresh;
 mod unread;
+mod worktree_file;
 mod written;
 
 use crate::cmd::file_record::FileRecords;
@@ -31,6 +32,8 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use unread::{Known, has_extension, is_marked};
+use worktree_file::write_converted_worktree_file;
+pub(crate) use worktree_file::write_worktree_file;
 use written::{write_read_tree, write_update_index};
 
 const CE_SKIP_WORKTREE: u16 = 0x4000;
@@ -850,90 +853,6 @@ fn tree_files(repo: &Repository, rev: &str) -> CliResult<BTreeMap<String, Blob>>
             )
         })
         .collect())
-}
-
-/// [`write_worktree_file`] for a tracked path of the work tree: regular
-/// files get their line endings and `ident`, as `git checkout-index` and
-/// `git read-tree -u` write them.
-fn write_converted_worktree_file(
-    repo: &Repository,
-    work: &Path,
-    rel: &str,
-    abs: &Path,
-    oid: &Oid,
-    mode: u32,
-) -> CliResult<()> {
-    write_worktree_file(repo, abs, oid, mode)?;
-    if mode & 0o170000 != 0o100000 {
-        return Ok(());
-    }
-    let blob = repo.get_object(oid)?;
-    let out = crate::cmd::attr::EolConfig::load(repo.git_dir()).normalize_checkout(
-        work,
-        repo.git_dir(),
-        rel,
-        &blob.payload,
-    );
-    if out.as_ref() != blob.payload.as_slice() {
-        fs::write(abs, out.as_ref())?;
-    }
-    Ok(())
-}
-
-/// Write a blob to the work tree (files, executables, symlinks).
-pub(crate) fn write_worktree_file(
-    repo: &Repository,
-    abs: &Path,
-    oid: &Oid,
-    mode: u32,
-) -> CliResult<()> {
-    if let Some(parent) = abs.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    if let Ok(meta) = fs::symlink_metadata(abs) {
-        if meta.file_type().is_dir() {
-            fs::remove_dir_all(abs)?;
-        } else {
-            fs::remove_file(abs)?;
-        }
-    }
-    let blob = repo.get_object(oid)?;
-    if mode == 0o120000 {
-        let symlinks_enabled = arks_config::ConfigSet::load(Some(repo.git_dir()))
-            .get_bool("core.symlinks")
-            .unwrap_or(true);
-        if symlinks_enabled {
-            #[cfg(unix)]
-            {
-                let target = String::from_utf8_lossy(&blob.payload).to_string();
-                std::os::unix::fs::symlink(target, abs)?;
-                return Ok(());
-            }
-            #[cfg(windows)]
-            {
-                let target = String::from_utf8_lossy(&blob.payload).into_owned();
-                match std::os::windows::fs::symlink_file(&target, abs) {
-                    Ok(()) => return Ok(()),
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::PermissionDenied
-                            || e.raw_os_error() == Some(1314) => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
-        }
-    }
-    if mode == 0o160000 {
-        fs::create_dir_all(abs)?;
-        return Ok(());
-    }
-    fs::write(abs, &blob.payload)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perm = if mode == 0o100755 { 0o755 } else { 0o644 };
-        fs::set_permissions(abs, fs::Permissions::from_mode(perm))?;
-    }
-    Ok(())
 }
 
 /// Whether a file can be written over: it is missing, or it is the unchanged file of its entry. A
