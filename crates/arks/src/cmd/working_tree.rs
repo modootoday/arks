@@ -7,12 +7,13 @@ use crate::cmd::merge_reset::{
     Asks, keep_or_merge_check, merge_reset_tree, prepare_keep, reset_failed,
 };
 use crate::cmd::mv_target;
+use crate::cmd::path_options;
 use crate::cmd::reset_args;
 use crate::cmd::reset_head::{self, move_head, on_unborn_branch};
 use crate::cmd::shared::head_blob_map;
 use crate::cmd::start_directory;
 use crate::cmd::switch_tree::worktree_clean;
-use crate::cmd::unmerged_paths::{Unmerged, check_options};
+use crate::cmd::unmerged_paths::{Unmerged, check_options, targets_of_restore};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, rel_path_from_worktree, work_tree, write_index};
 use arks_index::{Index, IndexEntry, sort_entries};
@@ -25,7 +26,7 @@ use std::path::Path;
 pub fn cmd_restore(args: &[String]) -> CliResult<()> {
     crate::cmd::branch::guess_config()?;
     // Every option of `git restore -h`. Cite: https://git-scm.com/docs/git-restore
-    use crate::cmd::opt_parse::{Mode, parse, read_pathspec_file};
+    use crate::cmd::opt_parse::{Mode, parse};
     let p = parse(
         "restore",
         args,
@@ -37,8 +38,7 @@ pub fn cmd_restore(args: &[String]) -> CliResult<()> {
     {
         return Err(CliError::fatal(format!("unknown conflict style '{style}'")));
     }
-    let staged = p.on("staged");
-    let worktree = p.on("worktree") || !staged;
+    let (staged, worktree) = targets_of_restore(&p);
     let source = p.value("source");
     if staged || source.is_some() {
         let repo = open_repo()?;
@@ -46,18 +46,10 @@ pub fn cmd_restore(args: &[String]) -> CliResult<()> {
     }
     let mut paths = p.args();
     paths.extend(p.after_dashdash());
-    if let Some(f) = p.value("pathspec-from-file") {
-        if !paths.is_empty() {
-            return Err(CliError::fatal(
-                "'--pathspec-from-file' and pathspec arguments cannot be used together",
-            ));
-        }
-        paths = read_pathspec_file(&f, p.on("pathspec-file-nul"))?;
-    } else if p.on("pathspec-file-nul") {
-        return Err(CliError::fatal(
-            "the option '--pathspec-file-nul' requires '--pathspec-from-file'",
-        ));
+    if p.on("patch") {
+        path_options::check_patch(&p, !paths.is_empty(), source.is_some())?;
     }
+    let paths = path_options::pathspecs_from(&p, paths)?;
     if p.on("patch") {
         return crate::cmd::interactive_patch::cmd_restore_patch(
             p.value("source").as_deref(),
@@ -68,6 +60,9 @@ pub fn cmd_restore(args: &[String]) -> CliResult<()> {
     }
     if paths.is_empty() {
         return Err(CliError::fatal("you must specify path(s) to restore"));
+    }
+    for path in &paths {
+        crate::cmd::core::refuse_empty_pathspec(path)?;
     }
     check_options(&p, source.is_some())?;
     let unmerged = Unmerged::from_options(&p, p.on("ignore-unmerged"))?;
@@ -93,7 +88,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
     // `[<tree-ish>] [--] <pathspec>...`; every option of `git reset -h`.
     // Cloud drop-in §O: pathspec form, detached HEAD, tree modes, git output lines.
     // Cite: https://git-scm.com/docs/git-reset
-    use crate::cmd::opt_parse::{Mode, parse, read_pathspec_file};
+    use crate::cmd::opt_parse::{Mode, parse};
     let p = parse(
         "reset",
         args,
@@ -105,8 +100,17 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
     let mut repo = open_repo()?;
     let unborn = on_unborn_branch(&repo)?;
     let dashdash = args.iter().any(|a| a == "--");
-    let named = reset_args::read(&repo, &p.args(), dashdash, p.after_dashdash(), unborn)?;
-    if p.on("patch") {
+    let patch = p.on("patch");
+    let named = reset_args::read(
+        &repo,
+        &p.args(),
+        dashdash,
+        p.after_dashdash(),
+        unborn,
+        patch,
+    )?;
+    if patch {
+        path_options::check_reset_patch(&p)?;
         let mut a = vec!["-p".to_string()];
         a.extend(p.args());
         a.push("--".to_string());
@@ -115,18 +119,10 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
     }
     let intent = p.on("intent-to-add");
     let quiet = quiet || p.on("no-refresh");
-    let (rev, mut paths) = (named.revision, named.paths);
-    if let Some(f) = p.value("pathspec-from-file") {
-        if !paths.is_empty() {
-            return Err(CliError::fatal(
-                "'--pathspec-from-file' and pathspec arguments cannot be used together",
-            ));
-        }
-        paths = read_pathspec_file(&f, p.on("pathspec-file-nul"))?;
-    } else if p.on("pathspec-file-nul") {
-        return Err(CliError::fatal(
-            "the option '--pathspec-file-nul' requires '--pathspec-from-file'",
-        ));
+    let (rev, paths) = (named.revision, named.paths);
+    let paths = path_options::pathspecs_from(&p, paths)?;
+    if paths.is_empty() {
+        path_options::check_intent_to_add(&p, mode)?;
     }
     // On a branch without a commit, `HEAD` stands for no files.
     let unborn = unborn && rev == "HEAD";
