@@ -566,6 +566,7 @@ pub(crate) fn head_if_born(repo: &arks_repo::Repository) -> CliResult<Option<Oid
 /// options say about a merge or a rebase. Staged files that `theirs` lacks stay.
 pub(crate) fn start_branch(repo: &arks_repo::Repository, theirs: &Oid) -> CliResult<()> {
     let work = crate::util::work_tree(repo)?;
+    crate::cmd::start_directory::keep();
     crate::cmd::in_the_way::refuse_ignored(repo, &work, (None, theirs), ("merge", "merge"))?;
     start_at(repo, theirs)
 }
