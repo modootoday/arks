@@ -8,6 +8,7 @@
 //! The `resolve`, `recursive`, `ort` and `subtree` strategies refuse more
 //! than one head (`Merge with strategy <s> failed.`, exit 2).
 
+use crate::cmd::commit_cleanup;
 use crate::cmd::hook_points;
 use crate::cmd::merge_helpers::trivial_merge;
 use crate::cmd::merge_message::{MessageRules, leave_open, message_of_merge};
@@ -16,6 +17,7 @@ use crate::cmd::merge_strategies::{OctopusRemote, index_tree, octopus, tree_of};
 use crate::cmd::merge_tree::commit_to_merge;
 use crate::cmd::shared::is_ancestor;
 use crate::cmd::squash_message;
+use crate::cmd::trailers::Cleanup;
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
 use arks_object::{Commit, ObjectKind, RawObject};
@@ -262,12 +264,12 @@ fn merged_tree(
                     let heads: Vec<Oid> = kept.iter().map(|(_, oid)| *oid).collect();
                     if o.squash {
                         squash_message::write(repo, head, &heads)?;
-                        let conflicts = conflicts_text(repo)?;
+                        let conflicts = conflicts_text(repo, o)?;
                         std::fs::write(repo.git_dir().join("MERGE_MSG"), conflicts)?;
                         drop(lock);
                         hook_points::end_of_squash(repo);
                     } else {
-                        let msg = message_for(repo, kept, o)? + &conflicts_text(repo)?;
+                        let msg = message_for(repo, kept, o)? + &conflicts_text(repo, o)?;
                         leave_open(repo, &msg, &heads, o.rules.no_ff)?;
                     }
                     println!("Automatic merge failed; fix conflicts and then commit the result.");
@@ -326,11 +328,11 @@ fn message_for(repo: &Repository, kept: &[(String, Oid)], o: &ManyOpts) -> CliRe
 }
 
 /// What `MERGE_MSG` says of the files with a conflict.
-fn conflicts_text(repo: &Repository) -> CliResult<String> {
+fn conflicts_text(repo: &Repository, o: &ManyOpts) -> CliResult<String> {
     let index = crate::util::read_index(repo)?;
     let unmerged = index.entries.iter().filter(|e| e.stage() > 0);
     let mut paths: Vec<&str> = unmerged.map(|e| e.path.as_str()).collect();
     paths.dedup();
-    let lines = paths.iter().map(|path| format!("#\t{path}\n"));
-    Ok("\n# Conflicts:\n".to_string() + &lines.collect::<String>())
+    let is_cut = o.rules.cleanup == Cleanup::Scissors;
+    Ok(commit_cleanup::conflicts(paths, is_cut))
 }

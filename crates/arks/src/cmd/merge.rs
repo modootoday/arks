@@ -4,6 +4,7 @@
 //! Fs-1: FF + `--no-ff` when FF-capable.
 //! Fs-2: diverged three-way merge (clean or conflicted index).
 
+use crate::cmd::commit_cleanup;
 use crate::cmd::hook_points;
 use crate::cmd::in_the_way::refuse_ignored;
 use crate::cmd::merge_autostash::{after_a_squash, around, bring_back, forget, keep_as_entry};
@@ -13,6 +14,7 @@ use crate::cmd::merge_options::makes_a_commit;
 use crate::cmd::shared::{commit_signature, current_branch_name, is_ancestor};
 use crate::cmd::squash_message;
 use crate::cmd::switch_tree::{of_a_merge, two_way_switch};
+use crate::cmd::trailers::Cleanup;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
 use arks_object::{Commit, ObjectKind, RawObject};
@@ -31,7 +33,7 @@ struct MergeOpts {
     log: Option<usize>,
     message: Option<String>,
     edit: bool,
-    cleanup: crate::cmd::trailers::Cleanup,
+    cleanup: Cleanup,
     strategy: Option<String>,
     into_name: Option<String>,
     quiet: bool,
@@ -133,10 +135,8 @@ pub(crate) fn merge_after(
             "options '--squash' and '--commit.' cannot be used together",
         ));
     }
-    let cleanup = match p.value("cleanup") {
-        Some(v) => crate::cmd::trailers::parse_cleanup(&v)?,
-        None => crate::cmd::trailers::Cleanup::Default,
-    };
+    let settings = crate::util::settings(&open_repo()?);
+    let cleanup = commit_cleanup::mode(&settings, p.value("cleanup").as_deref())?;
     let log = match p.last("log") {
         None => None,
         Some(None) => Some(20),
@@ -635,10 +635,8 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
                 result.merged_lines(p).into_iter().for_each(tell);
             }
         } else {
-            let list: String = (result.conflicts.iter())
-                .map(|c| format!("#\t{c}\n"))
-                .collect();
-            let list = format!("\n# Conflicts:\n{list}");
+            let is_cut = o.cleanup == Cleanup::Scissors;
+            let list = commit_cleanup::conflicts(&result.conflicts, is_cut);
             if o.squash {
                 squash_message::write(&repo, &head, &[theirs])?;
                 std::fs::write(repo.git_dir().join("MERGE_MSG"), list)?;
