@@ -3,7 +3,9 @@
 use crate::cmd::branch::restore_paths_mode;
 use crate::cmd::file_record::FileRecords;
 use crate::cmd::marked::{self, Refusal};
-use crate::cmd::merge_reset::{keep_or_merge_check, merge_reset_tree, prepare_keep, reset_failed};
+use crate::cmd::merge_reset::{
+    Asks, keep_or_merge_check, merge_reset_tree, prepare_keep, reset_failed,
+};
 use crate::cmd::mv_target;
 use crate::cmd::reset_args;
 use crate::cmd::reset_head::{self, move_head, on_unborn_branch};
@@ -167,7 +169,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         return Err(reset_head::nothing_to_keep(&rev));
     }
     if mode == "keep" {
-        keep_or_merge_check(&repo, &work, &target, true, &reset_failed(&rev))?;
+        keep_or_merge_check(&repo, &work, &target, Asks::Keep, &reset_failed(&rev))?;
     }
     let prior_index = index.entries;
     let old = repo.head_oid().ok();
@@ -183,7 +185,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
             crate::cmd::switch_tree::enter_over_staged(&repo, &work, &target)?;
         }
         "merge" => {
-            merge_reset_tree(&repo, &work, &target, &reset_failed(&rev))?;
+            merge_reset_tree(&repo, &work, &target, Asks::Merge, &reset_failed(&rev))?;
         }
         "hard" => {
             reset_tree_paths(&repo, &work, &target, &prior_index, Refusal::Reset(&rev))?;

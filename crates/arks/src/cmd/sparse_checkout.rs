@@ -463,7 +463,12 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
     let files = match crate::cmd::reset_head::reset_mode(args) {
         Some("soft") | None => return result,
         Some("hard") => result.is_ok(),
-        Some("keep" | "merge") => result.is_ok() && moved,
+        Some("keep" | "merge") => {
+            // What the index has no record of is not known to be unchanged (measured, git 2.43.0
+            // and 2.56.1).
+            let stays = crate::cmd::merge_reset::never_statted;
+            return result.and_then(|()| restore_sparsity(true, &before, stays));
+        }
         Some(_) => false,
     };
     if !files && !moved {

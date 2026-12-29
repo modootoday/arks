@@ -17,6 +17,16 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
+/// What asks whether a reset can keep the edits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Asks {
+    Keep,
+    Merge,
+    /// The way back of a stopped operation, which looks into a file that the index has no
+    /// record of.
+    Back,
+}
+
 /// How git ends when `reset` refuses to move to `rev`.
 pub(crate) fn reset_failed(rev: &str) -> String {
     format!("Could not reset index file to revision '{rev}'.")
@@ -33,9 +43,10 @@ pub(crate) fn keep_or_merge_check(
     repo: &Repository,
     work: &Path,
     target: &Oid,
-    keep: bool,
+    asks: Asks,
     fatal: &str,
 ) -> CliResult<()> {
+    let keep = asks == Asks::Keep;
     let mode_counts = mode_counts(repo);
     let head = match repo.head_oid() {
         Ok(h) => crate::cmd::switch_tree::commit_files(repo, &h)?,
@@ -87,7 +98,16 @@ pub(crate) fn keep_or_merge_check(
                 Ok(m) if e.mode == 0o160000 && t.is_none_or(|t| t.1 == 0o160000) => {
                     m.is_dir() || m.is_file()
                 }
-                Ok(_) if !keep && !is_marked(e) && never_statted(e) => !edited(repo, work, e)?,
+                // For `--merge` such an entry of `HEAD` itself counts as edited (measured, git
+                // 2.43.0 and 2.56.1).
+                Ok(_)
+                    if !keep
+                        && (i != h || asks == Asks::Back)
+                        && !is_marked(e)
+                        && never_statted(e) =>
+                {
+                    !edited(repo, work, e)?
+                }
                 Ok(m) => {
                     looks_the_same(e, &m, records, mode_counts)
                         && (records.is_older(e) || !edited(repo, work, e)?)
@@ -288,11 +308,12 @@ pub(crate) fn merge_reset_tree(
     repo: &Repository,
     work: &Path,
     target: &Oid,
+    asks: Asks,
     fatal: &str,
 ) -> CliResult<()> {
     // Before the first file is touched: another command may write the index.
     let _lock = crate::index_lock::keep(repo)?;
-    keep_or_merge_check(repo, work, target, false, fatal)?;
+    keep_or_merge_check(repo, work, target, asks, fatal)?;
     let tgt = crate::cmd::switch_tree::commit_files(repo, target)?;
     let index = read_index(repo)?;
     // Unmerged paths are known to the index too: one the target does not

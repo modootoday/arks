@@ -14,7 +14,7 @@ use self::left::clear_state;
 use self::lock::hold_to_pick;
 use crate::cmd::commit_cleanup;
 use crate::cmd::merge_engine::{Favor, MergeLabels, Renames, merge_trees_worktree, refused_as};
-use crate::cmd::merge_reset::{merge_reset_tree, reset_failed};
+use crate::cmd::merge_reset::{Asks, merge_reset_tree, reset_failed};
 use crate::cmd::opt_parse::{Mode, Parsed, parse};
 use crate::cmd::shared::{abbrev_hex, committer_signature, resolve_rev};
 use crate::cmd::switch_tree::{commit_files, two_way_switch, worktree_clean};
@@ -920,7 +920,13 @@ fn abort(op: Op) -> CliResult<()> {
     };
     let head = repo.head_oid()?;
     let work = work_tree(&repo)?;
-    merge_reset_tree(&repo, &work, &target, &reset_failed(&target.to_hex()))?;
+    merge_reset_tree(
+        &repo,
+        &work,
+        &target,
+        Asks::Back,
+        &reset_failed(&target.to_hex()),
+    )?;
     left::set_orig_head(&repo, &head)?;
     let moved = format!("reset: moving to {}", target.to_hex());
     update_head(&repo, &head, &target, &moved)?;
@@ -937,7 +943,7 @@ fn skip(op: Op) -> CliResult<()> {
     let work = work_tree(&repo)?;
     let (failed, verb) = (reset_failed(&head.to_hex()), op.name());
     let fatal = format!("{failed}\nerror: failed to skip the commit\nfatal: {verb} failed");
-    merge_reset_tree(&repo, &work, &head, &fatal)?;
+    merge_reset_tree(&repo, &work, &head, Asks::Back, &fatal)?;
     left::set_orig_head(&repo, &head)?;
     for f in ["CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_MSG", "AUTO_MERGE"] {
         let _ = fs::remove_file(repo.git_dir().join(f));

@@ -303,6 +303,7 @@ fn merge_sequencer_op(op: &str) -> CliResult<()> {
                 &repo,
                 &work,
                 &head,
+                crate::cmd::merge_reset::Asks::Back,
                 &crate::cmd::merge_reset::reset_failed("HEAD"),
             )
             .inspect_err(|_| forget(&repo))?;
