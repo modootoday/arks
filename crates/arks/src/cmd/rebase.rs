@@ -31,6 +31,7 @@ mod state;
 pub(super) mod upstream;
 
 use self::changes::with_line;
+use crate::cmd::commit_cleanup;
 use crate::cmd::hook_points;
 use crate::cmd::merge_engine::{Favor, MergeLabels, Renames, merge_trees_worktree};
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse};
@@ -1280,10 +1281,8 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
             msg.push('\n');
         }
         if run.is_none() {
-            msg.push_str("\n# Conflicts:\n");
-            for p in &result.conflicts {
-                msg.push_str(&format!("#\t{p}\n"));
-            }
+            let is_cut = commit_cleanup::cuts(&crate::util::settings(&repo), None);
+            msg.push_str(&commit_cleanup::conflicts(&result.conflicts, is_cut));
         }
         let _ = fs::write(git_dir.join("MERGE_MSG"), &msg);
         if let Some(run) = &run {

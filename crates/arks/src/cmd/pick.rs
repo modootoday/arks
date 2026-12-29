@@ -12,6 +12,7 @@
 
 use self::left::clear_state;
 use self::lock::hold_to_pick;
+use crate::cmd::commit_cleanup;
 use crate::cmd::merge_engine::{Favor, MergeLabels, Renames, merge_trees_worktree, refused_as};
 use crate::cmd::merge_reset::{merge_reset_tree, reset_failed};
 use crate::cmd::opt_parse::{Mode, Parsed, parse};
@@ -712,10 +713,8 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
         }
     }
     if !result.conflicts.is_empty() {
-        msg.push_str("\n# Conflicts:\n");
-        for p in &result.conflicts {
-            msg.push_str(&format!("#\t{p}\n"));
-        }
+        let is_cut = commit_cleanup::cuts(&crate::util::settings(&repo), o.cleanup.as_deref());
+        msg.push_str(&commit_cleanup::conflicts(&result.conflicts, is_cut));
         fs::write(git_dir.join("MERGE_MSG"), &msg)?;
         write_head_file(keep_head_file)?;
         return Err(CliError::Exit(

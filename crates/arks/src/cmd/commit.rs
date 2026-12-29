@@ -11,6 +11,7 @@
 use crate::cmd::commit_amend::{leaves_nothing, show_nothing};
 use crate::cmd::commit_at_stop;
 use crate::cmd::commit_author::GivenAuthor;
+use crate::cmd::commit_cleanup;
 use crate::cmd::commit_lock::CommitLock;
 use crate::cmd::commit_paths::{
     check_pathspecs_known, partial_commit_blocker, stage_named_paths, unmerged_files,
@@ -99,10 +100,11 @@ pub(crate) fn with_notes(seed: &str, cleanup: Cleanup) -> String {
     }
     // Lines with `#` stay in the message here, so the notes stand below the line that ends it.
     if cleanup == Cleanup::Scissors {
-        text.push('\n');
-        text.push_str(trailers::SCISSORS);
-        text.push_str("\n# Do not modify or remove the line above.\n");
-        text.push_str("# Everything below it will be ignored.\n");
+        // A command that stopped may have written them.
+        if !text.contains(&commit_cleanup::cut_line()) {
+            text.push('\n');
+            text.push_str(&commit_cleanup::cut_line());
+        }
         return text;
     }
     text.push_str("\n# Please enter the commit message for your changes.");
@@ -209,10 +211,8 @@ fn opts_from(p: &Parsed) -> CliResult<Opts> {
             "--reset-author can be used only with -C, -c or --amend.",
         ));
     }
-    let cleanup = match p.value("cleanup") {
-        Some(v) => trailers::parse_cleanup(&v)?,
-        None => Cleanup::Default,
-    };
+    let config = crate::util::settings(&open_repo()?);
+    let cleanup = commit_cleanup::mode(&config, p.value("cleanup").as_deref())?;
     let mut pathspecs = p.args();
     pathspecs.extend(p.after_dashdash());
     if let Some(f) = p.value("pathspec-from-file") {
@@ -790,7 +790,9 @@ pub(super) fn scan_staged_commit_secrets(
 
 /// `seed` with its trailers, after the hooks and the editor and before the clean-up.
 fn message_of(repo: &Repository, o: &Opts, seed: &Seed) -> CliResult<String> {
-    let mut text = seed.text.clone();
+    // What is added to the message stands above a line with scissors, in every mode.
+    let (text, below) = commit_cleanup::at_the_cut(&seed.text);
+    let mut text = text.to_string();
     if o.signoff {
         text = add_signoff(&text, false);
     }
@@ -811,6 +813,7 @@ fn message_of(repo: &Repository, o: &Opts, seed: &Seed) -> CliResult<String> {
             .collect::<CliResult<Vec<_>>>()?;
         text = trailers::process(&text, &new, &trailers::Opts::default());
     }
+    text.push_str(below);
     prepare_message(repo, o, seed, &mut text)?;
     if seed.editor {
         let raw = run_editor(repo, &text, o.cleanup)?;

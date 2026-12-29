@@ -28,6 +28,7 @@ pub mod commit;
 mod commit_amend;
 mod commit_at_stop;
 pub(crate) mod commit_author;
+mod commit_cleanup;
 pub mod commit_graph;
 mod commit_lock;
 mod commit_mark;

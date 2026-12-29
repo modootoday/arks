@@ -5,6 +5,7 @@
 //! Primary: <https://git-scm.com/docs/git-pull>,
 //! <https://git-scm.com/docs/git-fmt-merge-msg> (merge message shape).
 
+use crate::cmd::commit_cleanup;
 use crate::cmd::fetched_ref::Action;
 use crate::cmd::merge_autostash::has_person;
 use crate::cmd::merge_options::{Ff, cannot_fast_forward, makes_a_commit};
@@ -288,14 +289,7 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
     let (ff_only, no_ff) = (ff == Ff::Only, ff == Ff::Never);
 
     let msg = message_of(&p, &repo, &cfg, &heads)?;
-    if let Some(mode) = p.value("cleanup")
-        && !matches!(
-            mode.as_str(),
-            "strip" | "whitespace" | "verbatim" | "scissors" | "default"
-        )
-    {
-        return Err(CliError::fatal(format!("Invalid cleanup mode {mode}")));
-    }
+    commit_cleanup::mode(&cfg, p.value("cleanup").as_deref())?;
     let autostash = p
         .flag("autostash")
         .unwrap_or_else(|| cfg.get_bool("merge.autostash").unwrap_or(false));
