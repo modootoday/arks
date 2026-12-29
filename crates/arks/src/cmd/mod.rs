@@ -198,6 +198,7 @@ pub mod status_report;
 pub mod submodule;
 pub mod submodule_state;
 pub mod subtree;
+mod switch_goal;
 pub mod switch_tree;
 pub mod tag;
 pub mod trailers;

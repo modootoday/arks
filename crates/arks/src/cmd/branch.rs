@@ -52,6 +52,8 @@ struct SwitchOpts {
     keeps_tree: bool,
     /// `--no-overwrite-ignore`.
     keeps_ignored: bool,
+    /// `-m` or `--conflict=<style>`.
+    merges: bool,
     /// `--discard-changes` without `-f`: an untracked file is not given up.
     keeps_untracked: bool,
 }
@@ -88,6 +90,9 @@ fn switch_opts(p: &Parsed, force_key: &str) -> CliResult<SwitchOpts> {
         detach: p.on("detach"),
         keeps_tree: force_key != "force" || (p.opts().count() == 1 && p.value("-b").is_some()),
         keeps_ignored: p.flag("overwrite-ignore") == Some(false),
+        merges: p
+            .flag("merge")
+            .unwrap_or_else(|| p.value("conflict").is_some()),
         keeps_untracked: p.on("discard-changes") && !p.on("force"),
         track,
         guess: match p.flag("guess") {
@@ -243,13 +248,7 @@ fn create_and_switch(
         Vec::new()
     } else {
         operation::refuse_unmerged(&repo)?;
-        move_files(
-            &repo,
-            &work,
-            last_commit(&repo).as_ref(),
-            &oid,
-            o.keeps_ignored,
-        )?
+        move_files(&repo, &work, last_commit(&repo).as_ref(), &oid, o)?
     };
     drop(lock);
     let from = crate::reflog::head_label(&repo);
@@ -646,9 +645,7 @@ fn switch_branch(name: &str, o: &SwitchOpts) -> CliResult<()> {
     } else if !(same_oid && index_populated) {
         let work = work_tree(&repo)?;
         let head = last_commit(&repo);
-        if !first_checkout(&repo, &work, head.as_ref(), &oid, o.keeps_ignored)? {
-            carried = crate::cmd::switch_tree::two_way_switch(&repo, &work, head.as_ref(), &oid)?;
-        }
+        carried = move_files(&repo, &work, head.as_ref(), &oid, o)?;
     }
     let was_current = matches!(repo.head_target(), Ok(RefTarget::Symbolic(ref s)) if *s == full);
     let from = crate::reflog::head_label(&repo);
@@ -700,13 +697,7 @@ fn detach_to(rev: Option<&str>, o: &SwitchOpts) -> CliResult<()> {
         give_up_edits(&repo, &work, &oid, o)?;
         Vec::new()
     } else {
-        move_files(
-            &repo,
-            &work,
-            last_commit(&repo).as_ref(),
-            &oid,
-            o.keeps_ignored,
-        )?
+        move_files(&repo, &work, last_commit(&repo).as_ref(), &oid, o)?
     };
     let from = crate::reflog::head_label(&repo);
     repo.refs_mut().update("HEAD", &oid, None)?;

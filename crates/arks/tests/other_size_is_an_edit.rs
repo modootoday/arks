@@ -56,7 +56,8 @@ fn make_old(file: &Path) {
     file.set_modified(time).unwrap();
 }
 
-/// `main` with a stash, `other`, which changes `a`, and `undo`, which takes that back.
+/// `main` with a stash, `other`, which changes `a`, `undo`, which takes that back,
+/// and `gone` without `a`.
 fn setup(dir: &Path, before: Before) {
     let a = dir.join("a");
     fs::create_dir(dir).unwrap();
@@ -75,6 +76,9 @@ fn setup(dir: &Path, before: Before) {
     git(dir, &["checkout", "-q", "-b", "undo"]);
     fs::write(&a, "a\nb\n").unwrap();
     git(dir, &["commit", "-q", "-a", "-m", "undo"]);
+    git(dir, &["checkout", "-q", "-b", "gone"]);
+    git(dir, &["rm", "-q", "a"]);
+    git(dir, &["commit", "-q", "-m", "gone"]);
     git(dir, &["checkout", "-q", "main"]);
     fs::write(&a, "stash\n").unwrap();
     git(dir, &["stash", "-q"]);
@@ -201,6 +205,34 @@ fn other_line_ends_go_to_the_stash() {
         let list = git(&dir, &["stash", "list"]);
         assert_eq!(list.lines().count(), 2, "{program}: {list}");
         assert_eq!(git(&dir, &["status", "--porcelain"]), "", "{program}");
+    }
+}
+
+#[test]
+fn other_line_ends_are_nothing_to_merge() {
+    if !has_stock_git() {
+        return;
+    }
+    let goes_on: [&[&str]; 6] = [
+        &["checkout", "-m", "gone"],
+        &["checkout", "-m", "other"],
+        &["checkout", "-m", "-b", "new", "other"],
+        &["checkout", "-m", "--detach", "other"],
+        &["checkout", "--conflict=diff3", "other"],
+        &["switch", "-m", "other"],
+    ];
+    for args in goes_on {
+        for before in [Before::LineEnds, Before::NoRecord] {
+            // The lines that git prints differ between 2.43.0 and 2.56.1.
+            let (arks, stock) = (outcome(ARKS, before, args), outcome("git", before, args));
+            assert_eq!((arks.0, &arks.2, arks.3), (stock.0, &stock.2, stock.3));
+            let file = if args.contains(&"gone") {
+                ""
+            } else {
+                "other\r\n"
+            };
+            assert_eq!((stock.0, &*stock.2), (true, file), "{args:?}");
+        }
     }
 }
 
