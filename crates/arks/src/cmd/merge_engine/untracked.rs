@@ -110,6 +110,85 @@ pub(super) fn files_written(ops: &[WorkOp], keep: bool) -> impl Iterator<Item = 
     })
 }
 
+/// Take the files and submodules out of `ops` that are new and outside of the sparse patterns:
+/// they are not written, whatever stands there. A conflict is. Gives their names, and the texts
+/// that a merge has made of them.
+pub(super) fn leave_outside(
+    repo: &Repository,
+    work: &Path,
+    ops: &mut Vec<WorkOp>,
+    keep: bool,
+) -> CliResult<(HashSet<String>, Vec<Vec<u8>>)> {
+    if !crate::cmd::sparse_checkout::is_sparse(repo) {
+        return Ok(Default::default());
+    }
+    let index = crate::util::read_index(repo)?;
+    let known: HashSet<&str> = index.entries.iter().map(|e| e.path.as_str()).collect();
+    let left = new_outside(repo, work, ops, keep, &known);
+    let left: HashSet<String> = left.into_iter().map(str::to_owned).collect();
+    let mut texts = Vec::new();
+    for op in std::mem::take(ops) {
+        match op {
+            WorkOp::Merged { path, bytes, .. } if left.contains(&path) => texts.push(bytes),
+            WorkOp::Write { path, .. } if left.contains(&path) => {}
+            op => ops.push(op),
+        }
+    }
+    Ok((left, texts))
+}
+
+/// The files and submodules that `ops` bring outside of the sparse patterns and that are not in
+/// the index, which has the names `known`.
+fn new_outside<'a>(
+    repo: &Repository,
+    work: &Path,
+    ops: &'a [WorkOp],
+    keep: bool,
+    known: &HashSet<&str>,
+) -> HashSet<&'a str> {
+    let new = ops.iter().filter_map(|op| match op {
+        WorkOp::Write { ours, .. } if keep && *ours => None,
+        WorkOp::Merged { path, .. } | WorkOp::Write { path, .. } => Some(path.as_str()),
+        _ => None,
+    });
+    let new = new.filter(|path| !known.contains(path));
+    crate::cmd::marked::names_outside(repo, work, new)
+}
+
+/// Refuse, before anything is changed, to write over what the user has outside of the sparse
+/// patterns, ignored or not: in the directory of a submodule that becomes a file, and with
+/// `writes_new` in the place of a new file.
+pub(super) fn refuse_outside(
+    repo: &Repository,
+    work: &Path,
+    ops: &[WorkOp],
+    keep: bool,
+    writes_new: bool,
+) -> CliResult<()> {
+    if !crate::cmd::sparse_checkout::is_sparse(repo) {
+        return Ok(());
+    }
+    let index = crate::util::read_index(repo)?;
+    let known: HashSet<&str> = index.entries.iter().map(|e| e.path.as_str()).collect();
+    let links = index.entries.iter().filter(|e| e.mode == 0o160000);
+    let links: HashSet<&str> = links.map(|e| e.path.as_str()).collect();
+    let files = files_written(ops, keep).filter(|path| links.contains(path));
+    let mut new: Vec<&str> = crate::cmd::marked::names_outside(repo, work, files)
+        .into_iter()
+        .collect();
+    if writes_new {
+        new.extend(new_outside(repo, work, ops, keep, &known));
+    }
+    new.sort_unstable();
+    let known = |_: Option<&str>, path: &str| known.contains(path);
+    let in_the_way = InTheWay::of(work, new.into_iter(), true, known);
+    if in_the_way.is_empty() {
+        return Ok(());
+    }
+    let text = in_the_way.text(&[], "merge", "merge");
+    Err(CliError::Exit(1, format!("error: {text}")))
+}
+
 /// Refuse, before anything is changed, to write over such files.
 /// Cite: <https://git-scm.com/docs/git-merge#_pre_merge_checks>
 pub(super) fn refuse_untracked(

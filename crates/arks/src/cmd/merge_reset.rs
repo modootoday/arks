@@ -51,10 +51,9 @@ pub(crate) fn keep_or_merge_check(
         .map(|e| (e.path.as_str(), e))
         .collect();
     let known: HashSet<&str> = index.entries.iter().map(|e| e.path.as_str()).collect();
-    let outside = match keep {
-        true => HashMap::new(),
-        false => new_outside(repo, work, known.iter().copied(), &tgt)?,
-    };
+    // `--keep` looks at a file of `HEAD` that is out of the index, too.
+    let prior = head.keys().map(String::as_str).filter(|_| keep);
+    let outside = new_outside(repo, work, known.iter().copied().chain(prior), &tgt)?;
     let mut paths: Vec<&str> = head.keys().chain(tgt.keys()).map(String::as_str).collect();
     if !keep {
         paths.extend(&known);
@@ -165,10 +164,13 @@ pub(crate) fn prepare_keep(repo: &Repository, work: &Path, target: &Oid) -> CliR
         (Some(h), Some(t)) => (h.oid, h.mode) != (t.oid, t.mode),
         (h, t) => h.is_some() || t.is_some(),
     };
+    let index = read_index(repo)?;
+    let known = index.entries.iter().map(|e| e.path.as_str());
+    let outside = new_outside(repo, work, known, &tgt)?;
     let written: Vec<&str> = tgt
         .keys()
         .map(String::as_str)
-        .filter(|p| changes(p))
+        .filter(|p| changes(p) && !outside.contains_key(*p))
         .collect();
     for p in &written {
         let place = in_the_place_of(work, p).filter(|place| place.len() < p.len());
@@ -180,7 +182,7 @@ pub(crate) fn prepare_keep(repo: &Repository, work: &Path, target: &Oid) -> CliR
         fs::remove_file(work.join(p))?;
     }
     let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
-    for e in read_index(repo)?.entries {
+    for e in index.entries {
         let is_file = e.mode != 0o160000 && !e.is_skip_worktree();
         let missing = || {
             fs::symlink_metadata(work.join(&e.path))

@@ -1,7 +1,7 @@
 //! Whether files of the user are in the way of a merge.
 
 use super::edited::refuse_edited;
-use super::untracked::{files_written, refuse_untracked};
+use super::untracked::{files_written, leave_outside, refuse_untracked};
 use super::{MergeLabels, plan_trees};
 use crate::error::CliResult;
 use arks_oid::Oid;
@@ -17,7 +17,8 @@ pub(crate) fn may_merge_in_worktree(
     [base_tree, ours_tree, theirs_tree]: [&Oid; 3],
     labels: &MergeLabels,
 ) -> CliResult<BTreeSet<String>> {
-    let plan = plan_trees(repo, base_tree, ours_tree, theirs_tree, labels)?;
+    let mut plan = plan_trees(repo, base_tree, ours_tree, theirs_tree, labels)?;
+    leave_outside(repo, work, &mut plan.ops, true)?;
     refuse_edited(repo, work, &plan.ops, true)?;
     refuse_untracked(repo, work, &plan.ops, true)?;
     Ok(files_written(&plan.ops, true).map(str::to_owned).collect())

@@ -167,6 +167,8 @@ pub(crate) fn refuse_ignored(
         index.entries.binary_search_by(at).is_ok()
     };
     let files = crate::cmd::switch_tree::commit_files(repo, to)?;
+    let prior = index.entries.iter().map(|e| e.path.as_str());
+    let outside = crate::cmd::marked::new_outside(repo, work, prior, &files)?;
     let old = match from {
         Some(from) => crate::cmd::switch_tree::commit_files(repo, from)?,
         None => Default::default(),
@@ -179,6 +181,7 @@ pub(crate) fn refuse_ignored(
     let new: BTreeSet<&str> = files
         .iter()
         .filter(|(path, file)| old.get(*path) != Some(*file) && !staged(path))
+        .filter(|(path, _)| !outside.contains_key(*path))
         .map(|(path, _)| path.as_str())
         .collect();
     let known = |below: Option<&str>, path: &str| {

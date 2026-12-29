@@ -214,9 +214,9 @@ pub(crate) fn is_touched(repo: &Repository, work: &Path, e: &IndexEntry) -> bool
     !same
 }
 
-/// The files of `target` outside the sparse patterns that the index does not have. Git enters
-/// them with the skip-worktree bit and leaves alone what stands there, which is not tracked
-/// (measured, git 2.43.0 and 2.56.1).
+/// The files and submodules of `target` outside the sparse patterns that the index does not
+/// have. Git enters them with the skip-worktree bit and leaves alone what stands there, which
+/// is not tracked (measured, git 2.43.0 and 2.56.1).
 pub(crate) fn new_outside<'a>(
     repo: &Repository,
     work: &Path,
@@ -228,8 +228,8 @@ pub(crate) fn new_outside<'a>(
 }
 
 /// The same for a hard reset, which also leaves a directory in the place of a file that the
-/// index has.
-fn left_outside(
+/// index has, and what stands in the place of a submodule.
+pub(crate) fn left_outside(
     repo: &Repository,
     work: &Path,
     prior: &[IndexEntry],
@@ -241,7 +241,9 @@ fn left_outside(
     let known: HashMap<&str, bool> = known.collect();
     outside(repo, work, target, |path| match known.get(path) {
         None => true,
-        Some(is_assumed) => !is_assumed && is_directory(work, path),
+        Some(is_assumed) => {
+            !is_assumed && (target[path].mode == 0o160000 || is_directory(work, path))
+        }
     })
 }
 
@@ -252,18 +254,26 @@ fn outside(
     is_left: impl Fn(&str) -> bool,
 ) -> CliResult<HashMap<String, IndexEntry>> {
     let mut found = HashMap::new();
-    let Some(rules) = SparseRules::of(repo) else {
-        return Ok(found);
-    };
-    let files = target.iter().filter(|(_, f)| f.mode != 0o160000);
-    for (path, f) in files.filter(|(path, _)| is_left(path)) {
-        if !rules.includes_at(work, path) {
-            let mut e = crate::cmd::working_tree::index_entry_for(repo, path, f.oid, f.mode)?;
-            crate::cmd::sparse_checkout::set_skip_worktree(&mut e, true);
-            found.insert(path.clone(), e);
-        }
+    let left = target.iter().filter(|(path, _)| is_left(path));
+    for path in names_outside(repo, work, left.map(|(path, _)| path.as_str())) {
+        let f = &target[path];
+        let mut e = crate::cmd::working_tree::index_entry_for(repo, path, f.oid, f.mode)?;
+        crate::cmd::sparse_checkout::set_skip_worktree(&mut e, true);
+        found.insert(path.to_owned(), e);
     }
     Ok(found)
+}
+
+/// Those of `paths` that the sparse patterns leave out; none without a sparse checkout.
+pub(crate) fn names_outside<'a>(
+    repo: &Repository,
+    work: &Path,
+    paths: impl Iterator<Item = &'a str>,
+) -> HashSet<&'a str> {
+    match SparseRules::of(repo) {
+        Some(rules) => paths.filter(|p| !rules.includes_at(work, p)).collect(),
+        None => HashSet::new(),
+    }
 }
 
 /// How a command words its refusal.
