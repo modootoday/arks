@@ -476,16 +476,7 @@ pub fn cleanup(msg: &str, mode: Cleanup, edited: bool) -> String {
             if !edited {
                 return stripspace(msg, false);
             }
-            let cut = msg
-                .split_inclusive('\n')
-                .scan(0usize, |off, l| {
-                    let at = *off;
-                    *off += l.len();
-                    Some((at, l))
-                })
-                .find(|(_, l)| l.trim_end() == SCISSORS)
-                .map_or(msg.len(), |(at, _)| at);
-            stripspace(&msg[..cut], false)
+            stripspace(super::commit_cleanup::at_the_cut(msg).0, false)
         }
     }
 }

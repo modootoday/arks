@@ -523,7 +523,7 @@ pub fn cmd_ls_files(args: &[String]) -> CliResult<()> {
         }
     }
     let records = crate::cmd::file_record::FileRecords::load(&repo)?;
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
     let mut index = if o.sparse {
         read_index_raw(&repo)?
     } else {
@@ -768,7 +768,8 @@ pub fn cmd_ls_files(args: &[String]) -> CliResult<()> {
             if o.modified {
                 let changed = gone
                     || unmerged
-                    || e.mode != 0o160000
+                    || !assume
+                        && e.mode != 0o160000
                         && !worktree_clean(&repo, &work, &eol_cfg, records, &e.path, Some(e))?;
                 if changed && selected.entry(e) && show_name(&e.path, &mut last_shown) {
                     ctx.entry_line(&mut out, "C", e)?;

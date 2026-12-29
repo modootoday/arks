@@ -340,6 +340,45 @@ pub(crate) fn clear_place(work: &Path, path: &str) -> bool {
         && (fs::remove_file(&place).is_ok() || fs::remove_dir(&place).is_ok())
 }
 
+/// A file takes the place of the submodule at `path`. Whatever stands there goes, also a directory
+/// with files and a repository of its own (measured, git 2.43.0 and 2.56.1).
+pub(crate) fn give_place_to_file(work: &Path, path: &str) -> std::io::Result<()> {
+    let place = work.join(path);
+    if !in_directories(work, path) {
+        return Ok(());
+    }
+    match fs::symlink_metadata(&place) {
+        Ok(meta) if meta.is_dir() => {
+            crate::cmd::replay_room::step_out_of(work, &place);
+            fs::remove_dir_all(&place)
+        }
+        Ok(_) => fs::remove_file(&place),
+        Err(_) => Ok(()),
+    }
+}
+
+/// The same outside of the sparse patterns, where no file is written: a directory stays, with
+/// git's warning, and anything else goes. Whether the entry gets the skip-worktree bit.
+pub(crate) fn leave_place_to_file(work: &Path, path: &str) -> bool {
+    let place = work.join(path);
+    if !in_directories(work, path) {
+        return true;
+    }
+    match fs::symlink_metadata(&place) {
+        Ok(meta) if meta.is_dir() => {
+            eprintln!("warning: unable to unlink '{path}': Is a directory");
+            false
+        }
+        Ok(_) => {
+            if fs::remove_file(&place).is_ok() {
+                crate::cmd::start_directory::remove_empty_parents(work, &place);
+            }
+            true
+        }
+        Err(_) => true,
+    }
+}
+
 /// Write the gitlink `oid` to `dir`: a submodule is a directory here, and what it contains is
 /// left alone. `false` when something else is in the way and `force` is not given.
 pub(crate) fn write_gitlink_dir(
@@ -398,6 +437,7 @@ pub fn inspect_submodule(
         depth + 1,
         false,
         RenameChoice::default(),
+        None,
     ) {
         Ok(st) => (
             !st.staged.is_empty() || !st.unstaged.is_empty() || !st.unmerged.is_empty(),

@@ -6,7 +6,7 @@
 use crate::cmd::hook_env::HookPlace;
 use crate::error::{CliError, CliResult};
 use crate::util::work_tree;
-use arks_config::{ConfigScope, ConfigSet};
+use arks_config::ConfigSet;
 use arks_repo::Repository;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -19,7 +19,7 @@ static TEMP_HOOK_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// Return `false` if repo-local Git config disables hooks via `arks.hooks = off|false|none`.
 pub(crate) fn hooks_enabled_in_config(repo: &Repository) -> bool {
-    let cfg = ConfigSet::load(Some(repo.common_dir()));
+    let cfg = ConfigSet::load(Some(repo.git_dir()));
     if let Some(mode) = cfg.get("arks.hooks") {
         let m = mode.trim();
         if m.eq_ignore_ascii_case("off")
@@ -136,32 +136,8 @@ pub(crate) fn build_temp_index_for_tree(
 ///
 /// Cite: <https://git-scm.com/docs/githooks>, <https://git-scm.com/docs/git-config#Documentation/git-config.txt-corehooksPath>.
 pub(crate) fn resolve_hooks_dir(repo: &Repository) -> PathBuf {
-    let cfg = ConfigSet::load(Some(repo.common_dir()));
-    let env_or_cmd = cfg
-        .entries()
-        .iter()
-        .rev()
-        .find(|e| {
-            e.key == "core.hookspath" && matches!(e.scope, ConfigScope::Env | ConfigScope::Command)
-        })
-        .map(|e| e.value.clone().unwrap_or_else(|| "true".into()));
-    let wt_val = if env_or_cmd.is_none() {
-        let wt_cfg_path = repo.git_dir().join("config.worktree");
-        if wt_cfg_path.is_file() {
-            let mut wt_cfg = ConfigSet::new();
-            let _ = wt_cfg.add_file_with_git_dir(
-                &wt_cfg_path,
-                ConfigScope::Local,
-                Some(repo.common_dir()),
-            );
-            wt_cfg.get("core.hookspath")
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    if let Some(raw) = env_or_cmd.or(wt_val).or_else(|| cfg.get("core.hookspath")) {
+    let cfg = ConfigSet::load(Some(repo.git_dir()));
+    if let Some(raw) = cfg.get("core.hookspath") {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             let expanded = expand_tilde_path(trimmed);

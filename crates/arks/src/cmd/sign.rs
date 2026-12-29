@@ -624,7 +624,7 @@ fn tempfile_dir(prefix: &str) -> CliResult<PathBuf> {
 /// Merged config (system → global → repo → env → `-c`) per
 /// [[sot:root/cloud-agent-dropin]] §C.
 fn repo_config_get(repo: &Repository, key: &str) -> Option<String> {
-    arks_config::ConfigSet::load(Some(repo.common_dir())).get(key)
+    arks_config::ConfigSet::load(Some(repo.git_dir())).get(key)
 }
 
 #[cfg(test)]

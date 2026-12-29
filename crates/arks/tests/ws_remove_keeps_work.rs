@@ -122,6 +122,26 @@ fn what_is_changed_or_cannot_be_read_is_kept() {
     }
 }
 
+/// `worktree move` leaves the old place in the record of the workspace (#2060).
+#[test]
+fn a_moved_workspace_with_changes_is_kept() {
+    let repo = Repo::new();
+    let moved = repo.main.with_file_name("moved");
+    let (from, to) = (repo.workspace.to_str().unwrap(), moved.to_str().unwrap());
+    ok(&repo.main, &["worktree", "move", from, to]);
+    fs::write(moved.join("file"), "edit\n").unwrap();
+    ok(&moved, &["add", "file"]);
+    let out = arks(&repo.main, &["ws", "remove", "one"]);
+    let message = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{message}");
+    assert!(message.contains("contains modified"), "{message}");
+    assert!(repo.record().join("index").is_file());
+
+    ok(&moved, &["reset", "-q", "--hard"]);
+    ok(&repo.main, &["ws", "remove", "one"]);
+    assert!(!repo.main.join(".git/worktrees/one").exists());
+}
+
 /// The repository around the directory ignores it, so for that one nothing is changed.
 #[test]
 fn a_repository_around_the_workspace_does_not_answer_for_it() {

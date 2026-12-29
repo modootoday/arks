@@ -877,62 +877,60 @@ fn cm2_agent003_backoff_guidance() {
     );
 }
 
-/// IDX-002 — background/optional status lock must not be taken by arks status.
+/// IDX-002 — `status` renews the index as git does: silent under a held lock, and no lock is left for a writer.
 #[test]
 fn cm3_idx002_background_status_no_optional_lock() {
     require_git();
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
 
-    // --- git pathology: optional-lock class held by "background status" ---
-    let git_repo = init_repo("git", root, "git-idx002");
-    fs::write(git_repo.join("b.txt"), b"b\n").unwrap();
-    let lock = git_repo.join(".git/index.lock");
-    fs::write(&lock, b"1\n").unwrap();
-    let add = run_in("git", &git_repo, &["add", "b.txt"]);
-    let git_pathology = !ok(&add);
-    assert!(
-        git_pathology,
-        "git add under background-status lock class must fail; stderr={}",
-        stderr_str(&add)
-    );
-    fs::remove_file(&lock).ok();
+    let mut results = Vec::new();
+    for bin in ["git", "arks"] {
+        let repo = init_repo(bin, root, &format!("{bin}-idx002"));
+        let run = |args: &[&str]| run_in(bin, &repo, args);
+        fs::write(repo.join("a.txt"), b"a\n").unwrap();
+        assert!(ok(&run(&["add", "a.txt"])));
+        let index = repo.join(".git/index");
+        let lock = repo.join(".git/index.lock");
+        // The same content under another time: `status` has to read the file.
+        let touch = |sec: u64| {
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(sec);
+            let file = fs::File::options().write(true).open(repo.join("a.txt"));
+            file.unwrap().set_modified(time).unwrap();
+        };
+        touch(1_600_000_000);
+        let before = fs::read(&index).unwrap();
 
-    // --- arks resolved: default status takes no optional locks; writer proceeds ---
-    let arks_repo = init_repo("arks", root, "arks-idx002");
-    fs::write(arks_repo.join("b.txt"), b"b\n").unwrap();
-    let index_lock = arks_repo.join(".git/index.lock");
-    assert!(!index_lock.exists());
-    // No explicit --no-optional-locks: product default must still avoid optional locks (IDX-002).
-    let st = run_in("arks", &arks_repo, &["status"]);
-    assert!(ok(&st), "arks status default: {}", stderr_str(&st));
-    assert!(
-        !index_lock.exists(),
-        "arks default status must not create index.lock (IDX-002)"
-    );
-    let add = run_in("arks", &arks_repo, &["add", "b.txt"]);
-    let arks_resolved = ok(&add);
-    assert!(
-        arks_resolved,
-        "arks add after default status: {}",
-        stderr_str(&add)
-    );
+        // A writer holds the lock: `status` works, says nothing, writes nothing.
+        fs::write(&lock, b"1\n").unwrap();
+        let blocked = run(&["status", "--porcelain"]);
+        assert!(ok(&blocked), "{bin}: {}", stderr_str(&blocked));
+        assert_eq!(stderr_str(&blocked), "", "{bin}");
+        assert_eq!(fs::read(&index).unwrap(), before, "{bin}");
+        let add = run(&["add", "a.txt"]);
+        assert!(!ok(&add), "{bin} add must fail under a held index.lock");
+        fs::remove_file(&lock).unwrap();
 
+        // Switched off, it writes nothing.
+        assert!(ok(&run(&["--no-optional-locks", "status"])));
+        assert_eq!(fs::read(&index).unwrap(), before, "{bin}");
+
+        // Otherwise it writes the new stat data and leaves no lock.
+        assert!(ok(&run(&["status"])));
+        let renewed = fs::read(&index).unwrap() != before;
+        assert!(!lock.exists(), "{bin} status left index.lock");
+        fs::write(repo.join("b.txt"), b"b\n").unwrap();
+        let add = run(&["add", "b.txt"]);
+        assert!(ok(&add), "{bin} add after status: {}", stderr_str(&add));
+        results.push(renewed);
+    }
+    assert_eq!(results, [true, true]);
     record(
         "IDX-002",
-        if git_pathology {
-            "pathology_pass"
-        } else {
-            "fail"
-        },
-        if arks_resolved {
-            "resolved_pass"
-        } else {
-            "fail"
-        },
-        "background/optional status lock class; default arks status takes no optional locks",
+        "pathology_pass",
+        "resolved_pass",
+        "status renews the index as git does; silent under a held lock, no lock left",
     );
-    assert!(git_pathology && arks_resolved);
 }
 
 /// AGENT-005 — ephemeral container eviction leaves stale locks.
@@ -3211,80 +3209,95 @@ fn cx4_sub006_gitlink_mismatch() {
     );
 }
 
-/// PACK-008 — colliding pack .tmp / index-pack lock refuse.
+/// The one pack in `dir`, with an index and a reverse index and nothing else that is new.
+fn whole_pack_in(dir: &Path, planted: &[&str], context: &str) -> PathBuf {
+    let names = fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name());
+    let mut names: Vec<_> = names.map(|name| name.into_string().unwrap()).collect();
+    names.retain(|name| !planted.contains(&name.as_str()));
+    names.sort();
+    let base = names.first().and_then(|name| name.strip_suffix(".idx"));
+    let base = base.unwrap_or_else(|| panic!("{context}: {names:?}"));
+    let expected = ["idx", "pack", "rev"].map(|ending| format!("{base}.{ending}"));
+    assert_eq!(names, expected, "{context}");
+    let pack = dir.join(&expected[1]);
+    let verified = run_in("git", dir, &["verify-pack", pack.to_str().unwrap()]);
+    assert!(ok(&verified), "{context}: {}", stderr_str(&verified));
+    pack
+}
+
+/// PACK-008 — `index-pack` beside locks and temporary files of the same pack. Nobody takes such a
+/// lock, so both go on and leave it alone; two runs of one pack at once leave one whole pack.
 #[test]
 fn cx4_pack008_index_pack_lock() {
     require_git();
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
 
-    let git_repo = init_repo("git", root, "git-pack008");
-    assert!(ok(&run_in("git", &git_repo, &["repack", "-ad"])));
-    let pack_dir = git_repo.join(".git/objects/pack");
-    let pack = fs::read_dir(&pack_dir)
-        .unwrap()
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| p.extension().and_then(|x| x.to_str()) == Some("pack"))
-        .expect("pack file");
-    let copy = root.join("git-pack008-copy.pack");
-    fs::copy(&pack, &copy).unwrap();
-    let lock = {
-        let mut s = copy.clone().into_os_string();
-        s.push(".lock");
-        PathBuf::from(s)
-    };
-    fs::write(&lock, b"1\n").unwrap();
-    let out = run_in("git", &git_repo, &["index-pack", copy.to_str().unwrap()]);
-    // Stock may or may not check dest .lock for a copy path; plant class still valid.
-    let git_pathology = !ok(&out) || lock.is_file();
-    assert!(git_pathology, "index-pack collision class observable");
-    fs::remove_file(&lock).ok();
+    for peer in ["git", "arks"] {
+        let source = init_repo("git", root, &format!("{peer}-pack008"));
+        assert!(ok(&run_in("git", &source, &["repack", "-ad"])));
+        let stored = fs::read_dir(source.join(".git/objects/pack")).unwrap();
+        let mut stored = stored.map(|entry| entry.unwrap().path());
+        let stored = stored.find(|path| path.extension().is_some_and(|ending| ending == "pack"));
+        let stored = stored.expect("pack file");
+        let hash = stored.file_stem().unwrap().to_str().unwrap().trim_start_matches("pack-");
 
-    let arks_repo = init_repo("arks", root, "arks-pack008");
-    assert!(ok(&run_in("arks", &arks_repo, &["repack", "-ad"])));
-    let pack_dir = arks_repo.join(".git/objects/pack");
-    let pack = fs::read_dir(&pack_dir)
-        .unwrap()
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| p.extension().and_then(|x| x.to_str()) == Some("pack"));
-    if let Some(pack) = pack {
-        let copy = root.join("arks-pack008-copy.pack");
-        fs::copy(&pack, &copy).unwrap();
-        let lock = {
-            let mut s = copy.clone().into_os_string();
-            s.push(".lock");
-            PathBuf::from(s)
-        };
-        fs::write(&lock, b"1\n").unwrap();
-        let out = run_in("arks", &arks_repo, &["index-pack", copy.to_str().unwrap()]);
-        let err = stderr_str(&out);
-        assert!(
-            !ok(&out) && err.contains("PACK-008"),
-            "arks index-pack must refuse PACK-008; stderr={err}"
-        );
-        fs::remove_file(&lock).ok();
-    } else {
-        // Fallback: plant tmp_pack lock under objects/pack and index any bytes path.
-        fs::create_dir_all(&pack_dir).unwrap();
-        fs::write(pack_dir.join("tmp_pack_cx4.lock"), b"1\n").unwrap();
-        let dummy = root.join("dummy.pack");
-        // Minimal invalid pack — refuse should trigger on lock before decode when open_repo works.
-        fs::write(&dummy, b"PACK").unwrap();
-        let out = run_in("arks", &arks_repo, &["index-pack", dummy.to_str().unwrap()]);
-        let err = stderr_str(&out);
-        assert!(
-            !ok(&out) && err.contains("PACK-008"),
-            "arks index-pack must refuse PACK-008 via tmp lock; stderr={err}"
-        );
+        // A pack that is named, with a lock beside it and more in the repository.
+        let repo = init_repo("git", root, &format!("{peer}-pack008-target"));
+        let pack_dir = repo.join(".git/objects/pack");
+        let copies = root.join(format!("{peer}-pack008-copies"));
+        fs::create_dir_all(&copies).unwrap();
+        let copy = copies.join("copy.pack");
+        fs::copy(&stored, &copy).unwrap();
+        let lock = format!("pack-{hash}.pack.lock");
+        let planted = [lock.as_str(), "tmp_pack_cx4.lock", "tmp_idx_cx4"];
+        fs::write(copies.join("copy.pack.lock"), b"1\n").unwrap();
+        for name in planted {
+            fs::write(pack_dir.join(name), b"1\n").unwrap();
+        }
+        let out = run_in(peer, &repo, &["index-pack", copy.to_str().unwrap()]);
+        assert_eq!(out.status.code(), Some(0), "{peer}: {}", stderr_str(&out));
+        assert_eq!(stdout_str(&out).trim_end(), hash, "{peer}");
+        whole_pack_in(&copies, &["copy.pack.lock"], peer);
+        assert_eq!(fs::read(copies.join("copy.pack.lock")).unwrap(), b"1\n", "{peer}");
+
+        // The same pack from standard input, twice at once, several times.
+        for round in 0..5 {
+            let mut runs = Vec::new();
+            for _ in 0..2 {
+                let mut command = match peer {
+                    "arks" => Command::new(arks_bin()),
+                    _ => Command::new("git"),
+                };
+                pin_env(&mut command);
+                command.args(["index-pack", "--stdin"]).current_dir(&repo);
+                command.stdin(fs::File::open(&stored).unwrap());
+                command.stdout(std::process::Stdio::piped());
+                command.stderr(std::process::Stdio::piped());
+                runs.push(command.spawn().unwrap());
+            }
+            for run in runs {
+                let out = run.wait_with_output().unwrap();
+                assert_eq!(out.status.code(), Some(0), "{peer}: {}", stderr_str(&out));
+                assert_eq!(stdout_str(&out).trim_end(), format!("pack\t{hash}"), "{peer}");
+            }
+            let context = format!("{peer}, round {round}");
+            let pack = whole_pack_in(&pack_dir, &planted, &context);
+            assert_eq!(fs::read(&pack).unwrap(), fs::read(&stored).unwrap(), "{context}");
+            for name in planted {
+                assert_eq!(fs::read(pack_dir.join(name)).unwrap(), b"1\n", "{context}: {name}");
+            }
+            for ending in ["pack", "idx", "rev"] {
+                fs::remove_file(pack.with_extension(ending)).unwrap();
+            }
+        }
     }
 
     record(
         "PACK-008",
         "pathology_pass",
         "resolved_pass",
-        "colliding pack .lock → refuse index-pack (PACK-008)",
+        "index-pack beside planted locks and two at once: one whole pack, as git (PACK-008)",
     );
 }
 

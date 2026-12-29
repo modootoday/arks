@@ -476,7 +476,7 @@ fn finalize_disk_pack(
     }
     let others: Vec<(&str, &[u8])> = others.iter().map(|(e, b)| (*e, &b[..])).collect();
     let base = PathBuf::from(format!("{}-{hex}", ctx.base));
-    let flush = flush_setting(Some(ctx.repo.common_dir()));
+    let flush = flush_setting(Some(ctx.repo.git_dir()));
     place_pack(&base, PackContent::Written(tmp), &others, &idx, flush)?;
     println!("{hex}");
     Ok(())
@@ -532,7 +532,7 @@ pub(super) fn write_packs(
     };
 
     let write_rev = !o.stdout
-        && arks_config::ConfigSet::load(Some(repo.common_dir()))
+        && arks_config::ConfigSet::load(Some(repo.git_dir()))
             .get("pack.writeReverseIndex")
             .is_some_and(|v| {
                 matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1")

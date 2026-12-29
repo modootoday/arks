@@ -76,7 +76,7 @@ pub fn cmd_instaweb(args: &[String]) -> CliResult<()> {
         }
     }
     let repo = open_repo()?;
-    let cfg = ConfigSet::load(Some(repo.common_dir()));
+    let cfg = ConfigSet::load(Some(repo.git_dir()));
     let git_dir = fs::canonicalize(repo.git_dir()).unwrap_or_else(|_| repo.git_dir().to_path_buf());
     let pid_file = git_dir.join("pid");
     match action.as_deref() {

@@ -77,7 +77,7 @@ pub fn cmd_difftool(args: &[String]) -> CliResult<()> {
         }
     }
     let repo = crate::util::open_repo().ok();
-    let cfg = ConfigSet::load(repo.as_ref().map(|r| r.common_dir()));
+    let cfg = ConfigSet::load(repo.as_ref().map(|r| r.git_dir()));
     let tc = ToolConfig {
         cfg: &cfg,
         mode: Mode::Diff,
@@ -433,7 +433,7 @@ pub fn cmd_difftool_helper(args: &[String]) -> CliResult<()> {
         return Ok(());
     }
     let repo = crate::util::open_repo().ok();
-    let cfg = ConfigSet::load(repo.as_ref().map(|r| r.common_dir()));
+    let cfg = ConfigSet::load(repo.as_ref().map(|r| r.git_dir()));
     let tc = ToolConfig {
         cfg: &cfg,
         mode: Mode::Diff,

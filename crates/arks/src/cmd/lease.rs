@@ -1700,7 +1700,7 @@ fn intent_check(args: &[String]) -> CliResult<()> {
     }
 
     let repo = open_repo()?;
-    let cfg = ConfigSet::load(Some(repo.common_dir()));
+    let cfg = ConfigSet::load(Some(repo.git_dir()));
     let store =
         IntentLeaseStore::open(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
 

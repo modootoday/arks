@@ -6,7 +6,7 @@ use crate::conflict::{
     ConflictExpr, ConflictManifest, SameChangePolicy, merge_text_three_way, merge_trees_algebraic,
 };
 use crate::error::KineticError;
-use crate::index_beside::{lock_and_read_index, not_synced, note_index};
+use crate::index_beside::{lock_and_read_index, not_synced, note_index, read_index_and_time};
 use crate::lanes::hunk::{apply_hunks_to_bytes, decompose_file_hunks, project_hunks_onto_base};
 use crate::lanes::store::validate_repo_rel_path;
 use crate::lanes::{CheckinConvertFn, HunkOwnership, LaneRecord};
@@ -555,15 +555,7 @@ pub(crate) fn scan_working_tree_with_converter(
     let oid_kind = oid_kind_for(repo);
 
     let index_path = repo.index_path();
-    let cached_index = Index::read_path(&index_path, oid_kind).ok();
-    let index_mtime_sec = if cached_index.is_some() {
-        fs::metadata(&index_path)
-            .ok()
-            .map(|m| meta_times(&m).2)
-            .unwrap_or(0)
-    } else {
-        0
-    };
+    let (index_mtime_sec, cached_index) = read_index_and_time(&index_path, oid_kind);
     let mut cached_by_path: HashMap<&str, &IndexEntry> = HashMap::new();
     if let Some(ref idx) = cached_index {
         cached_by_path.reserve(idx.entries.len());

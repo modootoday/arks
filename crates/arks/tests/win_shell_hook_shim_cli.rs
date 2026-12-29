@@ -284,7 +284,7 @@ fn bisect_run_sh_grep_works_without_git_posix_on_path() {
     );
     let out = String::from_utf8_lossy(&run.stdout);
     assert!(
-        out.contains("is the first bad commit"),
+        out.replace('\'', "").contains("is the first bad commit"),
         "expected first bad commit message, got: {out}"
     );
 }
@@ -358,7 +358,7 @@ fn bisect_run_succeeds_with_core_autocrlf_true_checkout() {
     );
     let out = String::from_utf8_lossy(&run.stdout);
     assert!(
-        out.contains("is the first bad commit"),
+        out.replace('\'', "").contains("is the first bad commit"),
         "expected first bad commit message, got: {out}"
     );
 

@@ -23,6 +23,16 @@ pub(crate) fn non_directory_parent<'a>(work: &Path, rel: &'a str) -> Option<&'a 
     None
 }
 
+/// Leave `dir` when the command was started in it: the rest of it runs in the work tree.
+pub(crate) fn step_out_of(work: &Path, dir: &Path) {
+    let start = std::env::current_dir().and_then(fs::canonicalize);
+    let is_inside =
+        start.is_ok_and(|start| fs::canonicalize(dir).is_ok_and(|dir| start.starts_with(dir)));
+    if is_inside && work.is_absolute() {
+        let _ = std::env::set_current_dir(work);
+    }
+}
+
 /// Room in the work tree for a new path. As in Git, tracked and ignored files
 /// give way to it, an untracked file does not.
 pub(crate) struct Room<'a, F: Fn(&str) -> bool> {
@@ -82,7 +92,8 @@ impl<'a, F: Fn(&str) -> bool> Room<'a, F> {
         (!same).then(|| path.to_owned())
     }
 
-    fn untracked_below(&mut self, dir: &str) -> Option<String> {
+    /// Something in the directory `dir` that gives no way.
+    pub(crate) fn untracked_below(&mut self, dir: &str) -> Option<String> {
         let Ok(entries) = fs::read_dir(self.work.join(dir)) else {
             return Some(dir.to_owned());
         };
@@ -110,16 +121,6 @@ impl<'a, F: Fn(&str) -> bool> Room<'a, F> {
         None
     }
 
-    /// Leave `dir` when the command was started in it: the rest of it runs in the work tree.
-    fn step_out_of(&self, dir: &Path) {
-        let start = std::env::current_dir().and_then(fs::canonicalize);
-        let is_inside =
-            start.is_ok_and(|start| fs::canonicalize(dir).is_ok_and(|dir| start.starts_with(dir)));
-        if is_inside && self.work.is_absolute() {
-            let _ = std::env::set_current_dir(self.work);
-        }
-    }
-
     /// Take away what gives way: a file where a directory has to be, a
     /// directory where a file has to be.
     pub(crate) fn make(&mut self, path: &str, submodule: bool) {
@@ -134,7 +135,7 @@ impl<'a, F: Fn(&str) -> bool> Room<'a, F> {
             && fs::symlink_metadata(&abs).is_ok_and(|m| m.is_dir())
             && self.untracked_below(path).is_none()
         {
-            self.step_out_of(&abs);
+            step_out_of(self.work, &abs);
             let _ = fs::remove_dir_all(&abs);
         }
     }

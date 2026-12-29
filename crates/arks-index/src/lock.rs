@@ -7,7 +7,6 @@ use crate::error::IndexError;
 use crate::seen::{end_first, refuse_changed, start_again};
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread::ThreadId;
 use std::time::Duration;
@@ -35,13 +34,6 @@ static ALSO: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 /// What this process does before it makes its first lock.
 static BEFORE: OnceLock<fn()> = OnceLock::new();
-
-static INDEX_LOCK_CREATIONS: AtomicU64 = AtomicU64::new(0);
-
-/// Number of `index.lock` exclusive creations performed by this process.
-pub fn index_lock_creations() -> u64 {
-    INDEX_LOCK_CREATIONS.load(Ordering::Relaxed)
-}
 
 /// Let `prepare` run before each lock that this process makes. A program names what takes its
 /// locks away when it ends early.
@@ -83,7 +75,6 @@ fn take(lock: PathBuf, stays: bool) -> Result<bool, IndexError> {
         let why = why.split(" (os error").next().unwrap_or(&why).to_string();
         IndexError::LockNotMade { lock, why }
     })?;
-    INDEX_LOCK_CREATIONS.fetch_add(1, Ordering::Relaxed);
     let thread = std::thread::current().id();
     held.push(Held {
         lock,

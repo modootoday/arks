@@ -24,7 +24,7 @@ impl Names {
             .then(|| crate::cmd::log_cmd::decoration_labels(repo))
             .transpose()?;
         let mailmap = shows_mapped_names(pretty).then(|| {
-            let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+            let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
             Mailmap::load(repo, &cfg)
         });
         Ok(Names {

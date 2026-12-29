@@ -64,7 +64,7 @@ fn sync_in(
             then(why, 128, &next)
         })?;
         if let Some(sub) = open_populated(sp, &e.path)? {
-            let scfg = arks_config::ConfigSet::load(Some(sub.common_dir()));
+            let scfg = arks_config::ConfigSet::load(Some(sub.git_dir()));
             let remote = match sub.head_target() {
                 Ok(RefTarget::Symbolic(r)) => r
                     .strip_prefix("refs/heads/")

@@ -4,13 +4,15 @@ mod first_checkout;
 mod for_branches;
 mod guess;
 mod orphan;
+mod start;
 mod start_name;
 
 use self::orphan::{checkout_orphan, switch_orphan};
 use crate::cmd::hook_points;
 use crate::cmd::marked::Refusal;
 use crate::cmd::operation;
-use crate::cmd::opt_parse::{Mode, Parsed, parse, read_pathspec_file};
+use crate::cmd::opt_parse::{Mode, Parsed, parse};
+use crate::cmd::path_options::{self, pathspecs_from};
 use crate::cmd::rev_spellings::branch_or_rev;
 use crate::cmd::shared::resolve_rev;
 use crate::cmd::unmerged_paths::{Unmerged, UnmergedPaths, check_options};
@@ -26,9 +28,10 @@ use for_branches::{
 };
 pub(crate) use guess::{guess_config, guess_for_worktree};
 use guess::{guess_for_checkout, guess_remote_branch};
+use start::{born_head, commit_of, head_or_unborn, is_plain, last_commit};
 use start_name::{branch_after_remote, upstream_of};
 pub(crate) use start_name::{full_start, is_of_a_remote};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 
 /// Options shared by `checkout` and `switch` once parsed.
@@ -49,6 +52,8 @@ struct SwitchOpts {
     keeps_tree: bool,
     /// `--no-overwrite-ignore`.
     keeps_ignored: bool,
+    /// `-m` or `--conflict=<style>`.
+    merges: bool,
     /// `--discard-changes` without `-f`: an untracked file is not given up.
     keeps_untracked: bool,
 }
@@ -85,6 +90,9 @@ fn switch_opts(p: &Parsed, force_key: &str) -> CliResult<SwitchOpts> {
         detach: p.on("detach"),
         keeps_tree: force_key != "force" || (p.opts().count() == 1 && p.value("-b").is_some()),
         keeps_ignored: p.flag("overwrite-ignore") == Some(false),
+        merges: p
+            .flag("merge")
+            .unwrap_or_else(|| p.value("conflict").is_some()),
         keeps_untracked: p.on("discard-changes") && !p.on("force"),
         track,
         guess: match p.flag("guess") {
@@ -105,9 +113,16 @@ fn may_leave(
     }
     let lock = crate::index_lock::keep(repo)?;
     if !o.force {
-        operation::refuse_unmerged(repo)?;
+        look_at_index(repo)?;
     }
     Ok(lock)
+}
+
+/// Under the lock of the index: no conflict is open, and unchanged files get their records.
+fn look_at_index(repo: &arks_repo::Repository) -> CliResult<()> {
+    operation::refuse_unmerged(repo)?;
+    crate::cmd::index_refresh::renew_index(repo);
+    Ok(())
 }
 
 /// The branch `@{-n}` names (n-th previous `checkout: moving from X to Y`).
@@ -190,10 +205,7 @@ fn create_and_switch(
     let mut repo = open_repo()?;
     let head = repo.head_oid().ok();
     let full = branch_ref(name);
-    if start.is_none() && head.is_none() {
-        if repo.refs().check_tables("HEAD").is_err() {
-            return Err(CliError::fatal("You are on a branch yet to be born"));
-        }
+    if start.is_none() && head_or_unborn(&repo)?.is_none() {
         let existed = repo.refs().resolve(&full).is_ok();
         if existed && !force_create {
             return Err(CliError::fatal(format!(
@@ -207,13 +219,8 @@ fn create_and_switch(
         return Ok(());
     }
     let oid = match start {
-        Some(s) => crate::cmd::shared::peel_to_kind(
-            &repo,
-            &resolve_rev(&repo, s)?,
-            crate::cmd::shared::ObjKind::Commit,
-            s,
-        )?,
-        None => head.ok_or_else(|| CliError::Msg("HEAD has no commit".into()))?,
+        Some(start) => commit_of(&repo, resolve_rev(&repo, start), start)?,
+        None => born_head(&repo)?,
     };
     let existed = repo.refs().resolve(&full).is_ok();
     if existed && !force_create {
@@ -247,8 +254,8 @@ fn create_and_switch(
         give_up_edits(&repo, &work, &oid, o)?;
         Vec::new()
     } else {
-        operation::refuse_unmerged(&repo)?;
-        move_files(&repo, &work, head.as_ref(), &oid, o.keeps_ignored)?
+        look_at_index(&repo)?;
+        move_files(&repo, &work, last_commit(&repo).as_ref(), &oid, o)?
     };
     drop(lock);
     let from = crate::reflog::head_label(&repo);
@@ -301,26 +308,41 @@ fn checkout_paths(
     source: Option<&str>,
     overlay: bool,
     unmerged: Unmerged,
+    marked: bool,
 ) -> CliResult<()> {
     hook_points::checks_out_paths();
     let refs: Vec<&String> = paths.iter().collect();
-    restore_paths_mode(&refs, source.is_some(), true, source, overlay, unmerged)
+    let staged = source.is_some();
+    restore_paths_mode(&refs, staged, true, source, overlay, unmerged, marked)
 }
 
-fn pathspecs_from(p: &Parsed, mut paths: Vec<String>) -> CliResult<Vec<String>> {
-    if let Some(f) = p.value("pathspec-from-file") {
-        if !paths.is_empty() {
-            return Err(CliError::fatal(
-                "'--pathspec-from-file' and pathspec arguments cannot be used together",
-            ));
-        }
-        paths = read_pathspec_file(&f, p.on("pathspec-file-nul"))?;
-    } else if p.on("pathspec-file-nul") {
-        return Err(CliError::fatal(
-            "the option '--pathspec-file-nul' requires '--pathspec-from-file'",
-        ));
+/// `checkout` with `--`, a list of paths or a side of a conflict. `refuse_no_commit` has looked
+/// at what is in front of `--`.
+fn checkout_named_paths(
+    repo: &arks_repo::Repository,
+    p: &Parsed,
+    dashdash: bool,
+    overlay: bool,
+    unmerged: Unmerged,
+) -> CliResult<()> {
+    let positional = p.args();
+    let from_file = p.value("pathspec-from-file").is_some();
+    let known = positional
+        .first()
+        .is_some_and(|rev| resolve_rev(repo, rev).is_ok());
+    let names_tree = dashdash || known && (from_file || positional.len() > 1);
+    let source = positional.first().filter(|_| names_tree);
+    let source = source.map(|rev| expand_previous(rev)).transpose()?;
+    let skip = usize::from(names_tree);
+    let mut paths: Vec<String> = positional.iter().skip(skip).cloned().collect();
+    paths.extend(p.after_dashdash());
+    let paths = pathspecs_from(p, paths)?;
+    if paths.is_empty() {
+        return Err(CliError::fatal("you must specify path(s) to restore"));
     }
-    Ok(paths)
+    check_options(p, source.is_some())?;
+    let marked = p.on("ignore-skip-worktree-bits");
+    checkout_paths(&paths, source.as_deref(), overlay, unmerged, marked)
 }
 
 pub fn cmd_checkout(args: &[String]) -> CliResult<()> {
@@ -356,6 +378,11 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
         refuse_no_commit(&repo, &p)?;
     }
     if p.on("patch") {
+        let from_tree = positional
+            .first()
+            .is_some_and(|rev| resolve_rev(&repo, rev).is_ok());
+        let paths = positional.len() - usize::from(from_tree) + p.after_dashdash().len();
+        path_options::check_patch(&p, paths > 0, from_tree)?;
         let mut a = vec!["-p".to_string()];
         a.extend(positional);
         a.push("--".to_string());
@@ -363,26 +390,13 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
         return crate::cmd::interactive_patch::cmd_checkout_patch(&a);
     }
     let overlay = p.flag("overlay") != Some(false);
+    let marked = p.on("ignore-skip-worktree-bits");
     if !for_branches && !from_file && p.after_dashdash().is_empty() {
         for_branches = dashdash;
         refuse_without_paths(&repo, &p, picks_side, dashdash)?;
     }
     if !for_branches && (dashdash || from_file || picks_side) {
-        let known = positional
-            .first()
-            .is_some_and(|rev| resolve_rev(&repo, rev).is_ok());
-        let names_tree = dashdash || known && (from_file || positional.len() > 1);
-        let source = positional.first().filter(|_| names_tree);
-        let source = source.map(|rev| expand_previous(rev)).transpose()?;
-        let skip = usize::from(names_tree);
-        let mut paths: Vec<String> = positional.iter().skip(skip).cloned().collect();
-        paths.extend(p.after_dashdash());
-        let paths = pathspecs_from(&p, paths)?;
-        if paths.is_empty() {
-            return Err(CliError::fatal("you must specify path(s) to restore"));
-        }
-        check_options(&p, source.is_some())?;
-        return checkout_paths(&paths, source.as_deref(), overlay, unmerged);
+        return checkout_named_paths(&repo, &p, dashdash, overlay, unmerged);
     }
     drop(repo);
     if let Some(remote) = remote {
@@ -428,7 +442,7 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
             }
         }
     }
-    if positional.len() == 1 && positional[0] == "HEAD" {
+    if positional.len() == 1 && positional[0] == "HEAD" && open_repo()?.head_oid().is_ok() {
         // `checkout [-f] HEAD`: stay on the current branch.
         return stay_on_head(&o);
     }
@@ -436,28 +450,20 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
     // pathspec (`checkout <path>` == `checkout -- <path>`).
     let repo = open_repo()?;
     let first = positional[0].clone();
-    let is_rev =
-        repo.refs().resolve(&branch_ref(&first)).is_ok() || resolve_rev(&repo, &first).is_ok();
+    let is_rev = match branch_or_rev(&repo, &first) {
+        Err(error) if is_plain(&first, &error) => return Err(error),
+        found => found.is_ok(),
+    };
     if !is_rev {
         crate::cmd::core::refuse_empty_pathspec(&first)?;
-        let work = work_tree(&repo)?;
-        let index = read_index(&repo)?;
-        let tracked = crate::cmd::core::pathspec_rel(&work, &first).is_ok_and(|rel| {
-            let below = format!("{rel}/");
-            let hit = |path: &str| rel.is_empty() || path == rel || path.starts_with(&below);
-            index.entries.iter().any(|e| hit(&e.path))
-        });
-        if tracked {
+        if super::restore_paths::names_tracked(&repo, &first)? {
             check_options(&p, false)?;
-            return checkout_paths(&positional, None, overlay, unmerged.counted());
         }
-        return Err(CliError::Exit(
-            1,
-            format!("error: pathspec '{first}' did not match any file(s) known to git"),
-        ));
+        // No argument names a branch; each one that names no path is told.
+        return checkout_paths(&positional, None, overlay, unmerged.counted(), marked);
     } else if positional.len() > 1 {
         check_options(&p, true)?;
-        return checkout_paths(&positional[1..], Some(&first), overlay, unmerged);
+        return checkout_paths(&positional[1..], Some(&first), overlay, unmerged, marked);
     }
     refuse_path_options(&p, picks_side, true)?;
     let is_branch = repo.refs().resolve(&branch_ref(&first)).is_ok();
@@ -474,13 +480,12 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
 fn stay_on_head(o: &SwitchOpts) -> CliResult<()> {
     let repo = open_repo()?;
     let _lock = may_leave(&repo, o)?;
-    if let Ok(head) = repo.head_oid() {
-        let work = work_tree(&repo)?;
-        if o.force {
-            crate::cmd::working_tree::hard_reset_tree(&repo, &work, &head, Refusal::First)?;
-        } else {
-            first_checkout(&repo, &work, Some(&head), &head, false)?;
-        }
+    let head = born_head(&repo)?;
+    let work = work_tree(&repo)?;
+    if o.force {
+        crate::cmd::working_tree::hard_reset_tree(&repo, &work, &head, Refusal::First)?;
+    } else {
+        first_checkout(&repo, &work, Some(&head), &head, false)?;
     }
     operation::end(&repo, !o.quiet)
 }
@@ -501,6 +506,9 @@ fn switch_inner(args: &[String]) -> CliResult<()> {
     let o = switch_opts(&p, "discard-changes")?;
     let mut positional = p.args();
     positional.extend(p.after_dashdash());
+    if positional.len() > 1 {
+        return Err(CliError::fatal("only one reference expected"));
+    }
     let is_known = |name: &String| {
         let repo = open_repo()?;
         CliResult::Ok(expand_previous(name).is_ok_and(|name| branch_or_rev(&repo, &name).is_ok()))
@@ -510,7 +518,9 @@ fn switch_inner(args: &[String]) -> CliResult<()> {
         refuse_merge_with_force(&p)?;
     }
     if let Some(name) = p.value("orphan") {
-        if !positional.is_empty() {
+        if let Some(start) = positional.first() {
+            let repo = open_repo()?;
+            commit_of(&repo, branch_or_rev(&repo, start), start)?;
             return Err(CliError::fatal("'--orphan' cannot take <start-point>"));
         }
         return switch_orphan(&name);
@@ -519,17 +529,14 @@ fn switch_inner(args: &[String]) -> CliResult<()> {
         .value("create")
         .map(|n| (n, false))
         .or(p.value("force-create").map(|n| (n, true)));
-    if positional.len() > 1 {
-        return Err(CliError::Exit(
-            129,
-            "usage: git switch [<options>] [<branch>]".into(),
-        ));
-    }
     if let Some((name, force_create)) = create {
         let start = positional.first().cloned();
         return create_and_switch(&name, start.as_deref(), force_create, &o);
     }
     let Some(first) = positional.first().cloned() else {
+        if o.track.is_some() {
+            return Err(CliError::fatal("--track needs a branch name"));
+        }
         if o.detach {
             return detach_to(None, &o);
         }
@@ -550,26 +557,26 @@ fn switch_inner(args: &[String]) -> CliResult<()> {
         drop(repo);
         return switch_branch(&name, &o);
     }
-    if resolve_rev(&repo, &name).is_ok() {
-        let kind = if repo.refs().resolve(&format!("refs/tags/{name}")).is_ok() {
-            "tag"
-        } else if repo.refs().resolve(&format!("refs/remotes/{name}")).is_ok() {
-            "remote-tracking branch"
-        } else {
-            "commit"
-        };
-        return Err(CliError::fatal(format!(
-            "a branch is expected, got {kind} '{name}'\nhint: If you want to detach HEAD at the commit, try again with the --detach option."
-        )));
-    }
-    if o.guess
+    let found = resolve_rev(&repo, &name);
+    if found.is_err()
+        && o.guess
         && let Some(remote) = guess_remote_branch(&repo, &name, true)?
     {
         refuse_merge_with_force(&p)?;
         drop(repo);
         return create_and_switch(&name, Some(&remote), false, &o);
     }
-    Err(CliError::fatal(format!("invalid reference: {name}")))
+    commit_of(&repo, found, &name)?;
+    let kind = if repo.refs().resolve(&format!("refs/tags/{name}")).is_ok() {
+        "tag"
+    } else if repo.refs().resolve(&format!("refs/remotes/{name}")).is_ok() {
+        "remote-tracking branch"
+    } else {
+        "commit"
+    };
+    Err(CliError::fatal(format!(
+        "a branch is expected, got {kind} '{name}'\nhint: If you want to detach HEAD at the commit, try again with the --detach option."
+    )))
 }
 
 pub(crate) fn branch_ref(name: &str) -> String {
@@ -626,7 +633,7 @@ fn switch_branch(name: &str, o: &SwitchOpts) -> CliResult<()> {
     }
     let _lock = crate::index_lock::keep(&repo)?;
     if !o.force {
-        operation::refuse_unmerged(&repo)?;
+        look_at_index(&repo)?;
     }
     // Same-commit switch (e.g. `branch topic` then `checkout topic`): update
     // HEAD only — skip worktree/index rewrite (git short-circuit class; M17).
@@ -644,10 +651,8 @@ fn switch_branch(name: &str, o: &SwitchOpts) -> CliResult<()> {
         give_up_edits(&repo, &work, &oid, o)?;
     } else if !(same_oid && index_populated) {
         let work = work_tree(&repo)?;
-        let head = repo.head_oid().ok();
-        if !first_checkout(&repo, &work, head.as_ref(), &oid, o.keeps_ignored)? {
-            carried = crate::cmd::switch_tree::two_way_switch(&repo, &work, head.as_ref(), &oid)?;
-        }
+        let head = last_commit(&repo);
+        carried = move_files(&repo, &work, head.as_ref(), &oid, o)?;
     }
     let was_current = matches!(repo.head_target(), Ok(RefTarget::Symbolic(ref s)) if *s == full);
     let from = crate::reflog::head_label(&repo);
@@ -678,14 +683,12 @@ fn switch_branch(name: &str, o: &SwitchOpts) -> CliResult<()> {
 /// `checkout --detach <rev>` / `switch --detach <rev>` with a two-way switch.
 fn detach_to(rev: Option<&str>, o: &SwitchOpts) -> CliResult<()> {
     let keeps_tree = rev.is_none() && o.keeps_tree;
-    let rev = rev.unwrap_or("HEAD");
     let mut repo = open_repo()?;
-    let oid = crate::cmd::shared::peel_to_kind(
-        &repo,
-        &branch_or_rev(&repo, rev)?,
-        crate::cmd::shared::ObjKind::Commit,
-        rev,
-    )?;
+    let oid = match rev {
+        Some(rev) => commit_of(&repo, branch_or_rev(&repo, rev), rev)?,
+        None => born_head(&repo)?,
+    };
+    let rev = rev.unwrap_or("HEAD");
     let head = repo.head_oid().ok();
     let _lock = if keeps_tree {
         operation::refuse_switch(&repo)?;
@@ -701,7 +704,7 @@ fn detach_to(rev: Option<&str>, o: &SwitchOpts) -> CliResult<()> {
         give_up_edits(&repo, &work, &oid, o)?;
         Vec::new()
     } else {
-        move_files(&repo, &work, head.as_ref(), &oid, o.keeps_ignored)?
+        move_files(&repo, &work, last_commit(&repo).as_ref(), &oid, o)?
     };
     let from = crate::reflog::head_label(&repo);
     repo.refs_mut().update("HEAD", &oid, None)?;
@@ -727,7 +730,7 @@ fn detach_to(rev: Option<&str>, o: &SwitchOpts) -> CliResult<()> {
 /// git-restore core (also `checkout -- <path>`): copy `<pathspec>` matches
 /// from the source (`--source`, else HEAD for `--staged`, else the index)
 /// into the index and/or working tree; `overlay` (git-checkout default) never removes paths
-/// missing from the source.
+/// missing from the source. Files marked with `--skip-worktree` are taken too with `marked`.
 pub(crate) fn restore_paths_mode(
     paths: &[&String],
     staged: bool,
@@ -735,6 +738,7 @@ pub(crate) fn restore_paths_mode(
     source: Option<&str>,
     overlay: bool,
     how: Unmerged,
+    marked: bool,
 ) -> CliResult<()> {
     for p in paths {
         crate::cmd::core::refuse_empty_pathspec(p)?;
@@ -743,6 +747,7 @@ pub(crate) fn restore_paths_mode(
     let work = work_tree(&repo)?;
     let _lock = crate::index_lock::hold(&repo)?;
     let mut index = read_index(&repo)?;
+    crate::cmd::marked::look_at_present_files(&repo, &work, &mut index.entries);
     let idx_map: HashMap<String, (arks_oid::Oid, u32)> = index
         .entries
         .iter()
@@ -760,45 +765,35 @@ pub(crate) fn restore_paths_mode(
     };
     let tree = (source.is_some() || staged).then_some(&src_map);
     let unmerged = UnmergedPaths::of(&index, tree, overlay);
-    let mut matched: Vec<String> = Vec::new();
-    for p in paths {
-        let rel = crate::cmd::core::pathspec_rel(&work, p)?;
-        let prefix = format!("{rel}/");
-        let hit = |k: &String| rel.is_empty() || *k == rel || k.starts_with(&prefix);
-        let before = matched.len();
-        let known = src_map.keys().chain(unmerged.paths());
-        matched.extend(known.filter(|k| hit(k)).cloned());
-        let dest_known: Vec<String> = if overlay {
-            Vec::new()
-        } else if staged {
-            idx_map.keys().filter(|k| hit(k)).cloned().collect()
-        } else {
-            // Work-tree restore from a tree also drops tracked paths absent there.
-            idx_map
-                .keys()
-                .filter(|k| source.is_some() && hit(k))
-                .cloned()
-                .collect()
-        };
-        matched.extend(dest_known);
-        if matched.len() == before {
-            return Err(CliError::Exit(
-                1,
-                format!("error: pathspec '{p}' did not match any file(s) known to git"),
-            ));
-        }
+    let left_alone = match marked {
+        true => HashSet::new(),
+        false => super::restore_paths::left_alone(&index, tree),
+    };
+    let mut known: BTreeMap<&str, u32> = BTreeMap::new();
+    if !overlay || tree.is_none() {
+        // What the source lacks is deleted, so it can be named too.
+        known.extend(idx_map.iter().map(|(path, e)| (path.as_str(), e.1)));
     }
-    matched.sort();
-    matched.dedup();
+    known.extend(unmerged.paths().map(|path| (path.as_str(), 0o100644)));
+    let super::restore_paths::Selected {
+        paths: mut matched,
+        index_only,
+        not_given,
+    } = super::restore_paths::selected(&repo, &work, &index, known, tree, &left_alone, paths)?;
+    src_map.retain(|path, _| !not_given.contains(path));
     let to_index = staged.then_some(&mut index);
     unmerged.settle(&repo, how, overlay, &mut matched, &mut src_map, to_index)?;
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
-    let symlinks_enabled = arks_config::ConfigSet::load(Some(repo.common_dir()))
-        .get_bool("core.symlinks")
-        .unwrap_or(true);
+    let selected: HashSet<&str> = matched.iter().map(String::as_str).collect();
+    let entries = index.entries.iter();
+    let entries = entries.filter(|e| selected.contains(e.path.as_str()));
+    let unchanged = crate::cmd::unchanged::Unchanged::of(&repo, &work, entries)?;
+    matched.retain(|path| !unchanged.is(path, src_map.get(path)));
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
     let mut written = Vec::new();
+    matched.extend(index_only.iter().filter(|_| staged).cloned());
     for rel in matched {
         let abs = work.join(&rel);
+        let worktree = worktree && !index_only.contains(&rel);
         match src_map.get(&rel) {
             Some((oid, mode)) => {
                 if worktree && *mode == 0o160000 {
@@ -810,44 +805,16 @@ pub(crate) fn restore_paths_mode(
                         fs::create_dir_all(parent)?;
                     }
                     if *mode == 0o120000 {
-                        if let Ok(meta) = fs::symlink_metadata(&abs) {
-                            if meta.file_type().is_dir() {
-                                fs::remove_dir_all(&abs)?;
-                            } else {
-                                fs::remove_file(&abs)?;
-                            }
-                        }
-                        if symlinks_enabled {
-                            #[cfg(unix)]
-                            {
-                                let target = String::from_utf8_lossy(&blob.payload).into_owned();
-                                std::os::unix::fs::symlink(target, &abs)?;
-                            }
-                            #[cfg(windows)]
-                            {
-                                let target = String::from_utf8_lossy(&blob.payload).into_owned();
-                                match std::os::windows::fs::symlink_file(&target, &abs) {
-                                    Ok(()) => {}
-                                    Err(e)
-                                        if e.kind() == std::io::ErrorKind::PermissionDenied
-                                            || e.raw_os_error() == Some(1314) =>
-                                    {
-                                        fs::write(&abs, &blob.payload)?;
-                                    }
-                                    Err(e) => return Err(e.into()),
-                                }
-                            }
-                        } else {
-                            fs::write(&abs, &blob.payload)?;
-                        }
+                        crate::cmd::index_plumbing::write_worktree_file(&repo, &abs, oid, *mode)?;
                     } else {
-                        if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
-                            fs::remove_file(&abs)?;
-                        }
                         let payload =
                             arks_remote::smudge_worktree_blob(&repo, &work, &rel, &blob.payload)?;
                         let payload =
-                            eol_cfg.normalize_checkout(&work, repo.common_dir(), &rel, &payload);
+                            eol_cfg.normalize_checkout(&work, repo.git_dir(), &rel, &payload);
+                        // As in git, a new file: the record of the old one does not fit it.
+                        if fs::symlink_metadata(&abs).is_ok_and(|m| !m.is_dir()) {
+                            fs::remove_file(&abs)?;
+                        }
                         fs::write(&abs, payload.as_ref())?;
                         #[cfg(unix)]
                         {
@@ -856,16 +823,15 @@ pub(crate) fn restore_paths_mode(
                             fs::set_permissions(&abs, fs::Permissions::from_mode(perm))?;
                         }
                     }
-                    written.push(entry_of_written(&work, &rel, *oid, *mode)?);
+                    // As in git, an entry that names another blob keeps its record, which the
+                    // file does not fit.
+                    if staged || idx_map.get(&rel) == Some(&(*oid, *mode)) {
+                        written.push(entry_of_written(&work, &rel, *oid, *mode)?);
+                    }
                 }
-                if staged {
-                    // The size is a hint; a submodule has no object here.
-                    let size = repo.get_object(oid).map_or(0, |o| o.payload.len());
-                    index.entries.retain(|e| e.path != rel);
-                    let size = size.min(u32::MAX as usize) as u32;
-                    index
-                        .entries
-                        .push(entry_without_times(&rel, *oid, *mode, size));
+                if staged && !super::restore_paths::has_entry(&index, &rel, oid, *mode) {
+                    let entry = entry_without_times(&rel, *oid, *mode, 0);
+                    super::restore_paths::put_entry(&mut index, entry);
                 }
             }
             None => {

@@ -541,7 +541,7 @@ pub fn compact_kinetic_if_enabled(repo: &mut arks_repo::Repository) -> CliResult
     if !is_kinetic_enabled(repo.common_dir()) {
         return Ok(());
     }
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let retain = cfg
         .get("arks.journal.retain")
         .and_then(|v| v.trim().parse::<usize>().ok())
@@ -628,7 +628,7 @@ fn cmd_gc_journal(args: &[String]) -> CliResult<()> {
 
     let retain = retain_opt
         .unwrap_or_else(|| {
-            let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+            let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
             cfg.get("arks.journal.retain")
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .unwrap_or(64)

@@ -818,8 +818,8 @@ fn collect_loose_tag_names(
 
 /// Shared dirty-worktree probe (describe `--dirty`, TOCTOU-003).
 pub(crate) fn worktree_dirty(repo: &arks_repo::Repository) -> CliResult<bool> {
-    let status =
-        crate::cmd::status_report::collect(repo, crate::cmd::status_report::Untracked::No)?;
+    use crate::cmd::status_report::{Untracked, collect_and_refresh};
+    let status = collect_and_refresh(repo, Untracked::No)?;
     Ok(!status.staged.is_empty() || !status.unstaged.is_empty() || !status.unmerged.is_empty())
 }
 

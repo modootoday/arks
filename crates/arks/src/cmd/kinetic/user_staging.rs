@@ -134,7 +134,7 @@ impl UserStaging {
         let old_blobs: std::collections::HashSet<&Oid> =
             self.old_tree.values().map(|(_, oid)| oid).collect();
         let work = crate::util::work_tree(repo).ok();
-        let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+        let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
         // #996: the work tree already has the new `HEAD` content for `path`.
         let worktree_is = |path: &str, want: Option<&TreeEntry>| -> bool {
             let (Some(work), Some((mode, oid))) = (work.as_ref(), want) else {

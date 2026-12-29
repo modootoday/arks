@@ -2,7 +2,9 @@
 
 mod add;
 mod add_intent;
+mod add_outside;
 mod add_pathspec;
+mod add_renormalize;
 mod add_repository;
 mod add_shown;
 mod init_again;
@@ -918,10 +920,10 @@ pub(crate) fn apply_clean_filter_for_repo(
     rel: &str,
     payload: &[u8],
 ) -> CliResult<Option<Vec<u8>>> {
-    let attrs = crate::cmd::attr::Attributes::load(work, repo.common_dir(), rel).for_path(rel);
+    let attrs = crate::cmd::attr::Attributes::load(work, repo.git_dir(), rel).for_path(rel);
     match attrs.get("filter") {
         Some(crate::cmd::attr::AttrValue::Value(name)) if !name.is_empty() && name != "lfs" => {
-            let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+            let config = arks_config::ConfigSet::load(Some(repo.git_dir()));
             required_filter::check(&config, name, rel, || {
                 clean_filter_output(&attrs, repo, work, rel, payload)
             })
@@ -948,7 +950,7 @@ fn clean_filter_output(
             .map_err(|e| CliError::Msg(format!("filter.lfs.clean: {e}")))?;
         return Ok(Some(out));
     }
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let key = format!("filter.{name}.clean");
     let Some(cmd) = cfg.get(&key) else {
         return Ok(None);
@@ -1057,7 +1059,7 @@ pub(crate) fn normalize_checkin_bytes(
     entry_oid: Option<&Oid>,
     raw: &[u8],
 ) -> CliResult<Vec<u8>> {
-    let attrs = crate::cmd::attr::Attributes::load(work, repo.common_dir(), rel).for_path(rel);
+    let attrs = crate::cmd::attr::Attributes::load(work, repo.git_dir(), rel).for_path(rel);
     let is_lfs = matches!(
         attrs.get("filter"),
         Some(crate::cmd::attr::AttrValue::Value(v)) if v == "lfs"
@@ -1092,7 +1094,7 @@ pub(crate) fn normalize_checkin_bytes(
             }
         };
     }
-    let eol = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let eol = crate::cmd::attr::EolConfig::load(repo.git_dir());
     let mut bytes = eol
         .normalize_checkin_for_entry(repo, work, rel, entry_oid, &bytes)
         .into_owned();

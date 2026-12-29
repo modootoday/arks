@@ -222,7 +222,7 @@ pub fn cmd_draft(args: &[String]) -> CliResult<()> {
 const MAX_DRAFT_SECRET_FINDINGS: usize = 64;
 
 fn secret_scan_enabled_for_draft(repo: &arks_repo::Repository) -> bool {
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     if let Some(explicit) = cfg.get_bool("arks.secretScan") {
         return explicit;
     }

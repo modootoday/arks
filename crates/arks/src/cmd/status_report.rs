@@ -13,9 +13,12 @@
 mod closing;
 mod picks;
 mod renames;
+mod sparse_index;
 
 pub use renames::RenameChoice;
+use sparse_index::diff_head_vs_sparse_index;
 
+use crate::cmd::index_refresh::IndexRefresh;
 use crate::cmd::shared::{
     collapse_untracked_dirs_sorted, collect_untracked_sorted, commit_tree_fast, file_mode,
     index_contains_path, tree_entry_at,
@@ -23,9 +26,9 @@ use crate::cmd::shared::{
 use crate::cmd::submodule_state::{
     IgnoreSubmodules, SubmoduleIgnoreConfig, SubmoduleState, inspect_submodule,
 };
-use crate::error::{CliError, CliResult};
+use crate::error::CliResult;
 use crate::util::{read_index, read_index_raw, work_tree};
-use arks_object::{ObjectKind, RawObject, Tree, TreeMode};
+use arks_object::{ObjectKind, RawObject};
 use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
@@ -110,6 +113,7 @@ pub enum Untracked {
 
 #[derive(Clone, Copy)]
 struct WorktreeCheckCtx<'a> {
+    refresh: Option<&'a IndexRefresh>,
     repo: &'a arks_repo::Repository,
     work: &'a Path,
     eol_cfg: &'a crate::cmd::attr::EolConfig,
@@ -121,6 +125,7 @@ struct WorktreeCheckCtx<'a> {
     sub_ignore: &'a SubmoduleIgnoreConfig,
     cli_ignore_submodules: Option<IgnoreSubmodules>,
     depth: u8,
+    present: bool,
 }
 
 type WorktreeEntryOutcome = (Option<(String, char)>, Option<(String, SubmoduleState)>);
@@ -129,15 +134,14 @@ fn check_worktree_entry(
     ctx: WorktreeCheckCtx<'_>,
     e: &arks_index::IndexEntry,
 ) -> CliResult<WorktreeEntryOutcome> {
-    // Assume-unchanged entries are taken as clean, as Git's `ie_match_stat` (#1013).
-    if e.is_skip_worktree() || e.is_sparse_dir() || e.is_assume_unchanged() {
+    if e.is_sparse_dir() || crate::cmd::marked::is_passed_over(e, ctx.present) {
         return Ok((None, None));
     }
     let abs_owned = (!ctx.cwd_is_work).then(|| ctx.work.join(&e.path));
     let abs: &Path = abs_owned.as_deref().unwrap_or_else(|| Path::new(&e.path));
-    let meta = fs::symlink_metadata(abs);
-    let Ok(meta) = meta else {
-        return Ok((Some((e.path.clone(), 'D')), None));
+    let Ok(meta) = fs::symlink_metadata(abs) else {
+        // Outside a sparse checkout no file is there: that is no deletion.
+        return Ok(((!e.is_skip_worktree()).then(|| (e.path.clone(), 'D')), None));
     };
     let ft = meta.file_type();
     if e.mode == 0o160000 {
@@ -168,6 +172,9 @@ fn check_worktree_entry(
     if ctx.records.hold(e, &meta) {
         return Ok((None, None));
     }
+    if crate::cmd::file_record::FileRecords::has_other_size(e, &meta) {
+        return Ok((Some((e.path.clone(), 'M')), None));
+    }
     let bytes = if is_link {
         crate::cmd::shared::read_link_git_bytes(abs)?
     } else {
@@ -183,267 +190,41 @@ fn check_worktree_entry(
     if oid != e.oid {
         return Ok((Some((e.path.clone(), 'M')), None));
     }
+    if let Some(refresh) = ctx.refresh {
+        refresh.note(e, &meta);
+    }
     Ok((None, None))
 }
 
-enum IdxChild<'a> {
-    File(&'a arks_index::IndexEntry),
-    SparseDir(&'a arks_index::IndexEntry),
-    Dir(&'a [&'a arks_index::IndexEntry]),
-}
-
-fn read_tree_children(
-    repo: &Repository,
-    tree_oid: &Oid,
-) -> CliResult<Vec<(TreeMode, String, Oid)>> {
-    let obj = repo.store().get_shared(tree_oid)?;
-    if obj.kind != ObjectKind::Tree {
-        return Err(CliError::Msg(format!("{}: not a tree", tree_oid.to_hex())));
-    }
-    let mut out = Vec::new();
-    Tree::visit_raw(&obj.payload, repo.oid_kind(), |mode, raw_name, oid| {
-        if let Ok(name) = std::str::from_utf8(raw_name) {
-            out.push((mode, name.to_owned(), oid));
-        }
-    })?;
-    Ok(out)
-}
-
-fn emit_tree_blobs(
-    repo: &Repository,
-    tree_oid: &Oid,
-    prefix: &str,
-    code: char,
-    staged: &mut BTreeMap<String, char>,
-    depth: usize,
-) -> CliResult<()> {
-    if depth >= MAX_TREE_DEPTH {
-        return Err(CliError::Msg(
-            "tree comparison exceeded maximum depth".into(),
-        ));
-    }
-    for (mode, name, oid) in read_tree_children(repo, tree_oid)? {
-        let full = format!("{prefix}{name}");
-        if mode.is_tree() {
-            emit_tree_blobs(repo, &oid, &format!("{full}/"), code, staged, depth + 1)?;
-        } else {
-            staged.insert(full, code);
-        }
-    }
-    Ok(())
-}
-
-fn emit_index_slice_added(
-    repo: &Repository,
-    entries: &[&arks_index::IndexEntry],
-    staged: &mut BTreeMap<String, char>,
-    depth: usize,
-) -> CliResult<()> {
-    for &e in entries {
-        if e.is_sparse_dir() {
-            emit_tree_blobs(repo, &e.oid, &e.path, 'A', staged, depth)?;
-        } else {
-            staged.insert(e.path.clone(), 'A');
-        }
-    }
-    Ok(())
-}
-
-fn diff_two_trees(
-    repo: &Repository,
-    head_tree: &Oid,
-    idx_tree: &Oid,
-    prefix: &str,
-    staged: &mut BTreeMap<String, char>,
-    depth: usize,
-) -> CliResult<()> {
-    if head_tree == idx_tree {
-        return Ok(());
-    }
-    if depth >= MAX_TREE_DEPTH {
-        return Err(CliError::Msg(
-            "tree comparison exceeded maximum depth".into(),
-        ));
-    }
-    let mut idx_map: BTreeMap<String, (TreeMode, Oid)> = read_tree_children(repo, idx_tree)?
-        .into_iter()
-        .map(|(m, n, o)| (n, (m, o)))
-        .collect();
-    for (h_mode, h_name, h_oid) in read_tree_children(repo, head_tree)? {
-        let full = format!("{prefix}{h_name}");
-        match (h_mode.is_tree(), idx_map.remove(&h_name)) {
-            (true, Some((i_mode, i_oid))) if i_mode.is_tree() => {
-                if h_oid != i_oid {
-                    diff_two_trees(repo, &h_oid, &i_oid, &format!("{full}/"), staged, depth + 1)?;
-                }
-            }
-            (true, Some((_, _))) => {
-                emit_tree_blobs(repo, &h_oid, &format!("{full}/"), 'D', staged, depth + 1)?;
-                staged.insert(full, 'A');
-            }
-            (true, None) => {
-                emit_tree_blobs(repo, &h_oid, &format!("{full}/"), 'D', staged, depth + 1)?;
-            }
-            (false, Some((i_mode, i_oid))) if i_mode.is_tree() => {
-                staged.insert(full.clone(), 'D');
-                emit_tree_blobs(repo, &i_oid, &format!("{full}/"), 'A', staged, depth + 1)?;
-            }
-            (false, Some((i_mode, i_oid))) => {
-                if h_oid != i_oid || h_mode != i_mode {
-                    staged.insert(full, 'M');
-                }
-            }
-            (false, None) => {
-                staged.insert(full, 'D');
-            }
-        }
-    }
-    for (i_name, (i_mode, i_oid)) in idx_map {
-        let full = format!("{prefix}{i_name}");
-        if i_mode.is_tree() {
-            emit_tree_blobs(repo, &i_oid, &format!("{full}/"), 'A', staged, depth + 1)?;
-        } else {
-            staged.insert(full, 'A');
-        }
-    }
-    Ok(())
-}
-
-fn diff_tree_vs_index_dir(
-    repo: &Repository,
-    head_tree_oid: &Oid,
-    prefix: &str,
-    idx_entries: &[&arks_index::IndexEntry],
-    staged: &mut BTreeMap<String, char>,
-    depth: usize,
-) -> CliResult<()> {
-    if depth >= MAX_TREE_DEPTH {
-        return Err(CliError::Msg(
-            "tree comparison exceeded maximum depth".into(),
-        ));
-    }
-    let mut idx_children: BTreeMap<&str, IdxChild<'_>> = BTreeMap::new();
-    let mut i = 0usize;
-    while i < idx_entries.len() {
-        let e = idx_entries[i];
-        let rel = e.path.strip_prefix(prefix).unwrap_or(e.path.as_str());
-        if e.is_sparse_dir() {
-            let trimmed = rel.trim_end_matches('/');
-            if let Some((dir_name, _rest)) = trimmed.split_once('/') {
-                let child_prefix = format!("{prefix}{dir_name}/");
-                let mut end = i + 1;
-                while end < idx_entries.len() && idx_entries[end].path.starts_with(&child_prefix) {
-                    end += 1;
-                }
-                idx_children.insert(dir_name, IdxChild::Dir(&idx_entries[i..end]));
-                i = end;
-            } else {
-                idx_children.insert(trimmed, IdxChild::SparseDir(e));
-                i += 1;
-            }
-            continue;
-        }
-        if let Some((dir_name, _rest)) = rel.split_once('/') {
-            let child_prefix = format!("{prefix}{dir_name}/");
-            let mut end = i + 1;
-            while end < idx_entries.len() && idx_entries[end].path.starts_with(&child_prefix) {
-                end += 1;
-            }
-            idx_children.insert(dir_name, IdxChild::Dir(&idx_entries[i..end]));
-            i = end;
-        } else {
-            idx_children.insert(rel, IdxChild::File(e));
-            i += 1;
-        }
-    }
-
-    for (h_mode, h_name, h_oid) in read_tree_children(repo, head_tree_oid)? {
-        let full = format!("{prefix}{h_name}");
-        match (h_mode.is_tree(), idx_children.remove(h_name.as_str())) {
-            (true, Some(IdxChild::SparseDir(e))) => {
-                // O(1) short-circuit when sparse-directory OID equals HEAD subtree OID.
-                if e.oid != h_oid {
-                    diff_two_trees(repo, &h_oid, &e.oid, &format!("{full}/"), staged, depth + 1)?;
-                }
-            }
-            (true, Some(IdxChild::Dir(sub_slice))) => {
-                diff_tree_vs_index_dir(
-                    repo,
-                    &h_oid,
-                    &format!("{full}/"),
-                    sub_slice,
-                    staged,
-                    depth + 1,
-                )?;
-            }
-            (true, Some(IdxChild::File(_))) => {
-                emit_tree_blobs(repo, &h_oid, &format!("{full}/"), 'D', staged, depth + 1)?;
-                staged.insert(full, 'A');
-            }
-            (true, None) => {
-                emit_tree_blobs(repo, &h_oid, &format!("{full}/"), 'D', staged, depth + 1)?;
-            }
-            (false, Some(IdxChild::File(e))) => {
-                if h_oid != e.oid || TreeMode::from_index_mode(e.mode).ok() != Some(h_mode) {
-                    staged.insert(full, 'M');
-                }
-            }
-            (false, Some(IdxChild::SparseDir(e))) => {
-                staged.insert(full, 'D');
-                emit_tree_blobs(repo, &e.oid, &e.path, 'A', staged, depth + 1)?;
-            }
-            (false, Some(IdxChild::Dir(sub_slice))) => {
-                staged.insert(full, 'D');
-                emit_index_slice_added(repo, sub_slice, staged, depth + 1)?;
-            }
-            (false, None) => {
-                staged.insert(full, 'D');
-            }
-        }
-    }
-
-    for (_, child) in idx_children {
-        match child {
-            IdxChild::File(e) => {
-                staged.insert(e.path.clone(), 'A');
-            }
-            IdxChild::SparseDir(e) => {
-                emit_tree_blobs(repo, &e.oid, &e.path, 'A', staged, depth + 1)?;
-            }
-            IdxChild::Dir(sub_slice) => {
-                emit_index_slice_added(repo, sub_slice, staged, depth + 1)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn diff_head_vs_sparse_index(
-    repo: &Repository,
-    head_oid: Option<&Oid>,
-    entries: &[arks_index::IndexEntry],
-    staged: &mut BTreeMap<String, char>,
-) -> CliResult<()> {
-    let stage0: Vec<&arks_index::IndexEntry> = entries.iter().filter(|e| e.stage() == 0).collect();
-    let Some(h) = head_oid else {
-        return emit_index_slice_added(repo, &stage0, staged, 0);
-    };
-    let head_tree = commit_tree_fast(repo, h)?;
-    diff_tree_vs_index_dir(repo, &head_tree, "", &stage0, staged, 0)
+/// [`collect`], and newer stat data of unchanged files go into the index.
+pub(crate) fn collect_and_refresh(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
+    let refresh = IndexRefresh::new(repo, true);
+    let data = collect_with_options(
+        repo,
+        mode,
+        None,
+        false,
+        RenameChoice::default(),
+        Some(&refresh),
+    )?;
+    refresh.write(repo);
+    Ok(data)
 }
 
 pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
-    collect_inner(repo, mode, None, 0, false, RenameChoice::default())
+    collect_inner(repo, mode, None, 0, false, RenameChoice::default(), None)
 }
 
-pub fn collect_with_options(
+/// Files that are read and found unchanged go into `refresh`.
+pub(crate) fn collect_with_options(
     repo: &Repository,
     mode: Untracked,
     ignore_submodules: Option<IgnoreSubmodules>,
     amend: bool,
     renames: RenameChoice,
+    refresh: Option<&IndexRefresh>,
 ) -> CliResult<StatusData> {
-    collect_inner(repo, mode, ignore_submodules, 0, amend, renames)
+    collect_inner(repo, mode, ignore_submodules, 0, amend, renames, refresh)
 }
 
 pub(crate) fn collect_inner(
@@ -453,15 +234,15 @@ pub(crate) fn collect_inner(
     depth: u8,
     amend: bool,
     renames: RenameChoice,
+    refresh: Option<&IndexRefresh>,
 ) -> CliResult<StatusData> {
     let work = work_tree(repo)?;
     let cwd_opt = crate::util::cwd().ok();
     let cwd_is_work = cwd_opt.as_deref() == Some(work.as_path());
     let records = crate::cmd::file_record::FileRecords::load(repo)?;
     let index = read_index_raw(repo)?;
-    let common_dir = repo.common_dir().to_path_buf();
-    let eol_cfg = crate::cmd::attr::EolConfig::load(&common_dir);
-    let repo_cfg = arks_config::ConfigSet::load(Some(&common_dir));
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
+    let repo_cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let sub_ignore = SubmoduleIgnoreConfig::load(&work, &repo_cfg);
     let trusted = crate::cmd::shared::TrustedModes::of(repo);
     let (check_filemode, check_symlinks) = (trusted.execute, trusted.links);
@@ -584,6 +365,7 @@ pub(crate) fn collect_inner(
 
     let format = repo.object_format();
     let check_ctx = WorktreeCheckCtx {
+        refresh,
         repo,
         work: &work,
         eol_cfg: &eol_cfg,
@@ -595,13 +377,14 @@ pub(crate) fn collect_inner(
         sub_ignore: &sub_ignore,
         cli_ignore_submodules,
         depth,
+        present: crate::cmd::marked::are_present_files_looked_at(repo),
     };
     let mut submodule_states: BTreeMap<String, SubmoduleState> = BTreeMap::new();
     let mut untracked = Vec::new();
     let stage0: Vec<&arks_index::IndexEntry> = index
         .entries
         .iter()
-        .filter(|e| e.stage() == 0 && !e.is_skip_worktree() && !e.is_sparse_dir())
+        .filter(|e| e.stage() == 0 && !e.is_sparse_dir())
         .collect();
 
     if stage0.len() >= 256 {
@@ -1052,7 +835,7 @@ pub fn print_long_status(repo: &Repository) -> CliResult<()> {
 mod tests {
     use super::*;
     use arks_index::{CE_EXTENDED, CE_SKIP_WORKTREE, IndexEntry};
-    use arks_object::{Commit, Signature};
+    use arks_object::{Commit, Signature, Tree, TreeMode};
     use arks_store::ObjectStore;
 
     fn file_entry(path: &str, oid: Oid, skip: bool) -> IndexEntry {
@@ -1091,7 +874,7 @@ mod tests {
         let skipped = file_entry("missing_skipped.txt", oid, true);
         let sparse_dir = IndexEntry::sparse_dir("excluded/".to_owned(), oid);
 
-        let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+        let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
         let sub_ignore = SubmoduleIgnoreConfig::default();
         let ctx = WorktreeCheckCtx {
             repo: &repo,
@@ -1105,6 +888,8 @@ mod tests {
             sub_ignore: &sub_ignore,
             cli_ignore_submodules: None,
             depth: 0,
+            present: false,
+            refresh: None,
         };
         assert_eq!(check_worktree_entry(ctx, &skipped).unwrap(), (None, None));
         assert_eq!(

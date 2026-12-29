@@ -4,14 +4,17 @@
 //! Fs-1: FF + `--no-ff` when FF-capable.
 //! Fs-2: diverged three-way merge (clean or conflicted index).
 
+use crate::cmd::commit_cleanup;
 use crate::cmd::hook_points;
 use crate::cmd::in_the_way::refuse_ignored;
 use crate::cmd::merge_autostash::{after_a_squash, around, bring_back, forget, keep_as_entry};
 use crate::cmd::merge_message::{MessageRules, leave_open, message_of_merge};
 use crate::cmd::merge_options::Ff;
 use crate::cmd::merge_options::makes_a_commit;
-use crate::cmd::shared::{commit_signature, current_branch_name, is_ancestor, resolve_rev};
+use crate::cmd::shared::{commit_signature, current_branch_name, is_ancestor};
+use crate::cmd::squash_message;
 use crate::cmd::switch_tree::{of_a_merge, two_way_switch};
+use crate::cmd::trailers::Cleanup;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
 use arks_object::{Commit, ObjectKind, RawObject};
@@ -24,15 +27,13 @@ use arks_store::ObjectStore;
 #[derive(Clone)]
 struct MergeOpts {
     ff: Ff,
-    /// The strategy does not count for this one. It matters where there is no commit yet.
-    no_ff_given: bool,
     commit: bool,
     squash: bool,
     stat: bool,
     log: Option<usize>,
     message: Option<String>,
     edit: bool,
-    cleanup: crate::cmd::trailers::Cleanup,
+    cleanup: Cleanup,
     strategy: Option<String>,
     into_name: Option<String>,
     quiet: bool,
@@ -54,7 +55,7 @@ const STRATEGIES: &[&str] = &["octopus", "ours", "recursive", "resolve", "subtre
 
 pub fn cmd_merge(args: &[String]) -> CliResult<()> {
     let repo = open_repo()?;
-    let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let config = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let of_branch = crate::cmd::merge_options::of_branch(&repo, &config)?;
     drop(repo);
     merge_after(of_branch, args, &config)
@@ -94,19 +95,7 @@ pub(crate) fn merge_after(
             }
         }
     }
-    let messages = p.values("message");
-    let mut message = (!messages.is_empty()).then(|| messages.join("\n\n"));
-    if let Some(f) = p.value("file") {
-        let text = if f == "-" {
-            let mut s = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
-            s
-        } else {
-            std::fs::read_to_string(&f)
-                .map_err(|e| CliError::fatal(format!("could not read file '{f}': {e}")))?
-        };
-        message = Some(text);
-    }
+    let message = message_of(&p)?;
     let strategies = p.values("strategy");
     for s in &strategies {
         if !STRATEGIES.contains(&s.as_str()) {
@@ -146,10 +135,8 @@ pub(crate) fn merge_after(
             "options '--squash' and '--commit.' cannot be used together",
         ));
     }
-    let cleanup = match p.value("cleanup") {
-        Some(v) => crate::cmd::trailers::parse_cleanup(&v)?,
-        None => crate::cmd::trailers::Cleanup::Default,
-    };
+    let settings = crate::util::settings(&open_repo()?);
+    let cleanup = commit_cleanup::mode(&settings, p.value("cleanup").as_deref())?;
     let log = match p.last("log") {
         None => None,
         Some(None) => Some(20),
@@ -159,7 +146,6 @@ pub(crate) fn merge_after(
         ),
     };
     let o = MergeOpts {
-        no_ff_given: ff == Ff::Never,
         ff: if makes_a_commit(&strategies) {
             Ff::Never
         } else {
@@ -197,11 +183,39 @@ pub(crate) fn merge_after(
     }
     crate::cmd::merge_unfinished::refuse_merge(&repo)?;
     let mut positional = p.args();
+    positional.extend(p.after_dashdash());
     if positional.is_empty() {
         positional = crate::cmd::merge_options::upstreams(&repo, config)?;
     }
+    if crate::cmd::pull::head_if_born(&repo)?.is_none() {
+        return crate::cmd::merge_unborn::start_at(
+            &repo,
+            &positional,
+            o.squash,
+            ff == Ff::Never,
+            o.verify_signatures,
+        );
+    }
     drop(repo);
     after_a_squash(o.squash, || merge_named(&positional, &o))
+}
+
+/// The text of `-F`, else that of all `-m`.
+fn message_of(p: &crate::cmd::opt_parse::Parsed) -> CliResult<Option<String>> {
+    let messages = p.values("message");
+    let mut message = (!messages.is_empty()).then(|| messages.join("\n\n"));
+    if let Some(f) = p.value("file") {
+        let text = if f == "-" {
+            let mut s = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
+            s
+        } else {
+            std::fs::read_to_string(&f)
+                .map_err(|e| CliError::fatal(format!("could not read file '{f}': {e}")))?
+        };
+        message = Some(text);
+    }
+    Ok(message)
 }
 
 /// `--autostash`, else `merge.autostash`.
@@ -243,6 +257,7 @@ fn merge_named(positional: &[String], o: &MergeOpts) -> CliResult<()> {
             log: o.log,
             autostash: o.autostash,
             rules: o.rules(),
+            allow_unrelated: o.allow_unrelated,
         };
         return match crate::cmd::merge_many::merge_heads(positional, &many)? {
             crate::cmd::merge_many::ManyOutcome::Single(one) => merge_one(&one, o),
@@ -288,6 +303,7 @@ fn merge_sequencer_op(op: &str) -> CliResult<()> {
                 &repo,
                 &work,
                 &head,
+                crate::cmd::merge_reset::Asks::Merge,
                 &crate::cmd::merge_reset::reset_failed("HEAD"),
             )
             .inspect_err(|_| forget(&repo))?;
@@ -301,13 +317,29 @@ fn merge_sequencer_op(op: &str) -> CliResult<()> {
     }
 }
 
-/// The default merge message (`fmt-merge-msg`): `Merge <label>`, plus
-/// ` into <branch>` unless the branch is main/master, plus `--log` lines.
-fn default_merge_message(
+/// The message that the merge begins with. git ends a given one with one more line feed, but not
+/// above the lines of `--log`.
+fn first_message(
     repo: &arks_repo::Repository,
     name: &str,
     head: &arks_oid::Oid,
     theirs: &arks_oid::Oid,
+    o: &MergeOpts,
+) -> CliResult<String> {
+    let log = log_lines(repo, name, head, theirs, o)?;
+    let message = match &o.message {
+        Some(given) if log.is_empty() => format!("{given}\n"),
+        Some(given) => given.clone(),
+        None => default_merge_message(repo, name, o)?,
+    };
+    Ok(with_log(message, &log))
+}
+
+/// The default merge message (`fmt-merge-msg`): `Merge <label>`, plus
+/// ` into <branch>` unless the branch is main/master.
+fn default_merge_message(
+    repo: &arks_repo::Repository,
+    name: &str,
     o: &MergeOpts,
 ) -> CliResult<String> {
     let mut msg = format!("Merge {}", crate::cmd::merge_options::label(repo, name));
@@ -321,7 +353,27 @@ fn default_merge_message(
         msg.push_str(&format!(" into {t}"));
     }
     msg.push('\n');
-    if let Some(limit) = o.log {
+    Ok(msg)
+}
+
+/// `message` with the lines of `--log` below it, which begin on a line of their own.
+fn with_log(mut message: String, log: &str) -> String {
+    if !log.is_empty() && !message.is_empty() && !message.ends_with('\n') {
+        message.push('\n');
+    }
+    message + log
+}
+
+/// The lines of `--log`: the subjects of the commits that come in.
+fn log_lines(
+    repo: &arks_repo::Repository,
+    name: &str,
+    head: &arks_oid::Oid,
+    theirs: &arks_oid::Oid,
+    o: &MergeOpts,
+) -> CliResult<String> {
+    let mut msg = String::new();
+    if let Some(limit) = o.log.filter(|limit| *limit > 0) {
         let ours = arks_repo::ancestor_set(repo, *head)?;
         let mut queue = vec![*theirs];
         let mut seen = std::collections::HashSet::new();
@@ -410,6 +462,21 @@ pub(crate) fn hold_to_move(
     })
 }
 
+/// `--verify-signatures`.
+pub(super) fn refuse_unsigned(
+    repo: &arks_repo::Repository,
+    theirs: &arks_oid::Oid,
+) -> CliResult<()> {
+    let c = crate::cmd::log_format::read_commit(repo, theirs)?;
+    if c.gpgsig.is_none() {
+        return Err(CliError::fatal(format!(
+            "Commit {} does not have a GPG signature.",
+            crate::cmd::shared::abbrev_hex(repo, theirs, 7)
+        )));
+    }
+    Ok(())
+}
+
 fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     let mut repo = open_repo()?;
     let say = |s: String| {
@@ -417,31 +484,11 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
             println!("{s}");
         }
     };
-    let theirs = crate::cmd::shared::peel_to_kind(
-        &repo,
-        &resolve_rev(&repo, name).map_err(|_| crate::cmd::merge_options::not_mergeable(name))?,
-        crate::cmd::shared::ObjKind::Commit,
-        name,
-    )?;
-    let Some(head) = crate::cmd::pull::head_if_born(&repo)? else {
-        return match (o.squash, o.no_ff_given) {
-            (true, _) => Err(CliError::fatal(
-                "Squash commit into empty head not supported yet",
-            )),
-            (_, true) => Err(CliError::fatal(
-                "Non-fast-forward commit does not make sense into an empty head",
-            )),
-            _ => crate::cmd::pull::start_branch(&repo, &theirs),
-        };
-    };
+    let theirs = crate::cmd::merge_tree::commit_to_merge(&repo, name, "merge")?;
+    let head = repo.head_oid()?;
     let up_to_date = head == theirs || is_ancestor(&repo, &theirs, &head)?;
     if o.verify_signatures && !up_to_date {
-        let c = crate::cmd::log_format::read_commit(&repo, &theirs)?;
-        if c.gpgsig.is_none() {
-            let id = crate::cmd::shared::abbrev_hex(&repo, &theirs, 7);
-            let text = format!("Commit {id} does not have a GPG signature.");
-            return Err(CliError::fatal(text));
-        }
+        refuse_unsigned(&repo, &theirs)?;
     }
     let _ = repo.refs_mut().update("ORIG_HEAD", &head, None);
     if up_to_date {
@@ -470,7 +517,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
         say(format!("Updating {from}..{to}\nFast-forward"));
         if o.squash {
             println!("Squash commit -- not updating HEAD");
-            write_squash_msg(&repo, &head, &theirs)?;
+            squash_message::write(&repo, &head, &[theirs])?;
         } else {
             match repo.head_target()? {
                 RefTarget::Symbolic(branch) => {
@@ -495,7 +542,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
         return Ok(());
     }
     if o.ff == Ff::Only {
-        let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        let config = arks_config::ConfigSet::load(Some(repo.git_dir()));
         return Err(crate::cmd::merge_options::cannot_fast_forward(&config));
     }
     if o.commit && !o.squash {
@@ -503,8 +550,13 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     }
     let lock = hold_to_merge(&repo)?;
     let touched = touched_paths(&mut repo, o, &head, &theirs)?;
-    refuse_dirty_tracked(&repo, &touched)?;
     let strategy = o.strategy.clone().unwrap_or_else(|| "ort".to_string());
+    if let Err(refusal) = refuse_dirty_tracked(&repo, &touched) {
+        if !matches!(strategy.as_str(), "resolve" | "octopus") {
+            crate::cmd::sparse_checkout::after_a_refused_merge()?;
+        }
+        return Err(refusal);
+    }
     let work = work_tree(&repo)?;
     let mut trivial = false;
     let tree = if strategy == "ours" {
@@ -517,9 +569,8 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
         })?;
         crate::cmd::log_format::read_commit(&repo, &theirs)?.tree
     } else {
-        let style = arks_config::ConfigSet::load(Some(repo.common_dir()))
-            .get("merge.conflictStyle")
-            .unwrap_or_default();
+        let settings = arks_config::ConfigSet::load(Some(repo.git_dir()));
+        let style = settings.get("merge.conflictStyle").unwrap_or_default();
         let labels = crate::cmd::merge_engine::MergeLabels {
             ours: "HEAD".into(),
             base: "merged common ancestors".into(),
@@ -527,6 +578,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
             diff3: matches!(style.as_str(), "diff3" | "zdiff3"),
             favor: o.favor,
             renames: o.renames,
+            merged_as_stored: strategy == "resolve",
             ..Default::default()
         };
         if strategy == "octopus" {
@@ -579,21 +631,14 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
                 result.merged_lines(p).into_iter().for_each(tell);
             }
         } else {
-            // `-m <msg>` is what `merge --continue` / `commit` later use.
-            let mut msg = match &o.message {
-                Some(m) if m.ends_with('\n') => m.clone(),
-                Some(m) => format!("{m}\n"),
-                None => default_merge_message(&repo, name, &head, &theirs, o)?,
-            };
-            msg.push_str("\n# Conflicts:\n");
-            for c in &result.conflicts {
-                msg.push_str(&format!("#\t{c}\n"));
-            }
+            let is_cut = o.cleanup == Cleanup::Scissors;
+            let list = commit_cleanup::conflicts(&result.conflicts, is_cut);
             if o.squash {
-                write_squash_msg(&repo, &head, &theirs)?;
-                let conflicts_only = msg[msg.find("\n# Conflicts:").unwrap_or(0)..].to_string();
-                std::fs::write(repo.git_dir().join("MERGE_MSG"), conflicts_only)?;
+                squash_message::write(&repo, &head, &[theirs])?;
+                std::fs::write(repo.git_dir().join("MERGE_MSG"), list)?;
             } else {
+                // `commit` and `merge --continue` take the message from there.
+                let msg = first_message(&repo, name, &head, &theirs, o)? + &list;
                 leave_open(&repo, &msg, &[theirs], o.ff == Ff::Never)?;
             }
             // A conflicted path with no common-ancestor stage was added on
@@ -656,21 +701,12 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     };
     drop(lock);
     if o.squash {
-        write_squash_msg(&repo, &head, &theirs)?;
+        squash_message::write(&repo, &head, &[theirs])?;
         hook_points::end_of_squash(&repo);
         eprintln!("Automatic merge went well; stopped before committing as requested");
         return Ok(());
     }
-    let msg = match &o.message {
-        Some(m) => {
-            let mut m = m.clone();
-            if !m.ends_with('\n') && o.cleanup != crate::cmd::trailers::Cleanup::Verbatim {
-                m.push('\n');
-            }
-            m
-        }
-        None => default_merge_message(&repo, name, &head, &theirs, o)?,
-    };
+    let msg = first_message(&repo, name, &head, &theirs, o)?;
     if !o.commit {
         leave_open(&repo, &msg, &[theirs], o.ff == Ff::Never)?;
         eprintln!("Automatic merge went well; stopped before committing as requested");
@@ -728,46 +764,6 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     Ok(())
 }
 
-/// `.git/SQUASH_MSG` after `--squash`: the squashed commits, newest first.
-fn write_squash_msg(
-    repo: &arks_repo::Repository,
-    head: &arks_oid::Oid,
-    theirs: &arks_oid::Oid,
-) -> CliResult<()> {
-    let ours = arks_repo::ancestor_set(repo, *head)?;
-    let mut queue = vec![*theirs];
-    let mut seen = std::collections::HashSet::new();
-    let mut picked = Vec::new();
-    while let Some(c) = queue.pop() {
-        if ours.contains(&c) || !seen.insert(c) {
-            continue;
-        }
-        let commit = crate::cmd::log_format::read_commit(repo, &c)?;
-        queue.extend(commit.parents.iter().copied());
-        picked.push((c, commit));
-    }
-    picked.sort_by_key(|x| std::cmp::Reverse(x.1.committer.timestamp));
-    let mut text = String::from("Squashed commit of the following:\n");
-    for (oid, c) in picked {
-        text.push_str(&format!(
-            "\ncommit {}\nAuthor: {} <{}>\nDate:   {}\n\n",
-            oid.to_hex(),
-            c.author.name,
-            c.author.email,
-            crate::cmd::log_format::default_date(&c.author)
-        ));
-        for l in c.message.lines() {
-            if l.is_empty() {
-                text.push('\n');
-            } else {
-                text.push_str(&format!("    {l}\n"));
-            }
-        }
-    }
-    std::fs::write(repo.git_dir().join("SQUASH_MSG"), text)?;
-    Ok(())
-}
-
 /// Refuse when the index differs from HEAD or a tracked file differs from the index.
 /// Refuse a merge over local changes: any staged change (git-merge: "abort
 /// if there are any changes registered in the index relative to HEAD"), or
@@ -782,7 +778,7 @@ fn refuse_dirty_tracked(
     let records = crate::cmd::file_record::FileRecords::load(repo)?;
     let index = crate::util::read_index(repo)?;
     let work = work_tree(repo)?;
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
     let mut dirty = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for e in index.entries.iter().filter(|e| e.stage() == 0) {
@@ -819,17 +815,18 @@ fn refuse_dirty_tracked(
 }
 
 /// Paths whose blob or file mode differs between the trees of `a` and `b`, except those
-/// that `b` left as they are in `base`: there the merge keeps the file of `a`.
+/// that `b` left as they are in `base`: there the merge keeps the file of `a`. Where both
+/// changed the lines, the merge itself looks for an edit.
 fn touched_paths(
     repo: &mut arks_repo::Repository,
     o: &MergeOpts,
     a: &arks_oid::Oid,
     b: &arks_oid::Oid,
 ) -> CliResult<std::collections::HashSet<String>> {
-    use crate::cmd::switch_tree::moves_submodule;
+    use crate::cmd::{merge_engine, switch_tree::keeps_submodule};
     let base = match o.subtree_shift {
         Some(_) => None,
-        None => crate::cmd::merge_engine::merge_base_tree(repo, a, b)?,
+        None => merge_engine::merge_base_tree(repo, a, b)?,
     };
     let base = match base {
         Some(tree) => crate::cmd::switch_tree::commit_files(repo, &tree)?,
@@ -840,12 +837,15 @@ fn touched_paths(
     let work = work_tree(repo)?;
     let stays = |k: &String| match o.subtree_shift {
         Some(_) => false,
-        None => crate::cmd::merge_engine::stays(&work, k, [&base, &x, &y]),
+        None => {
+            let sides = [&base, &x, &y];
+            merge_engine::stays(&work, k, sides) || merge_engine::is_merged_by_lines(k, sides)
+        }
     };
     Ok(x.keys()
         .chain(y.keys())
         .filter(|k| x.get(*k) != y.get(*k) && !stays(k))
-        .filter(|k| !moves_submodule(base.get(*k), x.get(*k), y.get(*k)))
+        .filter(|k| !keeps_submodule(base.get(*k), x.get(*k)))
         .cloned()
         .collect())
 }

@@ -104,7 +104,7 @@ pub(crate) fn default_ref(repo: &Repository) -> String {
     std::env::var("GIT_NOTES_REF")
         .ok()
         .filter(|s| !s.is_empty())
-        .or_else(|| arks_config::ConfigSet::load(Some(repo.common_dir())).get("core.notesRef"))
+        .or_else(|| arks_config::ConfigSet::load(Some(repo.git_dir())).get("core.notesRef"))
         .map(|r| full_ref(&r))
         .unwrap_or_else(|| "refs/notes/commits".to_string())
 }

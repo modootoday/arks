@@ -9,10 +9,11 @@ use crate::cmd::kinetic::lane::{
     format_lease_held_error, is_lane_lease_required, lease_covers_path,
 };
 use crate::cmd::kinetic::undo_op::undo_steps_in_repo;
+use crate::cmd::kinetic::ws::refuse_existing;
 use crate::cmd::kinetic::ws_submodules::cleanup_workspace_submodule_keeps;
 use crate::cmd::kinetic::{
     build_revset_ctx, colocated, default_actor, flatten_tree_local, load_view_and_dag,
-    resolve_single_rev, restack_mutable_descendants,
+    resolve_single_rev, restack_mutable_descendants, ws_add_rules, ws_directory,
 };
 use crate::cmd::mcp::protocol::{
     query_conflict_list, query_diff, query_lane_list, query_lane_status, query_lease_check,
@@ -708,6 +709,9 @@ fn tool_sandbox_spawn(ctx: &McpContext, args: &Map<String, Value>) -> Result<Val
         validate_identifier("sparse profile name", p)?;
     }
     let (repo, kstore, _) = open_kinetic_for_write(&ctx.repo_path, false, &default_actor())?;
+    let _lock = arks_kinetic::acquire_workspace_lock(repo.common_dir(), name, "sandbox spawn")
+        .map_err(exec_err)?;
+    refuse_existing(&repo, name).map_err(exec_err)?;
     let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore).map_err(exec_err)?;
     let cur_ws = colocated::workspace_id_for_repo(&repo);
     let base_oid = match opt_str(args, "from")? {
@@ -778,22 +782,28 @@ fn tool_sandbox_write(ctx: &McpContext, args: &Map<String, Value>) -> Result<Val
     let (repo, kstore, _) = open_kinetic_for_write(&ctx.repo_path, false, &default_actor())?;
     let mut rec = load_workspace_record(kstore.common_dir(), name)
         .map_err(|_| ToolError::Exec(format!("sandbox `{name}` not found")))?;
-    let _ = repo;
-    if let Some(ref mut mem) = rec.in_memory {
+    let place = match rec.directory() {
+        Some(root) => Some(resolve_confined_path(root, &norm, true)?),
+        None if rec.in_memory.is_some() => None,
+        None => {
+            return Err(ToolError::Exec(format!(
+                "sandbox `{name}` has no storage backing"
+            )));
+        }
+    };
+    ws_add_rules::note_written(&repo, &mut rec, &norm).map_err(exec_err)?;
+    if let Some(mut mem) = rec.in_memory.take() {
+        ws_directory::note(&repo, &rec, &mut mem);
         mem.write_file(&norm, content.as_bytes().to_vec(), TreeMode::File)
             .map_err(exec_err)?;
+        rec.in_memory = Some(mem);
         save_workspace_record(kstore.common_dir(), &rec).map_err(exec_err)?;
-    } else if let Some(ref root) = rec.root_path {
-        let root_path = PathBuf::from(root);
-        let full = resolve_confined_path(&root_path, &norm, true)?;
+    }
+    if let Some(full) = place {
         if let Some(p) = full.parent() {
             fs::create_dir_all(p).map_err(exec_err)?;
         }
         fs::write(&full, content.as_bytes()).map_err(exec_err)?;
-    } else {
-        return Err(ToolError::Exec(format!(
-            "sandbox `{name}` has no storage backing"
-        )));
     }
     Ok(json!({
         "ok": true,
@@ -825,12 +835,14 @@ fn tool_sandbox_promote(ctx: &McpContext, args: &Map<String, Value>) -> Result<V
     let cur_ws = colocated::workspace_id_for_repo(&repo);
     let rec = load_workspace_record(kstore.common_dir(), name)
         .map_err(|_| ToolError::Exec(format!("sandbox `{name}` not found")))?;
+    ws_directory::refuse_promote(&repo, &rec, false).map_err(exec_err)?;
     let base_commit_oid = Oid::from_hex(&rec.current_commit_oid).map_err(exec_err)?;
     let base_c = Commit::decode(&repo.get_object(&base_commit_oid).map_err(exec_err)?.payload)
         .map_err(exec_err)?;
-    let preview_tree = if let Some(ref mem) = rec.in_memory
-        && !mem.overlay.is_empty()
-    {
+    // The overlay of a workspace with a directory is a record; its files are in the directory.
+    let overlay = rec.in_memory.as_ref();
+    let overlay = overlay.filter(|mem| rec.directory().is_none() && !mem.overlay.is_empty());
+    let preview_tree = if let Some(mem) = overlay {
         let (fmt, oid_kind) = (repo.object_format(), repo.oid_kind());
         apply_overlay_to_tree(&mut repo, fmt, oid_kind, base_c.tree, &mem.overlay)
             .map_err(exec_err)?
@@ -851,9 +863,7 @@ fn tool_sandbox_promote(ctx: &McpContext, args: &Map<String, Value>) -> Result<V
     enforce_mcp_lease(&repo, &actor, &promote_paths, Some(&base_change_uid))?;
 
     let mut commit_oid = base_commit_oid;
-    if let Some(ref mem) = rec.in_memory
-        && !mem.overlay.is_empty()
-    {
+    if let Some(mem) = overlay {
         let sig = mcp_signature(&repo, Some(&actor));
         let emit_trailer = colocated::should_emit_change_id_trailer(&repo);
         let uid =

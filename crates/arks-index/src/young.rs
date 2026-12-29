@@ -55,7 +55,7 @@ impl Index {
         .map(|_| ())
     }
 
-    fn without_hidden_edits(
+    pub(crate) fn without_hidden_edits(
         &self,
         path: &Path,
         hash_kind: OidKind,

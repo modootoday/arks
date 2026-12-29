@@ -28,7 +28,7 @@ pub(crate) fn copied_and_kept(
     for_bitmap: bool,
     keep_packs: &[String],
 ) -> HashSet<PathBuf> {
-    let config = || arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let config = || arks_config::ConfigSet::load(Some(repo.git_dir()));
     let asked = asked.or_else(|| config().get_bool("repack.packKeptObjects"));
     if !asked.unwrap_or(for_bitmap) {
         return HashSet::new();

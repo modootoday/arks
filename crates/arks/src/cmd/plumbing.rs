@@ -7,15 +7,11 @@
 
 use crate::cmd::shared::{commit_signature, resolve_rev};
 use crate::error::{CliError, CliResult};
-use crate::util::{
-    FORMAT, open_repo, read_index, read_index_raw, refuse_unknown_flags, rel_path_from_worktree,
-    work_tree,
-};
+use crate::util::{open_repo, read_index, read_index_raw, rel_path_from_worktree, work_tree};
 use crate::write_tree::{write_tree_from_index, write_tree_of_known_files};
 use arks_index::IndexEntry;
 use arks_object::{Commit, ObjectKind, RawObject, Tree};
 use arks_oid::Oid;
-use arks_pack::{DecodedPack, PackIndex, PackIndexEntry};
 use arks_refs::RefTarget;
 use arks_store::ObjectStore;
 use std::collections::HashSet;
@@ -529,74 +525,6 @@ pub fn cmd_checkout_index(args: &[String]) -> CliResult<()> {
     crate::cmd::index_plumbing::checkout_index(args)
 }
 
-pub fn cmd_index_pack(args: &[String]) -> CliResult<()> {
-    // M16 Sy-3: build idx for an existing pack (git-index-pack).
-    if let Err(e) = refuse_unknown_flags(args, &[]) {
-        return Err(CliError::Exit(129, e.to_string()));
-    }
-    let pack_path = args
-        .first()
-        .ok_or_else(|| CliError::Exit(129, "usage: git index-pack <packfile>".into()))?;
-    // PACK-008 (M20 Cx-4): colliding pack .tmp / index-pack lock refuse.
-    // Cite: https://git-scm.com/docs/git-index-pack
-    let pack = Path::new(pack_path);
-    let lock_sib = {
-        let mut s = pack.as_os_str().to_os_string();
-        s.push(".lock");
-        Path::new(&s).to_path_buf()
-    };
-    if lock_sib.is_file() {
-        return Err(CliError::Msg(format!(
-            "Unable to create '{}' (PACK-008 — concurrent index-pack / colliding pack lock refuse; lease ≠ skip)",
-            lock_sib.display()
-        )));
-    }
-    let format = if let Ok(repo) = open_repo() {
-        let pack_dir = repo.common_dir().join("objects/pack");
-        if pack_dir.is_dir()
-            && let Ok(rd) = fs::read_dir(&pack_dir)
-        {
-            let colliding = rd.flatten().any(|e| {
-                let n = e.file_name().to_string_lossy().to_string();
-                n.ends_with(".lock")
-                    && (n.contains("tmp_pack") || n.ends_with(".pack.lock") || n.contains(".tmp"))
-            });
-            if colliding {
-                return Err(CliError::Msg(
-                        "PACK-008 — colliding objects/pack/*.tmp / index-pack lock present; refuse concurrent index-pack".into(),
-                    ));
-            }
-        }
-        repo.object_format()
-    } else {
-        FORMAT
-    };
-    let bytes = fs::read(pack_path)
-        .map_err(|e| CliError::fatal(format!("cannot open packfile '{pack_path}': {e}")))?;
-    let decoded = DecodedPack::decode(&bytes, format)?;
-    let entries: Vec<PackIndexEntry> = decoded
-        .objects
-        .iter()
-        .map(|r| PackIndexEntry {
-            oid: r.oid,
-            crc32: r.crc32,
-            offset: r.offset,
-        })
-        .collect();
-    let index = PackIndex::from_entries(format, entries, decoded.checksum.clone())?;
-    let idx_bytes = index.encode()?;
-    let idx_path = if pack_path.ends_with(".pack") {
-        format!("{}idx", &pack_path[..pack_path.len() - 4])
-    } else {
-        format!("{pack_path}.idx")
-    };
-    let common_dir = open_repo().ok().map(|repo| repo.common_dir().to_path_buf());
-    let flush = crate::cmd::plumbing_ext::flush_setting(common_dir.as_deref()).metadata;
-    arks_store::pack_files::place_whole(Path::new(&idx_path), "idx", &idx_bytes, flush)?;
-    println!("{idx_path}");
-    Ok(())
-}
-
 /// `s` as `core.quotePath` has it: `quote_high` is its value.
 pub(crate) fn quote_as_set(s: &str, quote_high: bool) -> String {
     if quote_high {
@@ -685,7 +613,7 @@ pub fn cmd_check_ignore(args: &[String]) -> CliResult<()> {
     }
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
-    let quote_high = arks_config::ConfigSet::load(Some(repo.common_dir()))
+    let quote_high = arks_config::ConfigSet::load(Some(repo.git_dir()))
         .get_bool("core.quotePath")
         .unwrap_or(true);
     let tracked: HashSet<String> = if no_index {

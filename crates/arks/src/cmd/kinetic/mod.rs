@@ -32,7 +32,9 @@ pub mod ui;
 pub mod undo_op;
 pub mod user_staging;
 pub mod ws;
+pub(crate) mod ws_add_rules;
 mod ws_changes;
+pub(crate) mod ws_directory;
 pub(crate) mod ws_submodules;
 
 use crate::cmd::shared::committer_signature;
@@ -199,7 +201,7 @@ pub fn default_actor() -> String {
 }
 
 pub fn default_author_signature(repo: &Repository) -> Signature {
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     if let Ok(mut sig) = crate::cmd::shared::commit_signature() {
         sig.name = sanitize_identity_field(&sig.name, "developer");
         sig.email = sanitize_identity_field(&sig.email, "arks@local");
@@ -224,7 +226,7 @@ pub fn default_author_signature(repo: &Repository) -> Signature {
 }
 
 pub fn default_signature(repo: &Repository) -> Signature {
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     if let Ok(mut sig) = committer_signature() {
         sig.name = sanitize_identity_field(&sig.name, "developer");
         sig.email = sanitize_identity_field(&sig.email, "arks@local");
@@ -250,7 +252,7 @@ pub fn default_signature(repo: &Repository) -> Signature {
 
 pub fn load_snapshot_policy(repo: &Repository) -> SnapshotPolicy {
     let mut policy = SnapshotPolicy::default();
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     if let Some(raw) = cfg.get("arks.snapshot.max-file-bytes")
         && let Ok(v) = raw.trim().parse::<u64>()
     {
@@ -655,7 +657,7 @@ pub fn build_revset_ctx<'a>(
 ) -> RevsetContext<'a> {
     let mut ctx = RevsetContext::new(repo, kstore, dag, view);
     ctx.workspace_id = colocated::workspace_id_for_repo(repo);
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     ctx.me_author = cfg
         .get("user.email")
         .or_else(|| cfg.get("user.name"))

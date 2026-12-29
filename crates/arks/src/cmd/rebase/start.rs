@@ -126,3 +126,14 @@ pub(super) fn tell_skipped(repo: &Repository, skipped: &[Oid]) {
         );
     }
 }
+
+/// What is up to date. git names a detached HEAD plainly: "HEAD is up to date."
+pub(super) fn what_is_current(head_name: &str) -> String {
+    match head_name.strip_prefix("refs/") {
+        Some(name) => format!(
+            "Current branch {}",
+            name.strip_prefix("heads/").unwrap_or(head_name)
+        ),
+        None => "HEAD".into(),
+    }
+}

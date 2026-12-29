@@ -84,7 +84,7 @@ pub(super) fn write_patch<W: Write>(
         }
         out.raw(b"\n")?;
         if let Some(wd) = &o.word_diff {
-            super::emit::word_hunk(
+            super::word_diff::word_hunk(
                 out,
                 o,
                 wd,

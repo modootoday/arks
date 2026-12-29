@@ -2,7 +2,7 @@
 
 use super::state::line_commit;
 use crate::cmd::in_the_way::InTheWay;
-use crate::cmd::marked::Refusal;
+use crate::cmd::marked::{Refusal, left_outside};
 use crate::cmd::merge_engine::{edited, untracked_in_the_way};
 use crate::cmd::merge_reset::make_room;
 use crate::cmd::replay_room::Room;
@@ -35,7 +35,10 @@ fn refuse_or_make_room(repo: &Repository, work: &Path, target: &Oid, fatal: &str
     let tracked: HashSet<&str> = index.entries.iter().map(|e| e.path.as_str()).collect();
     let submodule = 0o160000;
     let is_dir = |path: &str| fs::symlink_metadata(work.join(path)).is_ok_and(|m| m.is_dir());
+    // The reset leaves alone what stands there.
+    let outside = left_outside(repo, work, &index.entries, &files)?;
     let mut paths: Vec<&str> = files.keys().map(String::as_str).collect();
+    paths.retain(|path| !outside.contains_key(*path));
     paths.sort_unstable();
     let new = paths.iter().filter(|p| !tracked.contains(*p)).copied();
     let files_there = untracked_in_the_way(repo, work, new)?;
@@ -80,6 +83,11 @@ pub(super) fn local_changes(repo: &Repository) -> CliResult<(bool, bool)> {
         let work = work_tree(repo)?;
         for (path, code) in &d.unstaged {
             let entry = index.entries.iter().find(|e| &e.path == path);
+            // What is in the place of a submodule is no change here (measured, git 2.43.0 and
+            // 2.56.1).
+            if entry.is_some_and(|e| e.mode == 0o160_000) {
+                continue;
+            }
             // `status` compares without the clean filter.
             if *code != 'M' || entry.is_none_or(|e| edited(repo, &work, e).unwrap_or(true)) {
                 unstaged = true;

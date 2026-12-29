@@ -31,7 +31,7 @@ pub fn run(model: &mut GitkModel, opts: &GitkOpts) -> CliResult<()> {
     std::io::stdout().flush()?;
 
     if !opts.no_browser {
-        let cfg = ConfigSet::load(Some(model.repo.common_dir()));
+        let cfg = ConfigSet::load(Some(model.repo.git_dir()));
         let _ = crate::cmd::bridge::web_browse::browse(&cfg, None, None, &[url]);
     }
 

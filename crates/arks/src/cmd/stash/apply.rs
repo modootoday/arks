@@ -138,7 +138,7 @@ fn restore_untracked(repo: &Repository, wc: &Commit) -> Result<(), Stop> {
         return Ok(());
     };
     let work = work_tree(repo)?;
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
     let files = commit_entry_map(repo, untracked)?;
     let mut paths: Vec<&String> = files.keys().collect();
     paths.sort();

@@ -309,7 +309,7 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
     let mut chosen = Chosen::none();
     let is_named = |a: &String| a.starts_with("--pretty") || a.starts_with("--format");
     if head.iter().any(|a| is_named(a) || a == "--oneline") {
-        let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        let config = arks_config::ConfigSet::load(Some(repo.git_dir()));
         chosen.take(&mut head, &config)?;
     }
     let default_abbrev = crate::cmd::shared::default_abbrev_len(&repo);
@@ -675,7 +675,7 @@ fn bitmaps_enabled(repo: &Repository, cli_override: Option<bool>) -> bool {
     if let Some(v) = cli_override {
         return v;
     }
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let parse_bool = |s: &str| match s.trim().to_ascii_lowercase().as_str() {
         "false" | "no" | "off" | "0" => Some(false),
         "true" | "yes" | "on" | "1" => Some(true),

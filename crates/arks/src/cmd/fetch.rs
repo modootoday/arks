@@ -548,7 +548,7 @@ fn fetch_network(
         tags,
         tag_specs,
         force: o.force,
-        pack_flush: crate::cmd::plumbing_ext::flush_setting(Some(repo.common_dir())),
+        pack_flush: crate::cmd::plumbing_ext::flush_setting(Some(repo.git_dir())),
         move_ref: Some(mover(&repo, o.action.clone())?),
         ..Default::default()
     };

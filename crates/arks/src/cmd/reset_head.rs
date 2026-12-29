@@ -19,6 +19,16 @@ pub(super) fn on_unborn_branch(repo: &Repository) -> CliResult<bool> {
     Ok(matches!(found, Err(arks_refs::RefsError::NotFound(_))))
 }
 
+/// `HEAD` names a branch whose file is there but names no object. git takes such a branch for one
+/// without a commit in some commands, and refuses in others.
+pub(super) fn on_damaged_branch(repo: &Repository) -> bool {
+    let Ok(RefTarget::Symbolic(name)) = repo.head_target() else {
+        return false;
+    };
+    let found = repo.refs().resolve(&name);
+    !matches!(found, Ok(_) | Err(arks_refs::RefsError::NotFound(_)))
+}
+
 /// The commit that `rev` names, and with paths also a tree. What is neither is refused before
 /// anything is written: the branch would name it.
 pub(super) fn target(repo: &Repository, rev: &str, with_paths: bool) -> CliResult<Oid> {
@@ -97,4 +107,29 @@ pub(super) fn move_head(
         None => crate::reflog::append_reflog(repo, "HEAD", old, target, &why),
     };
     Ok(())
+}
+
+pub(super) fn mode_of_reset(p: &crate::cmd::opt_parse::Parsed) -> &'static str {
+    named_mode(p).unwrap_or("mixed")
+}
+
+/// The last mode that the command line names.
+pub(super) fn named_mode(p: &crate::cmd::opt_parse::Parsed) -> Option<&'static str> {
+    use crate::cmd::opt_parse::Item;
+    let modes = p.items.iter().rev().filter_map(|item| match item {
+        Item::Opt {
+            key, neg: false, ..
+        } => Some(*key),
+        _ => None,
+    });
+    let mut modes = modes.filter(|k| matches!(*k, "soft" | "mixed" | "hard" | "merge" | "keep"));
+    modes.next()
+}
+
+/// `None` when the words of the command line are no `reset`.
+pub(crate) fn reset_mode(args: &[String]) -> Option<&'static str> {
+    use crate::cmd::opt_parse::{Mode, parse};
+    let defs = crate::cmd::porcelain_opts::RESET;
+    let p = parse("reset", args, defs, Mode::default()).ok()?;
+    Some(mode_of_reset(&p))
 }

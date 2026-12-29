@@ -133,6 +133,7 @@ fn untracked(work: &Path, index: &[IndexEntry], all: bool) -> CliResult<Vec<Entr
         only_ignored: false,
         directories: true,
         nested_repositories: false,
+        ignore_case: false,
         paths: None,
     };
     selection.entries(index)
@@ -491,6 +492,7 @@ mod tests {
             only_ignored: false,
             directories: true,
             nested_repositories: true,
+            ignore_case: false,
             paths: None,
         }
         .entries(&[])

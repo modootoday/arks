@@ -392,7 +392,7 @@ pub(crate) fn write(
     arks_pack::trailer(&mut out, format);
     let checksum = out[out.len() - format.digest_len()..].to_vec();
     let pack_dir = dir.join("pack");
-    let flush = flush_setting(Some(repo.common_dir())).metadata;
+    let flush = flush_setting(Some(repo.git_dir())).metadata;
     // The bitmap first: its name says to which index it belongs.
     let mut own_bitmap = String::new();
     if bitmap {
@@ -565,7 +565,7 @@ fn repack(repo: &Repository, dir: &Path, batch: u64) -> CliResult<()> {
         .collect();
     let index = PackIndex::from_entries(format, streamed.entries, streamed.checksum)?;
     let stem = pack_dir.join(format!("pack-{hex}"));
-    let flush = flush_setting(Some(repo.common_dir()));
+    let flush = flush_setting(Some(repo.git_dir()));
     place_pack(
         &stem,
         PackContent::Written(tmp),

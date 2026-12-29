@@ -10,7 +10,7 @@ use crate::cmd::kinetic::{current_at_op, flatten_tree_local};
 use crate::cmd::shared::file_times;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
-use arks_config::{ConfigFile, ConfigScope, ConfigSet};
+use arks_config::{ConfigFile, ConfigSet};
 use arks_index::{CE_EXTENDED, Index, IndexEntry, sort_entries};
 use arks_kinetic::{ConflictManifest, RefState, RepoView, SparseProfile};
 use arks_object::{Commit, ObjectKind, TreeMode};
@@ -123,12 +123,7 @@ pub fn sync_index_to_tree_oid_at_with_trust(
     let oid_kind = repo.oid_kind();
     let flat = flatten_tree_local(repo, oid_kind, *tree_oid)?;
 
-    let (_lock, existing_index) = if index_path == repo.index_path() {
-        let (lock, index) = arks_kinetic::lock_and_read_index(index_path, oid_kind)?;
-        (Some(lock), index)
-    } else {
-        (None, Index::read_path(index_path, oid_kind).ok())
-    };
+    let (_lock, existing_index) = arks_kinetic::lock_and_read_index(index_path, oid_kind)?;
     let index_mtime_sec = fs::metadata(index_path)
         .ok()
         .map(|m| file_times(&m).2)
@@ -651,14 +646,7 @@ pub fn current_wc_oid_for_repo(repo: &Repository, view: &RepoView) -> Option<Oid
 }
 
 fn load_repo_config(repo: &Repository) -> ConfigSet {
-    let mut cfg = ConfigSet::load(Some(repo.common_dir()));
-    if repo.git_dir() != repo.common_dir() {
-        let wt_cfg = repo.git_dir().join("config.worktree");
-        if wt_cfg.is_file() {
-            let _ = cfg.add_file(&wt_cfg, ConfigScope::Local);
-        }
-    }
-    cfg
+    ConfigSet::load(Some(repo.git_dir()))
 }
 
 /// Return the configured `arks.history.trailer` mode (`auto`, `always`, `never`, with `off`/`false`/`no` as synonyms of `never`; default `"auto"`).
@@ -892,7 +880,7 @@ pub fn ensure_kinetic_repo_config(repo: &Repository) {
 /// Inspect repository remotes for mirror or wildcard push configurations that can
 /// publish internal `refs/arks/*` refs when using stock `git push`.
 pub fn collect_mirror_or_wildcard_push_warnings(repo: &Repository) -> Vec<String> {
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let mut remotes: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for entry in cfg.entries() {
         if let Some(rest) = entry.key.strip_prefix("remote.")
@@ -1520,7 +1508,7 @@ fn main_worktree_base(repo: &Repository) -> Option<PathBuf> {
 /// Precedence: Git config `workspace.root` / `arks.workspace.root`, then `.arks/policy.toml`
 /// `[workspace].root`, else sibling `<parent>/.arks-workspaces/<repo>/wt-<id>`.
 pub fn resolve_default_workspace_dir(repo: &Repository, ws_id: &str) -> CliResult<PathBuf> {
-    let cfg = ConfigSet::load(Some(repo.common_dir()));
+    let cfg = ConfigSet::load(Some(repo.git_dir()));
     let cfg_root = cfg
         .get("workspace.root")
         .or_else(|| cfg.get("arks.workspace.root"))
@@ -1654,6 +1642,20 @@ pub fn linked_worktree_admin_dir(repo: &Repository, ws_id: &str) -> PathBuf {
     repo.common_dir()
         .join("worktrees")
         .join(format!("arks-{ws_id}"))
+}
+
+/// Hold the index of a workspace that has a linked work tree. Taken before the commit is made: a
+/// lock that stays ends the command there.
+pub fn hold_workspace_index(
+    repo: &Repository,
+    ws_id: &str,
+) -> CliResult<Option<arks_index::IndexLockGuard>> {
+    let admin = linked_worktree_admin_dir(repo, ws_id);
+    if !admin.is_dir() {
+        return Ok(None);
+    }
+    let (lock, _) = arks_kinetic::lock_and_read_index(&admin.join("index"), repo.oid_kind())?;
+    Ok(Some(lock))
 }
 
 /// Inspect `$GIT_COMMON_DIR/worktrees/arks-<ws_id>` and return live linked-worktree

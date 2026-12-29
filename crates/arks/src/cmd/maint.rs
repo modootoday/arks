@@ -881,7 +881,7 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
         let new_base = pack_dir.join(format!("pack-{hex}"));
         let index = PackIndex::from_entries(format, written.entries, written.checksum)?;
         let idx_bytes = index.encode()?;
-        let write_rev_cfg = arks_config::ConfigSet::load(Some(repo.common_dir()))
+        let write_rev_cfg = arks_config::ConfigSet::load(Some(repo.git_dir()))
             .get("pack.writeReverseIndex")
             .is_some_and(|v| {
                 matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1")
@@ -889,7 +889,7 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
         let rev = ((o.write_bitmap && !o.write_midx) || write_rev_cfg)
             .then(|| arks_pack::encode_rev(&index));
         let others: Vec<(&str, &[u8])> = rev.iter().map(|r| ("rev", &r[..])).collect();
-        let flush = flush_setting(Some(repo.common_dir()));
+        let flush = flush_setting(Some(repo.git_dir()));
         let pack = PackContent::Written(written.temp_pack);
         place_pack(&new_base, pack, &others, &idx_bytes, flush)?;
         old_packs::refuse_incomplete(&repo, &new_base, index.entries.len())?;

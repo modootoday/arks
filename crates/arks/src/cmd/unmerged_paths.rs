@@ -46,7 +46,7 @@ impl Unmerged {
         }
         let style = match p.value("conflict") {
             Some(style) => style,
-            None if p.on("merge") => ConfigSet::load(Some(open_repo()?.common_dir()))
+            None if p.on("merge") => ConfigSet::load(Some(open_repo()?.git_dir()))
                 .get("merge.conflictStyle")
                 .unwrap_or_default()
                 .to_ascii_lowercase(),
@@ -75,6 +75,14 @@ impl Unmerged {
     }
 }
 
+/// Whether `restore` writes to the index and to the work tree: the last of each option and its
+/// `--no-` form counts, and the work tree is the target when none of them is given.
+pub(crate) fn targets_of_restore(p: &Parsed) -> (bool, bool) {
+    let staged = p.flag("staged");
+    let worktree = p.flag("worktree").unwrap_or(staged.is_none());
+    (staged == Some(true), worktree)
+}
+
 /// Refuse options that exclude each other, before anything is written.
 pub(crate) fn check_options(p: &Parsed, from_tree: bool) -> CliResult<()> {
     let side = p.on("ours") || p.on("theirs");
@@ -86,6 +94,8 @@ pub(crate) fn check_options(p: &Parsed, from_tree: bool) -> CliResult<()> {
         "'--ours' or '--theirs' cannot be used with --staged"
     } else if merge && p.on("staged") {
         "'--merge' or '--conflict' cannot be used with --staged"
+    } else if targets_of_restore(p) == (false, false) {
+        "neither '--staged' or '--worktree' is specified"
     } else if from_tree && (side || merge) {
         "'--merge', '--ours', or '--theirs' cannot be used when checking out of a tree"
     } else if several {
@@ -200,7 +210,7 @@ impl UnmergedPaths {
             renames: Default::default(),
             ..Default::default()
         };
-        let eol = crate::cmd::attr::EolConfig::load(repo.common_dir());
+        let eol = crate::cmd::attr::EolConfig::load(repo.git_dir());
         for path in paths {
             let version = |stage: u16| -> CliResult<Option<Vec<u8>>> {
                 let of_stage = self.0[path].iter().find(|(s, ..)| *s == stage);
@@ -222,7 +232,7 @@ impl UnmergedPaths {
             if let Some(parent) = file.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let bytes = eol.normalize_checkout(&work, repo.common_dir(), path, &merged.bytes);
+            let bytes = eol.normalize_checkout(&work, repo.git_dir(), path, &merged.bytes);
             std::fs::write(&file, bytes.as_ref())?;
         }
         Ok(())

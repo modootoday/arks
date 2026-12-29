@@ -376,7 +376,7 @@ fn remote_tip(sp: &Super, sub: &Repository, m: &Module) -> CliResult<Oid> {
     } else {
         branch
     };
-    let scfg = arks_config::ConfigSet::load(Some(sub.common_dir()));
+    let scfg = arks_config::ConfigSet::load(Some(sub.git_dir()));
     let remote = match sub.head_target() {
         Ok(RefTarget::Symbolic(r)) => r
             .strip_prefix("refs/heads/")

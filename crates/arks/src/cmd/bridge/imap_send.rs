@@ -91,7 +91,7 @@ pub fn cmd_imap_send(args: &[String]) -> CliResult<()> {
     let verbose = p.count("verbose") > 0;
     let quiet = p.on("quiet");
     let repo = crate::util::open_repo().ok();
-    let cfg = ConfigSet::load(repo.as_ref().map(|r| r.common_dir()));
+    let cfg = ConfigSet::load(repo.as_ref().map(|r| r.git_dir()));
     let mut srv = server(&cfg)?;
     if srv.folder.is_empty() {
         return Err(CliError::Exit(1, "error: no IMAP folder specified".into()));

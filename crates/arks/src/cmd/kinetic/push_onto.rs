@@ -22,7 +22,7 @@ pub(crate) fn resolve_remote_url(
     repo: &Repository,
     remote_arg: Option<&str>,
 ) -> CliResult<(Option<String>, String)> {
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let chosen = remote_arg
         .map(str::trim)
         .filter(|s| !s.is_empty())

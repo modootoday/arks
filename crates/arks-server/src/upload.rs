@@ -19,7 +19,7 @@ type RefsAndHead = (Vec<(String, Oid)>, Option<String>);
 /// True when `uploadpack.allowFilter` is enabled in repository or global Git config.
 /// Primary: <https://git-scm.com/docs/git-config#Documentation/git-config.txt-uploadpackallowFilter>.
 pub(crate) fn uploadpack_allow_filter(repo: &Repository) -> bool {
-    ConfigSet::load(Some(repo.common_dir()))
+    ConfigSet::load(Some(repo.git_dir()))
         .get_bool("uploadpack.allowFilter")
         .unwrap_or(false)
 }

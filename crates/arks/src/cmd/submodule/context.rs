@@ -50,7 +50,7 @@ impl Super {
     }
 
     pub(super) fn config(&self) -> arks_config::ConfigSet {
-        arks_config::ConfigSet::load(Some(self.repo.common_dir()))
+        arks_config::ConfigSet::load(Some(self.repo.git_dir()))
     }
 
     pub(super) fn gitmodules_path(&self) -> PathBuf {

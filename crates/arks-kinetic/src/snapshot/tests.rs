@@ -1087,11 +1087,7 @@ fn snapshot_nested_gitignore_negation_ignored_parent_and_core_excludes_file() {
     assert!(flat.contains_key("other/important.tmp"));
     assert!(!flat.contains_key("other/sub.log"));
 
-    // Unit-check `core.excludesFile` config parser and safe path resolution directly.
-    let parsed = parse_core_excludes_file_from_text(
-        "[core \"sub\"]\n\texcludesFile = /wrong\n[core]\n\texcludesFile = /first\n\texcludesfile = \"~/my ignore\" ; comment\n",
-    );
-    assert_eq!(parsed.as_deref(), Some("~/my ignore"));
+    // Safe path resolution of `core.excludesFile` directly.
     let wt = Path::new("/repo");
     assert_eq!(
         resolve_excludes_file_value(

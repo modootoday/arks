@@ -77,7 +77,7 @@ fn options(p: &Parsed) -> CliResult<Opts> {
     let cfg = arks_config::ConfigSet::load(
         open_repo()
             .ok()
-            .map(|r| r.common_dir().to_path_buf())
+            .map(|r| r.git_dir().to_path_buf())
             .as_deref(),
     );
     let mut o = Opts {

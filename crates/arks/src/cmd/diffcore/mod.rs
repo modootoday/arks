@@ -7,6 +7,7 @@
 //! <https://git-scm.com/docs/diff-format>, <https://git-scm.com/docs/gitdiffcore>.
 
 pub mod combined;
+mod drivers;
 pub mod emit;
 pub mod emit_rd;
 pub mod exit_status;
@@ -17,9 +18,11 @@ pub mod rename;
 mod shortest;
 pub mod similarity;
 pub mod sources;
+mod word_diff;
 pub mod xdiff;
 
 use crate::cmd::bre::Bre;
+use crate::cmd::file_kind::FileKinds;
 use crate::error::{CliError, CliResult};
 use arks_object::{RawObject, Tree, TreeMode};
 use arks_oid::Oid;
@@ -229,116 +232,10 @@ pub struct Content<'r> {
     abbrevs: RefCell<HashMap<(Oid, usize), String>>,
     work_ctx: RefCell<Option<Option<(PathBuf, crate::cmd::attr::EolConfig)>>>,
     index_oids: RefCell<Option<HashMap<String, Oid>>>,
-    diff_drivers: RefCell<HashMap<String, DiffDriver>>,
-}
-
-/// What the `diff` attribute of gitattributes(5) says about a path.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DiffDriver {
-    /// Unspecified: binary content is detected from the bytes.
-    Default,
-    /// `-diff` (also the `binary` macro) or a driver with
-    /// `diff.<name>.binary`: never shown as text.
-    Binary,
-    /// `diff`: always shown as text.
-    Text,
-    /// `diff=<name>` with `diff.<name>.textconv`: the command line.
-    Textconv(String),
-}
-
-/// The content of the work-tree file at `file`. A file that is gone since has none. One that
-/// cannot be read ends the command: an empty side would be a patch that deletes its lines.
-fn read_side(file: &Path, name: &str) -> CliResult<Vec<u8>> {
-    std::fs::read(file).or_else(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound || file.is_dir() {
-            return Ok(Vec::new());
-        }
-        eprintln!(
-            "error: open(\"{name}\"): {}",
-            crate::cmd::mail::plain_io(&e)
-        );
-        Err(CliError::fatal(format!("cannot hash {name}")))
-    })
+    kinds: FileKinds,
 }
 
 impl<'r> Content<'r> {
-    /// The diff driver gitattributes selects for `path` (cached).
-    pub(crate) fn diff_driver(&self, path: &str) -> DiffDriver {
-        if let Some(d) = self.diff_drivers.borrow().get(path) {
-            return d.clone();
-        }
-        use crate::cmd::attr::AttrValue;
-        // Without a work tree there are `info/attributes` and `core.attributesFile`.
-        let (work, common) = (self.repo.work_tree(), self.repo.common_dir());
-        let in_work = |name: &str| std::fs::read_to_string(work?.join(name)).ok();
-        let top = work.unwrap_or(common);
-        let attrs =
-            crate::cmd::attr::Attributes::load_with(top, common, path, &in_work).for_path(path);
-        let driver = match attrs.get("diff") {
-            Some(AttrValue::Unset) => DiffDriver::Binary,
-            Some(AttrValue::Set) => DiffDriver::Text,
-            Some(AttrValue::Value(name)) => {
-                let cfg = arks_config::ConfigSet::load(Some(common));
-                match cfg
-                    .get(&format!("diff.{name}.textconv"))
-                    .filter(|c| !c.trim().is_empty())
-                {
-                    Some(cmd) => DiffDriver::Textconv(cmd),
-                    None if cfg.get_bool(&format!("diff.{name}.binary")) == Some(true) => {
-                        DiffDriver::Binary
-                    }
-                    None => DiffDriver::Default,
-                }
-            }
-            _ => DiffDriver::Default,
-        };
-        self.diff_drivers
-            .borrow_mut()
-            .insert(path.to_string(), driver.clone());
-        driver
-    }
-
-    /// Whether `path` is shown as binary: its attributes decide, else the content.
-    pub(crate) fn is_binary(&self, path: &str, contents: &[&[u8]]) -> bool {
-        match self.diff_driver(path) {
-            DiffDriver::Binary => true,
-            DiffDriver::Text => false,
-            _ => contents.iter().any(|content| xdiff::is_binary(content)),
-        }
-    }
-
-    /// `bytes` run through a textconv command: the content is written to a
-    /// temporary file whose name is appended to the command line, and the
-    /// command's standard output is the text to diff.
-    pub(crate) fn textconv(&self, command: &str, bytes: &[u8]) -> CliResult<Vec<u8>> {
-        let dir = self.repo.git_dir();
-        let pid = std::process::id();
-        let mut n = 0u32;
-        let tmp = loop {
-            let t = dir.join(format!("arks-textconv-{pid}-{n}"));
-            if std::fs::symlink_metadata(&t).is_err() {
-                break t;
-            }
-            n += 1;
-        };
-        std::fs::write(&tmp, bytes)?;
-        let out = crate::cmd::hooks::shell_command()
-            .arg("-c")
-            .arg(format!("{command} \"$@\""))
-            .arg(command)
-            .arg(crate::cmd::hooks::shell_path_arg(&tmp))
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::inherit())
-            .output();
-        let _ = std::fs::remove_file(&tmp);
-        match out {
-            Ok(o) if o.status.success() => Ok(o.stdout),
-            _ => Err(CliError::fatal(format!(
-                "unable to read files to diff: textconv '{command}' failed"
-            ))),
-        }
-    }
-
     pub fn new(repo: &'r Repository) -> Self {
         Self {
             repo,
@@ -347,7 +244,7 @@ impl<'r> Content<'r> {
             abbrevs: RefCell::new(HashMap::new()),
             work_ctx: RefCell::new(None),
             index_oids: RefCell::new(None),
-            diff_drivers: RefCell::new(HashMap::new()),
+            kinds: FileKinds::new(Some(repo)),
         }
     }
 
@@ -356,12 +253,9 @@ impl<'r> Content<'r> {
         if let Some(cached) = slot.as_ref() {
             return cached.clone();
         }
-        let computed = crate::util::work_tree(self.repo).ok().map(|work| {
-            (
-                work,
-                crate::cmd::attr::EolConfig::load(self.repo.common_dir()),
-            )
-        });
+        let computed = crate::util::work_tree(self.repo)
+            .ok()
+            .map(|work| (work, crate::cmd::attr::EolConfig::load(self.repo.git_dir())));
         *slot = Some(computed.clone());
         computed
     }
@@ -387,12 +281,12 @@ impl<'r> Content<'r> {
             if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
                 return Ok(crate::cmd::shared::read_link_git_bytes(p).unwrap_or_default());
             }
-            return read_side(p, fallback_path);
+            return sources::read_side(p, fallback_path);
         }
         if mode == MODE_GITLINK {
             return Ok(Vec::new());
         }
-        let raw = read_side(p, fallback_path)?;
+        let raw = sources::read_side(p, fallback_path)?;
         // Nothing to convert: no CRLF and no expanded `ident` keyword.
         if !raw.windows(2).any(|w| w == b"\r\n") && !raw.windows(4).any(|w| w == b"$Id:") {
             return Ok(raw);
@@ -942,7 +836,7 @@ pub fn pickaxe_hit(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<bool
         })
     };
     let (a, b) = (blob(&p.old)?, blob(&p.new)?);
-    if !o.text && matches!(px, Pickaxe::Grep(_)) && c.is_binary(p.path(), &[&a, &b]) {
+    if !o.text && matches!(px, Pickaxe::Grep(_)) && c.pair_is_binary(p, &a, &b) {
         return Ok(false);
     }
     match px {

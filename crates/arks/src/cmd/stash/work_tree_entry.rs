@@ -86,7 +86,9 @@ pub(super) fn work_tree_entry(
         // must be checked even when the content is not read.
         ent.mode = file_mode(&meta);
     }
-    let changed = staged_change || ent.oid != e.oid || ent.mode != e.mode;
+    // Other line ends can be the same content: git makes an entry for them too.
+    let other_size = FileRecords::has_other_size(e, &meta);
+    let changed = staged_change || other_size || ent.oid != e.oid || ent.mode != e.mode;
     found(Some(ent), changed, file_for_submodule && !staged_change)
 }
 

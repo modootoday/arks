@@ -375,6 +375,19 @@ pub struct WorkspaceRecord {
     pub in_memory: Option<InMemoryWorkspace>,
 }
 
+impl WorkspaceRecord {
+    /// The directory that holds the files of the workspace. `None`: they are in the overlay
+    /// alone, also where a mount point is named.
+    pub fn directory(&self) -> Option<&Path> {
+        match self.tier {
+            WorkspaceTier::Cow | WorkspaceTier::Physical => {
+                self.root_path.as_deref().map(Path::new)
+            }
+            WorkspaceTier::InMemory | WorkspaceTier::Vfs => None,
+        }
+    }
+}
+
 /// Save a `WorkspaceRecord` atomically under `.git/arks/kinetic/workspaces/<id>.json`.
 pub fn save_workspace_record(common_dir: &Path, rec: &WorkspaceRecord) -> Result<(), KineticError> {
     validate_workspace_id(&rec.workspace_id)?;

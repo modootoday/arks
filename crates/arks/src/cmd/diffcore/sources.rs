@@ -10,8 +10,9 @@
 
 use super::{MODE_GITLINK, MODE_LINK, Side};
 use crate::cmd::file_record::FileRecords;
+use crate::cmd::index_refresh::IndexRefresh;
 use crate::cmd::submodule_state::{IgnoreSubmodules, SubmoduleIgnoreConfig, inspect_submodule};
-use crate::error::CliResult;
+use crate::error::{CliError, CliResult};
 use crate::util::read_index;
 use arks_index::IndexEntry;
 use arks_object::{ObjectKind, RawObject};
@@ -19,6 +20,7 @@ use arks_repo::Repository;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Stage-0 index entries by path, plus the unmerged paths.
 pub fn index_entries(
@@ -49,9 +51,26 @@ pub struct DiffWorktreeCtx {
     pub(crate) records: FileRecords,
     pub sub_ignore: SubmoduleIgnoreConfig,
     pub cli_ignore_submodules: Option<IgnoreSubmodules>,
+    /// A file that is there counts although its entry has the skip-worktree bit.
+    pub present: bool,
+    /// Where files go that are read and found unchanged.
+    pub(crate) refresh: Option<Arc<IndexRefresh>>,
 }
 
 impl DiffWorktreeCtx {
+    /// The context of `diff`, which writes newer stat data back.
+    pub(crate) fn for_diff(
+        repo: &Repository,
+        work: &Path,
+        ignore: Option<IgnoreSubmodules>,
+        refresh: &Arc<IndexRefresh>,
+    ) -> CliResult<Self> {
+        Ok(Self {
+            refresh: Some(refresh.clone()),
+            ..Self::load_with_opts(repo, work, ignore)?
+        })
+    }
+
     /// To be asked for before the index is read.
     pub fn load(repo: &Repository) -> CliResult<Self> {
         let work = repo.work_tree().unwrap_or_else(|| Path::new("."));
@@ -69,7 +88,7 @@ impl DiffWorktreeCtx {
         // `extensions.worktreeConfig`). What a file is compared by, and whether its execute
         // bit counts, is read as everywhere (this worktree's `config.worktree` only under
         // the extension).
-        let repo_cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        let repo_cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
         let eol_cfg = crate::cmd::attr::EolConfig::from_config(&repo_cfg);
         let trusted = crate::cmd::shared::TrustedModes::of(repo);
         let (check_filemode, check_symlinks) = (trusted.execute, trusted.links);
@@ -82,6 +101,8 @@ impl DiffWorktreeCtx {
             records,
             sub_ignore,
             cli_ignore_submodules,
+            present: crate::cmd::marked::are_present_files_looked_at(repo),
+            refresh: None,
         })
     }
 }
@@ -123,8 +144,7 @@ pub fn worktree_side_if_changed_at_with_ctx(
     e: &IndexEntry,
     refresh: bool,
 ) -> CliResult<Option<Option<Side>>> {
-    // Assume-unchanged entries are taken as clean, as Git's `ie_match_stat` (#1013).
-    if e.is_skip_worktree() || e.is_sparse_dir() || e.is_assume_unchanged() {
+    if e.is_sparse_dir() || crate::cmd::marked::is_passed_over(e, ctx.present) {
         return Ok(None);
     }
     let meta = if cwd_is_work {
@@ -133,6 +153,10 @@ pub fn worktree_side_if_changed_at_with_ctx(
         fs::symlink_metadata(work.join(&e.path))
     };
     let Ok(meta) = meta else {
+        // Outside a sparse checkout no file is there: that is no deletion.
+        if e.is_skip_worktree() {
+            return Ok(None);
+        }
         return Ok(Some(None));
     };
     if e.mode == MODE_GITLINK {
@@ -210,6 +234,9 @@ pub fn worktree_side_if_changed_at_with_ctx(
         // Keep `side.oid = None` (unstaged zero OID in `--raw`) for mode/type changes
         // (including `120000 -> 100644` with identical bytes).
         if oid == e.oid && mode == e.mode {
+            if let Some(refresh) = &ctx.refresh {
+                refresh.note(e, &meta);
+            }
             return Ok(None);
         }
     }
@@ -229,15 +256,18 @@ fn is_from_a_file(e: &IndexEntry, created: Option<(u32, u32)>) -> bool {
 }
 
 /// Whether the file with `meta` is the one that the entry describes, by what the index records
-/// of it and by its mode. The content is read only when the time cannot tell.
+/// of it and by its mode. The content is read only when the time cannot tell. `records` were
+/// asked for before the index was read.
 pub(crate) fn is_as_recorded(
     repo: &Repository,
     work: &Path,
     e: &IndexEntry,
     meta: &fs::Metadata,
+    records: FileRecords,
 ) -> CliResult<bool> {
     let (sec, nsec, ..) = crate::cmd::shared::file_times(meta);
-    is_as_recorded_of(repo, work, e, meta, (!cfg!(unix)).then_some((sec, nsec)))
+    let created = (!cfg!(unix)).then_some((sec, nsec));
+    is_as_recorded_of(repo, work, e, meta, records, created)
 }
 
 fn is_as_recorded_of(
@@ -245,9 +275,13 @@ fn is_as_recorded_of(
     work: &Path,
     e: &IndexEntry,
     meta: &fs::Metadata,
+    records: FileRecords,
     created: Option<(u32, u32)>,
 ) -> CliResult<bool> {
-    let ctx = DiffWorktreeCtx::load(repo)?;
+    let ctx = DiffWorktreeCtx {
+        records,
+        ..DiffWorktreeCtx::load(repo)?
+    };
     let fits = match created {
         None => ctx.records.fit(e, meta),
         Some(_) => FileRecords::fit_without_number(e, meta),
@@ -295,6 +329,21 @@ pub fn tree_sides(repo: &Repository, tree: &arks_oid::Oid) -> CliResult<BTreeMap
             (p, s)
         })
         .collect())
+}
+
+/// The content of the work-tree file at `file`. A file that is gone since has none. One that
+/// cannot be read ends the command: an empty side would be a patch that deletes its lines.
+pub(super) fn read_side(file: &Path, name: &str) -> CliResult<Vec<u8>> {
+    fs::read(file).or_else(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound || file.is_dir() {
+            return Ok(Vec::new());
+        }
+        eprintln!(
+            "error: open(\"{name}\"): {}",
+            crate::cmd::mail::plain_io(&e)
+        );
+        Err(CliError::fatal(format!("cannot hash {name}")))
+    })
 }
 
 #[cfg(test)]
@@ -368,7 +417,8 @@ mod tests {
                 (e.ctime_sec, e.ctime_nsec) = first;
                 (e.mtime_sec, e.mtime_nsec) = mtime;
                 let meta = fs::symlink_metadata(&path).unwrap();
-                let got = is_as_recorded_of(&repo, tmp.path(), &e, &meta, Some(created));
+                let records = FileRecords::load(&repo).unwrap();
+                let got = is_as_recorded_of(&repo, tmp.path(), &e, &meta, records, Some(created));
                 assert_eq!(got.unwrap(), expected, "{first:?} {mtime:?} {state}");
             }
         }
@@ -454,6 +504,8 @@ mod tests {
             records: FileRecords::load(&repo).unwrap(),
             sub_ignore: SubmoduleIgnoreConfig::default(),
             cli_ignore_submodules: None,
+            present: false,
+            refresh: None,
         };
 
         let res =

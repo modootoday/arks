@@ -315,3 +315,120 @@ fn whether_the_execute_bit_counts_is_a_setting_of_the_work_tree() {
         }
     }
 }
+
+/// `commands` in `l`, when its `config.worktree` gives `key` the opposite of the shared value:
+/// with the extension the own value counts, and without it the shared one. `before` makes the
+/// commit that is checked out, `other` the one of the branch `other`, and `edit` changes a file
+/// so that only `key` decides whether the change counts.
+fn own_value(
+    key: &str,
+    commands: &[&[&str]],
+    [before, other, edit]: [&dyn Fn(&Path); 3],
+    seen: impl Fn(&Path) -> Vec<String>,
+) {
+    let prepare = |root: &Path, own: bool, extension: bool| {
+        let commit = |text: &str| {
+            git(root, "l", &["add", "."]);
+            git(root, "l", &["commit", "-q", "--allow-empty", "-m", text]);
+        };
+        let work = root.join("l");
+        before(&work);
+        commit("before");
+        git(root, "l", &["checkout", "-q", "-b", "other"]);
+        other(&work);
+        commit("other");
+        git(root, "l", &["checkout", "-q", "l"]);
+        if extension {
+            set(root, &[("extensions.worktreeConfig", "true")]);
+        }
+        set(root, &[(key, if own { "false" } else { "true" })]);
+        let (section, name) = key.split_once('.').unwrap();
+        let text = format!("[{section}]\n\t{name} = {own}\n");
+        fs::write(root.join(OWN).join("config.worktree"), text).unwrap();
+        edit(&work);
+        run("git", root, "l", None, &["update-index", "-q", "--refresh"]);
+    };
+    for (own, extension) in [(true, true), (false, true), (true, false), (false, false)] {
+        for command in commands {
+            let (temp, stock) = (setup(), setup());
+            let [ours, theirs] =
+                [(ARKS, temp.path()), ("git", stock.path())].map(|(program, root)| {
+                    prepare(root, own, extension);
+                    let answer = run(program, root, "l", None, command);
+                    (
+                        answer,
+                        seen(&root.join("l")),
+                        git(root, "l", &["ls-files", "-s"]),
+                        git(root, "l", &["log", "-1", "--format=%s %T"]),
+                    )
+                });
+            assert_eq!(
+                ours, theirs,
+                "{key}, {command:?}, {own}, extension {extension}"
+            );
+        }
+    }
+}
+
+/// Whether other line ends are a change of the file, and the line ends of the files that a
+/// command writes.
+#[test]
+fn line_ends_are_a_setting_of_the_work_tree() {
+    let bytes = |work: &Path, name: &str| match fs::read(work.join(name)) {
+        Ok(bytes) => format!("{name} {:?}", String::from_utf8_lossy(&bytes)),
+        Err(_) => format!("{name} none"),
+    };
+    own_value(
+        "core.autocrlf",
+        &[
+            &["checkout", "-q", "other"],
+            &["checkout", "-q", "-f", "other"],
+            &["merge", "-q", "other"],
+            &["cherry-pick", "other"],
+            &["diff", "--name-only"],
+            &["commit", "-qam", "all"],
+        ],
+        [
+            &|_| {},
+            &|work| {
+                fs::write(work.join("a"), "other\n").unwrap();
+                fs::write(work.join("new"), "new\n").unwrap();
+            },
+            &|work| fs::write(work.join("a"), "a\r\n").unwrap(),
+        ],
+        |work| vec![bytes(work, "a"), bytes(work, "new")],
+    );
+}
+
+/// Whether a plain file stands for the link that the index has.
+#[cfg(unix)]
+#[test]
+fn whether_there_are_links_is_a_setting_of_the_work_tree() {
+    use std::os::unix::fs::symlink;
+    let link = |work: &Path, target: &str| {
+        let _ = fs::remove_file(work.join("k"));
+        symlink(target, work.join("k")).unwrap();
+    };
+    own_value(
+        "core.symlinks",
+        &[
+            &["checkout", "-q", "other"],
+            &["merge", "-q", "other"],
+            &["cherry-pick", "other"],
+            &["diff", "--name-only"],
+            &["commit", "-qam", "all"],
+            &["add", "."],
+        ],
+        [&|work| link(work, "a"), &|work| link(work, "b"), &|work| {
+            fs::remove_file(work.join("k")).unwrap();
+            fs::write(work.join("k"), "a").unwrap();
+        }],
+        |work| {
+            let place = work.join("k");
+            vec![match fs::read_link(&place) {
+                Ok(target) => format!("link to {}", target.display()),
+                Err(_) => format!("file {:?}", fs::read_to_string(place).ok()),
+            }]
+        },
+    );
+}

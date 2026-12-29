@@ -6,7 +6,7 @@
 
 use crate::cmd::kinetic::{
     colocated, default_actor, default_signature, load_view_and_dag, resolve_single_rev,
-    wants_help_flag, ws_changes,
+    wants_help_flag, ws_changes, ws_directory,
     ws_submodules::{self, SubmoduleSpawnMode, SubmoduleSpawnOutcome},
 };
 use crate::error::{CliError, CliResult};
@@ -161,7 +161,7 @@ pub fn cmd_ws(args: &[String]) -> CliResult<()> {
 /// cannot be listed counts as not empty, so nothing is written into it.
 ///
 /// Cite: <https://git-scm.com/docs/git-worktree>.
-fn refuse_non_empty_target_dir(target_dir: &Path) -> CliResult<()> {
+pub(super) fn refuse_non_empty_target_dir(target_dir: &Path) -> CliResult<()> {
     if !target_dir.exists() {
         return Ok(());
     }
@@ -175,6 +175,25 @@ fn refuse_non_empty_target_dir(target_dir: &Path) -> CliResult<()> {
         "workspace directory `{}` already exists and is not empty; choose a new or empty directory (nothing was written)",
         target_dir.display()
     )))
+}
+
+/// Refuse a new workspace under the name of one that is there.
+pub(crate) fn refuse_existing(repo: &Repository, ws_id: &str) -> CliResult<()> {
+    let existing_rec = load_workspace_record(repo.common_dir(), ws_id).ok();
+    if let Some(rec) = existing_rec.as_ref()
+        && workspace_worktree_missing(repo, rec)
+    {
+        // Stale entry (#951): keep it, and name the command that clears it.
+        return Err(CliError::Msg(format!(
+            "workspace `{ws_id}` already exists but its worktree is missing (stale entry, e.g. after `git worktree remove`); clear it with `arks ws remove {ws_id}`, then spawn again, or choose a different workspace id"
+        )));
+    }
+    if existing_rec.is_some() || colocated::linked_worktree_admin_dir(repo, ws_id).exists() {
+        return Err(CliError::Msg(format!(
+            "workspace `{ws_id}` already exists; remove it first (`arks ws remove {ws_id}`) or choose a different workspace id"
+        )));
+    }
+    Ok(())
 }
 
 fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
@@ -368,20 +387,7 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
     let _ws_lock =
         arks_kinetic::acquire_workspace_lock(repo.common_dir(), &ws_id, "workspace spawn")
             .map_err(|e| CliError::Msg(e.to_string()))?;
-    let existing_rec = load_workspace_record(repo.common_dir(), &ws_id).ok();
-    if let Some(rec) = existing_rec.as_ref()
-        && workspace_worktree_missing(&repo, rec)
-    {
-        // Stale entry (#951): keep it, and name the command that clears it.
-        return Err(CliError::Msg(format!(
-            "workspace `{ws_id}` already exists but its worktree is missing (stale entry, e.g. after `git worktree remove`); clear it with `arks ws remove {ws_id}`, then spawn again, or choose a different workspace id"
-        )));
-    }
-    if existing_rec.is_some() || colocated::linked_worktree_admin_dir(&repo, &ws_id).exists() {
-        return Err(CliError::Msg(format!(
-            "workspace `{ws_id}` already exists; remove it first (`arks ws remove {ws_id}`) or choose a different workspace id"
-        )));
-    }
+    refuse_existing(&repo, &ws_id)?;
     if let Some(ref dir) = resolved_target_dir {
         refuse_non_empty_target_dir(dir)?;
     }
@@ -776,6 +782,8 @@ fn cmd_ws_exec(args: &[String]) -> CliResult<()> {
         }
     };
 
+    ws_directory::note(&repo, &rec, &mut mem);
+
     if let Some(p) = read_path {
         let data = mem
             .read_file(&repo, &p)
@@ -875,15 +883,20 @@ fn cmd_ws_exec(args: &[String]) -> CliResult<()> {
                 &live_hex[..8.min(live_hex.len())]
             )));
         }
-        if !skip_hooks
-            && let Err(hook_err) = run_ws_commit_hooks(&mut repo, &ws_id, &mem, &mut commit_msg)
-        {
-            // No commit is written; the pending changes stay for a later commit.
-            rec.in_memory = Some(mem);
-            save_workspace_record(repo.common_dir(), &rec)
-                .map_err(|e| CliError::Msg(e.to_string()))?;
-            return Err(hook_err);
-        }
+        let ready = match skip_hooks {
+            true => Ok(()),
+            false => run_ws_commit_hooks(&mut repo, &ws_id, &mem, &mut commit_msg),
+        };
+        let index = match ready.and_then(|()| colocated::hold_workspace_index(&repo, &ws_id)) {
+            Ok(index) => index,
+            Err(error) => {
+                // No commit is written; the pending changes stay for a later commit.
+                rec.in_memory = Some(mem);
+                save_workspace_record(repo.common_dir(), &rec)
+                    .map_err(|e| CliError::Msg(e.to_string()))?;
+                return Err(error);
+            }
+        };
         let sig = default_signature(&repo);
         let actor = default_actor();
         let (new_oid, env) = mem
@@ -891,46 +904,13 @@ fn cmd_ws_exec(args: &[String]) -> CliResult<()> {
             .map_err(|e| CliError::Msg(e.to_string()))?;
         let _ = kstore.pin_gc_keep_ref(&mut repo, &new_oid);
         if let Some(ref root) = rec.root_path {
-            let admin = colocated::linked_worktree_admin_dir(&repo, &ws_id);
-            if admin.is_dir() {
-                let profile = rec.profile.as_deref().and_then(|pname| {
-                    SparseProfile::load_resolved_from_tree(&repo, &new_oid, pname)
-                        .or_else(|_| SparseProfile::load_resolved_from_dir(Path::new(root), pname))
-                        .or_else(|_| {
-                            work_tree(&repo)
-                                .map_err(|e| {
-                                    arks_kinetic::KineticError::InvalidFormat(e.to_string())
-                                })
-                                .and_then(|wt| SparseProfile::load_resolved_from_dir(&wt, pname))
-                        })
-                        .ok()
-                });
-                let head_path = admin.join("HEAD");
-                if let Some(ref sym_ref) = linked_sym_ref {
-                    repo.refs_mut()
-                        .update(sym_ref, &new_oid, Some(&expected_base_oid))?;
-                } else if let Some(mut linked_repo) = ws_commit_hook_repo(&repo, &ws_id) {
-                    linked_repo
-                        .refs_mut()
-                        .update("HEAD", &new_oid, Some(&expected_base_oid))?;
-                } else {
-                    arks_refs::write_ref_locked(
-                        &head_path,
-                        format!("{}\n", new_oid.to_hex()).as_bytes(),
-                    )?;
-                }
-                colocated::sync_index_to_tree_at(
-                    &repo,
-                    Some(Path::new(root)),
-                    &admin.join("index"),
-                    &new_oid,
-                    profile.as_ref(),
-                )?;
-            }
+            let step = [&expected_base_oid, &new_oid];
+            ws_directory::advance(&mut repo, &rec, Path::new(root), step)?;
         }
         rec.current_commit_oid = new_oid.to_hex();
         rec.in_memory = Some(mem);
         save_workspace_record(repo.common_dir(), &rec).map_err(|e| CliError::Msg(e.to_string()))?;
+        drop(index);
         drop(_ws_lock);
         if !skip_hooks {
             let hook_repo = ws_commit_hook_repo(&repo, &ws_id);
@@ -969,7 +949,7 @@ fn cmd_ws_exec(args: &[String]) -> CliResult<()> {
 }
 
 /// Verify `norm_rel` resolves strictly within `root` without traversing any symlink escaping `root`.
-fn ensure_within_workspace_root(root: &Path, norm_rel: &str) -> CliResult<PathBuf> {
+pub(super) fn ensure_within_workspace_root(root: &Path, norm_rel: &str) -> CliResult<PathBuf> {
     let canon_root = fs::canonicalize(root).map_err(|e| CliError::Msg(e.to_string()))?;
     let mut cur = canon_root.clone();
     for comp in Path::new(norm_rel).components() {
@@ -1003,7 +983,7 @@ fn ensure_within_workspace_root(root: &Path, norm_rel: &str) -> CliResult<PathBu
 /// The repository view hooks of a workspace commit run in: the workspace's linked
 /// worktree when it has one and it belongs to this repository, otherwise `None`
 /// (the caller then uses the repository the command runs in).
-fn ws_commit_hook_repo(repo: &Repository, ws_id: &str) -> Option<Repository> {
+pub(super) fn ws_commit_hook_repo(repo: &Repository, ws_id: &str) -> Option<Repository> {
     let info = colocated::linked_worktree_info_for_workspace(repo, ws_id)?;
     let linked = Repository::discover(&info.worktree_path).ok()?;
     let same_repo =
@@ -1219,27 +1199,26 @@ fn cmd_ws_remove(args: &[String]) -> CliResult<()> {
         arks_kinetic::acquire_workspace_lock(repo.common_dir(), &ws_id, "workspace remove")
             .map_err(|e| CliError::Msg(e.to_string()))?;
     let cur_ws = colocated::workspace_id_for_repo(&repo);
-    let rec_dir = load_workspace_record(repo.common_dir(), &ws_id)
-        .ok()
-        .and_then(|r| r.root_path)
-        .map(PathBuf::from);
-    let has_record = load_workspace_record(repo.common_dir(), &ws_id).is_ok();
-    let linked_dir =
-        colocated::linked_worktree_info_for_workspace(&repo, &ws_id).map(|i| i.worktree_path);
+    let rec = load_workspace_record(repo.common_dir(), &ws_id).ok();
     let has_admin = colocated::linked_worktree_admin_dir(&repo, &ws_id).exists();
     let has_view = KineticStore::open_readonly(repo.common_dir())
         .ok()
         .flatten()
         .and_then(|ks| ks.journal().current_view().ok())
         .is_some_and(|(_, v)| v.workspaces.contains_key(&ws_id));
-    if !has_record && !has_admin && !has_view {
+    if rec.is_none() && !has_admin && !has_view {
         return Err(CliError::NotFound(format!("workspace `{ws_id}` not found")));
     }
     if !keep_files && !force {
-        let ws_dir_opt = rec_dir.or(linked_dir);
-        if let Some(ws_dir) = ws_dir_opt {
-            ws_changes::refuse(&repo, &ws_id, &ws_dir)?;
-        }
+        let way = ws_changes::Way {
+            changed: "use --force to delete it".into(),
+            unknown: "use --keep-files to keep its directory or --force to delete it".into(),
+        };
+        let dir = rec.as_ref().and_then(|rec| rec.root_path.as_deref());
+        ws_changes::refuse(&repo, &ws_id, dir.map(Path::new), &way)?;
+    }
+    if let Some(rec) = rec.as_ref().filter(|_| !force) {
+        ws_directory::refuse_remove(&repo, rec, keep_files)?;
     }
     ws_submodules::cleanup_workspace_submodule_keeps(&repo, &ws_id);
     colocated::unregister_linked_worktree_for_workspace(&repo, &ws_id)?;

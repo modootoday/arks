@@ -11,6 +11,7 @@ use crate::cmd::mail::plain_io;
 use crate::cmd::pathspec::{AttributesOf, Kind as PathKind, OnDirectory, Pathspec};
 use crate::error::CliResult;
 use arks_index::IndexEntry;
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -26,6 +27,8 @@ pub(crate) struct Selection<'a> {
     pub(crate) directories: bool,
     /// `-ff`: nested repositories are deleted too.
     pub(crate) nested_repositories: bool,
+    /// `core.ignoreCase`: a file or directory is tracked when the index has its name in any case.
+    pub(crate) ignore_case: bool,
     /// The path arguments and the attributes they ask for; everything without them.
     pub(crate) paths: Option<(&'a Pathspec, &'a AttributesOf<'a>)>,
 }
@@ -69,27 +72,33 @@ impl Found {
 
 /// The index, as `clean` asks about it.
 struct Tracked<'a> {
-    paths: HashSet<&'a str>,
-    directories: HashSet<&'a str>,
-    submodules: HashSet<&'a str>,
+    ignore_case: bool,
+    /// The paths as the index has them.
+    exact: HashSet<&'a str>,
+    paths: HashSet<Cow<'a, str>>,
+    directories: HashSet<Cow<'a, str>>,
+    submodules: HashSet<Cow<'a, str>>,
 }
 
 impl<'a> Tracked<'a> {
-    fn new(entries: &'a [IndexEntry]) -> Self {
+    fn new(entries: &'a [IndexEntry], ignore_case: bool) -> Self {
         let mut tracked = Self {
+            ignore_case,
+            exact: HashSet::new(),
             paths: HashSet::new(),
             directories: HashSet::new(),
             submodules: HashSet::new(),
         };
         for e in entries {
             let path = e.path.as_str();
-            tracked.paths.insert(path);
+            tracked.exact.insert(path);
+            tracked.paths.insert(tracked.name(path));
             if e.mode == 0o160000 {
-                tracked.submodules.insert(path);
+                tracked.submodules.insert(tracked.name(path));
             }
             let mut end = path.len();
             while let Some(i) = path[..end].rfind('/') {
-                if !tracked.directories.insert(&path[..i]) {
+                if !tracked.directories.insert(tracked.name(&path[..i])) {
                     break;
                 }
                 end = i;
@@ -97,12 +106,34 @@ impl<'a> Tracked<'a> {
         }
         tracked
     }
+
+    /// `path` as it is compared. Only the letters of ASCII have two cases, as in git 2.43.0 and
+    /// 2.56.1.
+    fn name<'p>(&self, path: &'p str) -> Cow<'p, str> {
+        match self.ignore_case {
+            true => path.to_ascii_lowercase().into(),
+            false => path.into(),
+        }
+    }
+
+    fn has_file(&self, path: &str) -> bool {
+        self.paths.contains(&self.name(path))
+    }
+
+    /// Whether something in `directory` is tracked.
+    fn has_directory(&self, directory: &str) -> bool {
+        self.directories.contains(&self.name(directory))
+    }
+
+    fn has_submodule(&self, directory: &str) -> bool {
+        self.submodules.contains(&self.name(directory))
+    }
 }
 
 impl Selection<'_> {
     /// The paths to delete, sorted by name.
     pub(crate) fn entries(mut self, index: &[IndexEntry]) -> CliResult<Vec<Entry>> {
-        let tracked = Tracked::new(index);
+        let tracked = Tracked::new(index, self.ignore_case);
         self.warn_about_start(&tracked);
         let mut entries = self.visit(&tracked, self.work, "", false).entries;
         self.rules.check()?;
@@ -125,9 +156,8 @@ impl Selection<'_> {
         let first = start.split('/').next().unwrap_or(start);
         if !self.work.join(first).is_dir()
             || (self.work.join(start).exists() && self.rules.is_ignored(start, true))
-            || parents.any(|parent| {
-                !tracked.directories.contains(parent) && self.rules.is_ignored(parent, true)
-            })
+            || parents
+                .any(|parent| !tracked.has_directory(parent) && self.rules.is_ignored(parent, true))
         {
             return;
         }
@@ -185,7 +215,7 @@ impl Selection<'_> {
                 let one = self.visit_directory(tracked, path, &rel, ignored);
                 others |= one.is_none();
                 one.unwrap_or_default()
-            } else if tracked.paths.contains(rel.as_str()) || !self.selects(&rel) {
+            } else if tracked.has_file(&rel) || !self.selects(&rel) {
                 continue;
             } else if !kind.is_file() && !kind.is_symlink() {
                 // Git does not list a socket or a pipe by itself.
@@ -215,11 +245,11 @@ impl Selection<'_> {
         rel: &str,
         ignored: bool,
     ) -> Option<Found> {
-        if tracked.submodules.contains(rel) {
+        if tracked.has_submodule(rel) {
             return None;
         }
         let on = self.on(rel);
-        let holds_tracked = tracked.directories.contains(rel);
+        let holds_tracked = tracked.has_directory(rel);
         // With `-X` an ignored directory goes as a whole also when it is above the current one,
         // whatever the argument names, and when the argument only begins like it: `r2` takes
         // the directory `r`, and `r` takes `r2` (git 2.43.0 and 2.56.1).
@@ -235,8 +265,9 @@ impl Selection<'_> {
         if holds_tracked {
             found = self.visit(tracked, &path, rel, ignored);
         } else {
-            // A directory in the place of a tracked file does not go as a whole.
-            let may_go = self.directories && !tracked.paths.contains(rel);
+            // A directory in the place of a tracked file does not go as a whole. A name in
+            // another case is no such place.
+            let may_go = self.directories && !tracked.exact.contains(rel);
             let whole = |kind| may_go.then(|| Entry::new(path.clone(), kind));
             let takes = on.matches || (on.covers && !on.leads);
             if holds_repository(&path) {

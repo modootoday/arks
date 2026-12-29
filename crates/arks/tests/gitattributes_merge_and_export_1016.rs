@@ -151,6 +151,26 @@ fn builtin_union_and_binary_drivers() {
     assert!(a(&root).contains("<<<<<<< HEAD\nM\n=======\nS\n>>>>>>> side\n"));
 }
 
+/// Member names of a tar stream: the first field of each 512-byte header.
+fn member_names(tar: &[u8]) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut at = 0;
+    while at + 512 <= tar.len() {
+        let header = &tar[at..at + 512];
+        if header.iter().all(|b| *b == 0) {
+            break;
+        }
+        let name = header[..100].iter().take_while(|b| **b != 0);
+        let size = String::from_utf8_lossy(&header[124..135]).into_owned();
+        let size = usize::from_str_radix(size.trim_matches(['\0', ' ']), 8).unwrap_or(0);
+        if header[156] != b'g' {
+            names.push(name.map(|b| *b as char).collect());
+        }
+        at += 512 + size.div_ceil(512) * 512;
+    }
+    names
+}
+
 #[test]
 fn archive_leaves_out_export_ignore_paths() {
     let dir = TempDir::new().unwrap();
@@ -191,34 +211,10 @@ fn archive_leaves_out_export_ignore_paths() {
     );
     out(&root, &["commit", "-qm", "init"]);
 
-    // Member names of a tar stream: the first field of each 512-byte header.
     let names = |root: &Path, args: &[&str]| -> Vec<String> {
         let o = arks(root, args);
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-        let tar = o.stdout;
-        let mut names = Vec::new();
-        let mut at = 0;
-        while at + 512 <= tar.len() {
-            let header = &tar[at..at + 512];
-            if header.iter().all(|b| *b == 0) {
-                break;
-            }
-            let name: String = header[..100]
-                .iter()
-                .take_while(|b| **b != 0)
-                .map(|b| *b as char)
-                .collect();
-            let size = usize::from_str_radix(
-                String::from_utf8_lossy(&header[124..135]).trim_matches(['\0', ' ']),
-                8,
-            )
-            .unwrap_or(0);
-            if header[156] != b'g' {
-                names.push(name);
-            }
-            at += 512 + size.div_ceil(512) * 512;
-        }
-        names
+        member_names(&o.stdout)
     };
 
     // The subdirectory's rule applies below it only: `top.md` stays.
@@ -233,4 +229,78 @@ fn archive_leaves_out_export_ignore_paths() {
         names(&root, &["archive", "--format=tar", "HEAD"]),
         ["a", "top.md"]
     );
+}
+
+/// The attributes of a directory (`d/`) and a path named that is left out.
+#[test]
+fn archive_follows_export_ignore_of_directories_and_named_paths() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("r");
+    fs::create_dir_all(root.join("d/s")).unwrap();
+    out(&root, &["init", "-q", "-b", "main"]);
+    for name in ["a", "b", "d/s/c", "d/t"] {
+        fs::write(root.join(name), "1\n").unwrap();
+    }
+    let attributes = root.join(".gitattributes");
+    fs::write(
+        &attributes,
+        "a export-ignore\ns/ export-ignore\nb/ export-ignore\n",
+    )
+    .unwrap();
+    out(&root, &["add", "."]);
+    out(&root, &["commit", "-qm", "init"]);
+    fs::write(&attributes, "d/t export-ignore\n").unwrap();
+    let rows: [(&[&str], &[&str]); 8] = [
+        (&["HEAD"], &[".gitattributes", "b", "d/", "d/t"]),
+        (&["HEAD", "a"], &[]),
+        (&["HEAD", "a", "./d"], &["d/", "d/t"]),
+        (&["HEAD", "d/s/c"], &[]),
+        (&["HEAD", "."], &[".gitattributes", "b", "d/", "d/t"]),
+        (&["HEAD", "d/*"], &["d/", "d/t"]),
+        (&["HEAD", "*c"], &[]),
+        (&["HEAD", ":!b"], &[".gitattributes", "d/", "d/t"]),
+    ];
+    for (args, expected) in rows {
+        let o = arks(&root, &[&["archive"], args].concat());
+        assert!(o.status.success(), "{args:?}: {o:?}");
+        assert_eq!(member_names(&o.stdout), expected, "{args:?}");
+    }
+    for name in ["nope", "b/"] {
+        let o = arks(&root, &["archive", "HEAD", "a", name]);
+        assert_eq!(o.status.code(), Some(128), "{name}");
+        let text = format!("fatal: pathspec '{name}' did not match any files\n");
+        assert_eq!(String::from_utf8_lossy(&o.stderr), text);
+    }
+}
+
+/// The archive of a directory that is left out itself, or lies in such a one, is empty.
+#[test]
+fn archive_in_a_directory_with_export_ignore_is_empty() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("r");
+    fs::create_dir_all(root.join("d/s")).unwrap();
+    out(&root, &["init", "-q", "-b", "main"]);
+    for name in ["d/s/c", "d/t"] {
+        fs::write(root.join(name), "1\n").unwrap();
+    }
+    let rows: [(&str, &[&str], &[&str]); 5] = [
+        ("d export-ignore\n", &[], &[]),
+        ("d/ export-ignore\nd/s -export-ignore\n", &[], &[]),
+        ("s export-ignore\n", &["t"], &[]),
+        ("d export-ignore=x\n", &["s/", "s/c", "t"], &["c"]),
+        ("t export-ignore\n", &["s/", "s/c"], &["c"]),
+    ];
+    for (attributes, in_d, in_s) in rows {
+        fs::write(root.join(".gitattributes"), attributes).unwrap();
+        out(&root, &["add", "."]);
+        out(&root, &["commit", "-qm", "attributes"]);
+        for (start, expected) in [("d", in_d), ("d/s", in_s)] {
+            for args in [&["archive", "HEAD"][..], &["archive", "HEAD", "."]] {
+                let o = arks(&root.join(start), args);
+                assert!(o.status.success(), "{attributes} {start}: {o:?}");
+                let names = member_names(&o.stdout);
+                assert_eq!(names, expected, "{attributes} {start} {args:?}");
+            }
+        }
+    }
 }

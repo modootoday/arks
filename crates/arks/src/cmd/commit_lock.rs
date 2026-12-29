@@ -8,7 +8,7 @@
 //! Cite: <https://git-scm.com/docs/git-commit>, <https://git-scm.com/docs/githooks>.
 
 use crate::error::{CliError, CliResult};
-use crate::index_lock::{first_readable, hold, keep};
+use crate::index_lock::{first_readable, keep};
 use crate::util::{read_index, write_index};
 use arks_index::{IndexLockGuard, index_lock_path};
 use arks_repo::{IndexStandIn, Repository};
@@ -24,7 +24,7 @@ impl CommitLock {
         if stages {
             return StagedInLock::new(repo).map(Self::Staged);
         }
-        let lock = first_readable(repo, hold(repo))?;
+        let lock = first_readable(repo, keep(repo))?;
         Ok(Self::Plain(lock))
     }
 
