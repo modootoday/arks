@@ -2,7 +2,7 @@
 //!
 //! Primary: <https://git-scm.com/docs/git-apply> (`--index`).
 
-use crate::cmd::attr::has_filter;
+use crate::cmd::attr::{has_encoding, has_filter};
 use crate::cmd::converted;
 use crate::cmd::file_record::FileRecords;
 use crate::error::CliResult;
@@ -25,6 +25,14 @@ pub(super) fn content(
     let entry = index.entries.iter().find(|e| e.path == path);
     let entry = entry.filter(|e| e.stage() == 0);
     let is_restored = match entry {
+        // A checkout does not write other encodings yet.
+        Some(entry)
+            if entry.mode != 0o120_000
+                && is_missing(work, path, entry.mode)
+                && has_encoding(repo, work, path) =>
+        {
+            return Ok(Err(error("does not match index")));
+        }
         Some(entry) => restore_missing(repo, work, path, (entry.oid, entry.mode))?,
         None => false,
     };
@@ -59,12 +67,15 @@ fn restore_missing(
     path: &str,
     (oid, mode): (Oid, u32),
 ) -> CliResult<bool> {
-    let is_missing = fs::symlink_metadata(work.join(path))
-        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-    if mode == 0o160000 || !is_missing {
+    if !is_missing(work, path, mode) {
         return Ok(false);
     }
     let file = crate::cmd::switch_tree::TreeFile { oid, mode };
     crate::cmd::replay_undo::write_file(repo, work, path, &file)?;
     Ok(true)
+}
+
+fn is_missing(work: &Path, path: &str, mode: u32) -> bool {
+    let file = fs::symlink_metadata(work.join(path));
+    mode != 0o160000 && file.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
