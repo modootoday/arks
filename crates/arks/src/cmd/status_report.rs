@@ -168,6 +168,9 @@ fn check_worktree_entry(
     if ctx.records.hold(e, &meta) {
         return Ok((None, None));
     }
+    if crate::cmd::file_record::FileRecords::has_other_size(e, &meta) {
+        return Ok((Some((e.path.clone(), 'M')), None));
+    }
     let bytes = if is_link {
         crate::cmd::shared::read_link_git_bytes(abs)?
     } else {

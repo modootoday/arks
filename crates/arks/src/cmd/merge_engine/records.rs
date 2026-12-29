@@ -80,9 +80,7 @@ fn has_content(
             link.map(|text| RawObject::new(ObjectKind::Blob, text).oid(repo.object_format()));
         return blob.is_some_and(|oid| oid.is_ok_and(|oid| oid == entry.oid));
     }
-    // Another size than the recorded one is an edit; 0 stands for a size that is not known.
-    let has_size = entry.size == 0 || u64::from(entry.size) == file.len();
-    if is_link || !file.is_file() || !has_size {
+    if is_link || !file.is_file() || FileRecords::has_other_size(entry, file) {
         return false;
     }
     fs::read(path).is_ok_and(|content| {

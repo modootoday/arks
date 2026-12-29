@@ -125,6 +125,9 @@ pub(crate) fn edited(repo: &Repository, work: &Path, e: &IndexEntry) -> CliResul
     {
         return Ok(true);
     }
+    if FileRecords::has_other_size(e, &meta) {
+        return Ok(true);
+    }
     let differs = |bytes: Vec<u8>| -> CliResult<bool> {
         Ok(RawObject::new(ObjectKind::Blob, bytes).oid(repo.object_format())? != e.oid)
     };

@@ -44,6 +44,16 @@ impl FileRecords {
         RecordFields::new(false, Some("minimal")).fit(entry, file)
     }
 
+    /// Whether `file` has another size than was recorded for `entry`: an edit, also when only the
+    /// line ends differ. An entry without a time was made without a look at its file, and a size
+    /// of 0 can stand for one that is not known.
+    pub(crate) fn has_other_size(entry: &IndexEntry, file: &fs::Metadata) -> bool {
+        let is_recorded = entry.mtime_sec != 0 && entry.size != 0;
+        let is_regular = entry.mode & 0o170_000 == 0o100_000 && file.is_file();
+        // The index holds the size "truncated to 32-bit" (gitformat-index(5)).
+        is_recorded && is_regular && entry.size != file.len() as u32
+    }
+
     /// Whether the file of `entry` was recorded before the second in which the index was written.
     pub(crate) fn is_older(&self, entry: &IndexEntry) -> bool {
         entry.mtime_sec < self.index_seconds
