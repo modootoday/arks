@@ -875,15 +875,20 @@ fn cmd_ws_exec(args: &[String]) -> CliResult<()> {
                 &live_hex[..8.min(live_hex.len())]
             )));
         }
-        if !skip_hooks
-            && let Err(hook_err) = run_ws_commit_hooks(&mut repo, &ws_id, &mem, &mut commit_msg)
-        {
-            // No commit is written; the pending changes stay for a later commit.
-            rec.in_memory = Some(mem);
-            save_workspace_record(repo.common_dir(), &rec)
-                .map_err(|e| CliError::Msg(e.to_string()))?;
-            return Err(hook_err);
-        }
+        let ready = match skip_hooks {
+            true => Ok(()),
+            false => run_ws_commit_hooks(&mut repo, &ws_id, &mem, &mut commit_msg),
+        };
+        let index = match ready.and_then(|()| colocated::hold_workspace_index(&repo, &ws_id)) {
+            Ok(index) => index,
+            Err(error) => {
+                // No commit is written; the pending changes stay for a later commit.
+                rec.in_memory = Some(mem);
+                save_workspace_record(repo.common_dir(), &rec)
+                    .map_err(|e| CliError::Msg(e.to_string()))?;
+                return Err(error);
+            }
+        };
         let sig = default_signature(&repo);
         let actor = default_actor();
         let (new_oid, env) = mem
@@ -931,6 +936,7 @@ fn cmd_ws_exec(args: &[String]) -> CliResult<()> {
         rec.current_commit_oid = new_oid.to_hex();
         rec.in_memory = Some(mem);
         save_workspace_record(repo.common_dir(), &rec).map_err(|e| CliError::Msg(e.to_string()))?;
+        drop(index);
         drop(_ws_lock);
         if !skip_hooks {
             let hook_repo = ws_commit_hook_repo(&repo, &ws_id);

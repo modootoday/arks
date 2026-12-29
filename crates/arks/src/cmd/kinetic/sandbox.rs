@@ -819,6 +819,7 @@ fn cmd_sandbox_commit(args: &[String]) -> CliResult<()> {
         mem.overlay.clear();
         (oid, env.change_uid.to_base32())
     } else if let Some(ref root) = rec.root_path {
+        let _index = colocated::hold_workspace_index(&repo, id)?;
         let new_tree = write_dir_to_tree(&mut repo, Path::new(root), Some(&parent_oid), Some(id))?;
         let uid = ChangeUid::generate();
         let formatted_msg = if msg.ends_with('\n') {

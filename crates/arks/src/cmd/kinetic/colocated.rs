@@ -123,12 +123,7 @@ pub fn sync_index_to_tree_oid_at_with_trust(
     let oid_kind = repo.oid_kind();
     let flat = flatten_tree_local(repo, oid_kind, *tree_oid)?;
 
-    let (_lock, existing_index) = if index_path == repo.index_path() {
-        let (lock, index) = arks_kinetic::lock_and_read_index(index_path, oid_kind)?;
-        (Some(lock), index)
-    } else {
-        (None, Index::read_path(index_path, oid_kind).ok())
-    };
+    let (_lock, existing_index) = arks_kinetic::lock_and_read_index(index_path, oid_kind)?;
     let index_mtime_sec = fs::metadata(index_path)
         .ok()
         .map(|m| file_times(&m).2)
@@ -1647,6 +1642,20 @@ pub fn linked_worktree_admin_dir(repo: &Repository, ws_id: &str) -> PathBuf {
     repo.common_dir()
         .join("worktrees")
         .join(format!("arks-{ws_id}"))
+}
+
+/// Hold the index of a workspace that has a linked work tree. Taken before the commit is made: a
+/// lock that stays ends the command there.
+pub fn hold_workspace_index(
+    repo: &Repository,
+    ws_id: &str,
+) -> CliResult<Option<arks_index::IndexLockGuard>> {
+    let admin = linked_worktree_admin_dir(repo, ws_id);
+    if !admin.is_dir() {
+        return Ok(None);
+    }
+    let (lock, _) = arks_kinetic::lock_and_read_index(&admin.join("index"), repo.oid_kind())?;
+    Ok(Some(lock))
 }
 
 /// Inspect `$GIT_COMMON_DIR/worktrees/arks-<ws_id>` and return live linked-worktree

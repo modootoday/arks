@@ -127,6 +127,67 @@ fn what_is_staged_during_the_wait_stays_staged() {
     });
 }
 
+/// `g` is changed in the workspace `w`, and the lock of its index is there. Gives the directory of
+/// the workspace, the lock and the running commit.
+fn commit_in_a_locked_workspace(tmp: &Path, name: &str) -> (PathBuf, PathBuf, Child) {
+    let dir = repository(&tmp.join(name));
+    let tree = tmp.join(format!("{name}-w"));
+    let place = tree.to_str().unwrap();
+    ok(&dir, &["ws", "spawn", "w", "--cow", "--dir", place]);
+    let git_dir = ok(&tree, &["rev-parse", "--absolute-git-dir"]);
+    let lock = Path::new(git_dir.trim()).join("index.lock");
+    fs::File::create_new(&lock).unwrap();
+    let write = ["ws", "exec", "w", "--write", "g", "--content", "2\n"];
+    let commit = [&write[..], &["--commit", "-m", "x"]].concat();
+    let child = arks(&dir, &commit).spawn().unwrap();
+    (tree, lock, child)
+}
+
+#[test]
+fn a_commit_in_a_workspace_waits_for_its_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (tree, lock, child) = commit_in_a_locked_workspace(tmp.path(), "a");
+    std::thread::sleep(Duration::from_secs(1));
+    fs::remove_file(&lock).unwrap();
+    done(child.wait_with_output().unwrap(), "ws exec");
+    let blob = ok(&tree, &["hash-object", "g"]);
+    let entry = ok(&tree, &["ls-files", "-s", "g"]);
+    assert!(entry.contains(blob.trim()), "{entry}");
+    assert_eq!(ok(&tree, &["diff", "--cached", "--name-only"]), "");
+    assert_eq!(ok(&tree, &["log", "-1", "--format=%s"]), "x\n");
+    assert!(!lock.exists());
+}
+
+/// No commit is made beside a lock that stays, and the next try makes it.
+#[test]
+fn a_commit_in_a_workspace_ends_beside_a_lock_that_stays() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (tree, lock, child) = commit_in_a_locked_workspace(tmp.path(), "a");
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(128), "{out:?}");
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("index.lock"), "{error}");
+    let dir = tmp.path().join("a");
+    let subjects = ["log", "-1", "--format=%s"];
+    assert_eq!(ok(&tree, &subjects), ok(&dir, &subjects));
+    assert_eq!(ok(&tree, &["diff", "--cached", "--name-only"]), "");
+    fs::remove_file(&lock).unwrap();
+    ok(&dir, &["ws", "exec", "w", "--commit", "-m", "x"]);
+    assert_eq!(ok(&tree, &subjects), "x\n");
+    assert_eq!(ok(&tree, &["show", ":g"]), "2\n");
+
+    fs::write(tree.join("g"), "3\n").unwrap();
+    fs::File::create_new(&lock).unwrap();
+    let sandbox = ["sandbox", "commit", "w", "-m", "y"];
+    let out = arks(&dir, &sandbox).output().unwrap();
+    assert_eq!(out.status.code(), Some(128), "{out:?}");
+    assert_eq!(ok(&tree, &subjects), "x\n");
+    fs::remove_file(&lock).unwrap();
+    ok(&dir, &sandbox);
+    assert_eq!(ok(&tree, &subjects), "y\n");
+    assert_eq!(ok(&tree, &["show", ":g"]), "3\n");
+}
+
 /// The branches and lanes, the files and the index are as before when the lock stays.
 #[test]
 fn a_lock_that_stays_ends_the_command_before_anything_moves() {

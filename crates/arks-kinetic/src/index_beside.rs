@@ -10,7 +10,7 @@ use arks_repo::Repository;
 use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 thread_local! {
     static NOTED: RefCell<Option<(PathBuf, Vec<u8>)>> = const { RefCell::new(None) };
@@ -61,6 +61,21 @@ pub fn lock_and_read_index(
     Ok((lock, Index::read_path(index_path, kind).ok()))
 }
 
+/// The index for a scan of the work tree, and its time in seconds: 0 without an index. A scan
+/// takes no lock, since commands that only show something and commands that run hooks, which may
+/// stage, scan too. So the time is asked for first: with that of a later index an edit that is
+/// as old as the entry could pass for no change
+/// ([racy-git](https://git-scm.com/docs/racy-git)).
+pub(crate) fn read_index_and_time(index_path: &Path, kind: OidKind) -> (u32, Option<Index>) {
+    time_before(index_path, || Index::read_path(index_path, kind).ok())
+}
+
+fn time_before<T>(index_path: &Path, read: impl FnOnce() -> T) -> (u32, T) {
+    let time = fs::metadata(index_path).and_then(|m| m.modified()).ok();
+    let since = time.and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+    (since.map_or(0, |d| d.as_secs() as u32), read())
+}
+
 /// Another writer gets up to five seconds to finish.
 fn wait_for_index_lock(index_path: &Path) -> Result<IndexLockGuard, IndexError> {
     let started = Instant::now();
@@ -74,5 +89,27 @@ fn wait_for_index_lock(index_path: &Path) -> Result<IndexLockGuard, IndexError> 
             }
             lock => return lock,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::time_before;
+    use std::fs;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    /// Another command writes the index while it is read: the time is the earlier one.
+    #[test]
+    fn the_time_of_the_index_is_from_before_the_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = dir.path().join("index");
+        let written_at = |seconds: u64| {
+            fs::write(&index, "index").unwrap();
+            let file = fs::File::options().write(true).open(&index).unwrap();
+            let time = UNIX_EPOCH + Duration::from_secs(seconds);
+            file.set_modified(time).unwrap();
+        };
+        assert_eq!(time_before(&index, || written_at(1000)).0, 0);
+        assert_eq!(time_before(&index, || written_at(2000)).0, 1000);
     }
 }
