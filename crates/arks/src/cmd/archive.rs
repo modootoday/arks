@@ -14,8 +14,8 @@ mod output;
 mod selected;
 
 use self::output::Output;
-use self::selected::{Place, Selected};
-use crate::cmd::attr::{AttrValue, Attributes};
+use self::selected::{Place, Selected, is_left_out};
+use crate::cmd::attr::Attributes;
 use crate::cmd::opt_parse::{Mode, OptDef, Takes::*, o, parse};
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
@@ -161,7 +161,7 @@ fn archive_bytes(
     collect_attribute_files(repo, &tree, "", &mut attr_files)?;
     let info = repo.common_dir().join("info").join("attributes");
     let attrs = Attributes::from_texts(&attr_files, Some(&info));
-    if let Some((top, base)) = selected.tree(repo, &tree)? {
+    if let Some((top, base)) = selected.tree(repo, &tree, &attrs)? {
         let above = &mut Vec::new();
         collect_tree(
             repo,
@@ -363,7 +363,7 @@ fn collect_tree(
             true => attrs.for_directory(&rel),
             false => attrs.for_path(&rel),
         };
-        if matches!(states.get("export-ignore"), Some(AttrValue::Set)) {
+        if is_left_out(&states) {
             if !is_directory {
                 out.append(above);
             }
