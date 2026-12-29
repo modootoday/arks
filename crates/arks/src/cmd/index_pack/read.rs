@@ -88,8 +88,7 @@ fn bytes(o: &Opts) -> CliResult<Vec<u8>> {
     match &o.pack {
         Some(pack) if !o.stdin || o.verify => {
             let file = fs::File::open(pack).map_err(|e| {
-                let text = e.to_string();
-                let reason = text.split(" (os error").next().unwrap_or(&text);
+                let reason = crate::cmd::mail::plain_io(&e);
                 CliError::fatal(format!("could not open '{pack}' for reading: {reason}"))
             })?;
             file.take(limit).read_to_end(&mut bytes)?;
