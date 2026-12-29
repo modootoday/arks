@@ -838,9 +838,10 @@ fn tool_sandbox_promote(ctx: &McpContext, args: &Map<String, Value>) -> Result<V
     let base_commit_oid = Oid::from_hex(&rec.current_commit_oid).map_err(exec_err)?;
     let base_c = Commit::decode(&repo.get_object(&base_commit_oid).map_err(exec_err)?.payload)
         .map_err(exec_err)?;
-    let preview_tree = if let Some(ref mem) = rec.in_memory
-        && !mem.overlay.is_empty()
-    {
+    // The overlay of a workspace with a directory is a record; its files are in the directory.
+    let overlay = rec.in_memory.as_ref();
+    let overlay = overlay.filter(|mem| rec.directory().is_none() && !mem.overlay.is_empty());
+    let preview_tree = if let Some(mem) = overlay {
         let (fmt, oid_kind) = (repo.object_format(), repo.oid_kind());
         apply_overlay_to_tree(&mut repo, fmt, oid_kind, base_c.tree, &mem.overlay)
             .map_err(exec_err)?
@@ -861,9 +862,7 @@ fn tool_sandbox_promote(ctx: &McpContext, args: &Map<String, Value>) -> Result<V
     enforce_mcp_lease(&repo, &actor, &promote_paths, Some(&base_change_uid))?;
 
     let mut commit_oid = base_commit_oid;
-    if let Some(ref mem) = rec.in_memory
-        && !mem.overlay.is_empty()
-    {
+    if let Some(mem) = overlay {
         let sig = mcp_signature(&repo, Some(&actor));
         let emit_trailer = colocated::should_emit_change_id_trailer(&repo);
         let uid =

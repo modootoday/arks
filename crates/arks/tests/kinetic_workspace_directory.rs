@@ -308,6 +308,26 @@ fn promote_over_mcp_keeps_what_was_written_last() {
     assert!(!tree.exists());
 }
 
+/// An edit of `ws exec` that was taken back in the directory is not promoted.
+#[test]
+fn promote_over_mcp_does_not_bring_back_an_edit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("a");
+    repository(&repo);
+    let tree = workspace(&repo);
+    for name in ["g", "h"] {
+        let write = ["ws", "exec", "w", "--write", name, "--content", "4\n"];
+        ok(&repo, &write);
+    }
+    ok(&tree, &["checkout", "-q", "--", "g"]);
+    fs::remove_file(tree.join("h")).unwrap();
+    let name = serde_json::json!({ "name": "w" });
+    let reply = tool(&repo, "arks_sandbox_promote", name);
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(ok(&repo, &["show", "HEAD:g"]), "2\n");
+    assert_eq!(ok(&repo, &FILES), "g\nin/f\nout/f\n");
+}
+
 /// The same without a directory. Over MCP the promotion commits what was written.
 #[test]
 fn promote_keeps_what_is_not_committed_in_memory() {
