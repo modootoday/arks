@@ -676,14 +676,15 @@ fn cmd_sandbox_write(args: &[String]) -> CliResult<()> {
         InMemoryWorkspace::normalize_path(rel_path).map_err(|e| CliError::Msg(e.to_string()))?;
     let directory = rec.directory().map(Path::to_path_buf);
     if directory.is_none() && rec.in_memory.is_none() {
-        let _ = repo;
         return Err(CliError::Msg(format!(
             "sandbox `{id}` has no storage backing"
         )));
     }
-    if let Some(ref mut mem) = rec.in_memory {
+    if let Some(mut mem) = rec.in_memory.take() {
+        ws_directory::note(&repo, &rec, &mut mem);
         mem.write_file(&norm, body.as_bytes().to_vec(), TreeMode::File)
             .map_err(|e| CliError::Msg(e.to_string()))?;
+        rec.in_memory = Some(mem);
         save_workspace_record(kstore.common_dir(), &rec)
             .map_err(|e| CliError::Msg(e.to_string()))?;
     }
@@ -770,10 +771,11 @@ fn cmd_sandbox_commit(args: &[String]) -> CliResult<()> {
         .ok()
         .map(|e| e.change_uid.to_base32());
 
-    if rec.directory().is_some() {
-        // What `ws exec` wrote is in the directory too, beside the edits made there.
-        rec.in_memory = None;
-    }
+    // The files of a directory are committed, not the overlay of `ws exec`.
+    let beside = match rec.directory() {
+        Some(_) => rec.in_memory.take(),
+        None => None,
+    };
     let (new_oid, change_uid_b32) = if let Some(ref mut mem) = rec.in_memory {
         let base_tree =
             Oid::from_hex(&mem.base_tree_oid).map_err(|e| CliError::Msg(e.to_string()))?;
@@ -828,11 +830,7 @@ fn cmd_sandbox_commit(args: &[String]) -> CliResult<()> {
     } else if let Some(ref root) = rec.root_path {
         let root = Path::new(root);
         let _index = colocated::hold_workspace_index(&repo, id)?;
-        // A commit made in the directory itself stays below this one.
-        let parent_oid = colocated::linked_worktree_info_for_workspace(&repo, id)
-            .and_then(|info| Oid::from_hex(&info.head_oid?).ok())
-            .unwrap_or(parent_oid);
-        let outside = ws_directory::outside(&repo, id)?;
+        let (parent_oid, outside) = ws_directory::prepare(&repo, &rec, root, beside.as_ref())?;
         let new_tree = write_dir_to_tree(&mut repo, root, &parent_oid, id, &outside)?;
         let uid = ChangeUid::generate();
         let formatted_msg = if msg.ends_with('\n') {

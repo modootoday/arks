@@ -33,7 +33,7 @@ pub mod undo_op;
 pub mod user_staging;
 pub mod ws;
 mod ws_changes;
-mod ws_directory;
+pub(crate) mod ws_directory;
 pub(crate) mod ws_submodules;
 
 use crate::cmd::shared::committer_signature;

@@ -49,6 +49,10 @@ pub struct InMemoryWorkspace {
     pub base_tree_oid: String,
     pub change_uid: String,
     pub overlay: BTreeMap<String, OverlayEdit>,
+    /// Every edit of the overlay was written into the directory of the workspace too. Not in a
+    /// record of 2.2.5 and before, where an edit can be in the overlay alone.
+    #[serde(default)]
+    pub on_disk: bool,
 }
 
 impl InMemoryWorkspace {
@@ -74,6 +78,7 @@ impl InMemoryWorkspace {
             base_tree_oid: commit.tree.to_hex(),
             change_uid: ChangeUid::generate().to_base32(),
             overlay: BTreeMap::new(),
+            on_disk: false,
         })
     }
 

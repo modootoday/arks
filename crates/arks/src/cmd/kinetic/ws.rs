@@ -776,6 +776,8 @@ fn cmd_ws_exec(args: &[String]) -> CliResult<()> {
         }
     };
 
+    ws_directory::note(&repo, &rec, &mut mem);
+
     if let Some(p) = read_path {
         let data = mem
             .read_file(&repo, &p)
@@ -941,7 +943,7 @@ fn cmd_ws_exec(args: &[String]) -> CliResult<()> {
 }
 
 /// Verify `norm_rel` resolves strictly within `root` without traversing any symlink escaping `root`.
-fn ensure_within_workspace_root(root: &Path, norm_rel: &str) -> CliResult<PathBuf> {
+pub(super) fn ensure_within_workspace_root(root: &Path, norm_rel: &str) -> CliResult<PathBuf> {
     let canon_root = fs::canonicalize(root).map_err(|e| CliError::Msg(e.to_string()))?;
     let mut cur = canon_root.clone();
     for comp in Path::new(norm_rel).components() {

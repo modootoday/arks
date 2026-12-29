@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn ok(dir: &Path, args: &[&str]) -> String {
+fn arks(dir: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_arks"));
     command.current_dir(dir).args(args).env("HOME", dir);
     for (name, value) in [
@@ -19,7 +19,18 @@ fn ok(dir: &Path, args: &[&str]) -> String {
     ] {
         command.env(name, value);
     }
-    let out = command.output().unwrap();
+    command
+}
+
+/// The words of a command that ends with 1.
+fn refused(dir: &Path, args: &[&str]) -> String {
+    let out = arks(dir, args).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
+    String::from_utf8(out.stderr).unwrap()
+}
+
+fn ok(dir: &Path, args: &[&str]) -> String {
+    let out = arks(dir, args).output().unwrap();
     let error = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{args:?}: {:?} {error}", out.status);
     String::from_utf8(out.stdout).unwrap()
@@ -134,4 +145,80 @@ fn a_workspace_in_memory_commits_its_own_files() {
     let commit = &text[at..at + 40];
     assert_eq!(ok(&repo, &["show", &format!("{commit}:g")]), "2\n");
     assert_eq!(ok(&repo, &["show", &format!("{commit}:s")]), "s");
+}
+
+/// Give the workspace `w` the record of 2.2.5 after `sandbox write`: `edits` are in the overlay
+/// alone.
+fn overlay_of_2_2_5(repo: &Path, edits: serde_json::Value) {
+    ok(repo, &["ws", "exec", "w", "--read", "g"]);
+    let place = repo.join(".git/arks/kinetic/workspaces/w.json");
+    let text = fs::read_to_string(&place).unwrap();
+    let mut record: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let memory = record["in_memory"].as_object_mut().unwrap();
+    memory.remove("on_disk").unwrap();
+    memory["overlay"] = edits;
+    fs::write(&place, serde_json::to_string_pretty(&record).unwrap()).unwrap();
+}
+
+fn put(text: &str) -> serde_json::Value {
+    serde_json::json!({ "Put": { "mode": "100644", "bytes": text.as_bytes() } })
+}
+
+#[test]
+fn edits_in_the_overlay_alone_are_written_and_committed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("a");
+    repository(&repo);
+    let tree = workspace(&repo);
+    let edits = serde_json::json!({ "g": put("3\n"), "d/new": put("n\n"), "out/f": "Delete" });
+    overlay_of_2_2_5(&repo, edits);
+    fs::write(tree.join("in/f"), "4\n").unwrap();
+    ok(&repo, &["sandbox", "commit", "w", "-m", "y"]);
+    assert_eq!(ok(&tree, &["show", "HEAD:g"]), "3\n");
+    assert_eq!(ok(&tree, &["show", "HEAD:in/f"]), "4\n");
+    assert_eq!(ok(&tree, &FILES), "d/new\ng\nin/f\n");
+    assert_eq!(fs::read_to_string(tree.join("g")).unwrap(), "3\n");
+    assert_eq!(ok(&tree, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn an_edit_in_the_overlay_alone_does_not_replace_one_in_the_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("a");
+    repository(&repo);
+    let tree = workspace(&repo);
+    let edits = serde_json::json!({ "g": put("3\n"), "new": put("n\n") });
+    overlay_of_2_2_5(&repo, edits);
+    fs::write(tree.join("g"), "4\n").unwrap();
+    let error = refused(&repo, &["sandbox", "commit", "w", "-m", "y"]);
+    assert!(error.contains("\n  g\n"), "{error}");
+    assert_eq!(fs::read_to_string(tree.join("g")).unwrap(), "4\n");
+    assert!(!tree.join("new").exists());
+    assert_eq!(ok(&tree, &["log", "-1", "--format=%s"]), "x\n");
+
+    // The way on that the error names.
+    assert_eq!(ok(&repo, &["ws", "exec", "w", "--read", "g"]), "3\n");
+    ok(&repo, &["sandbox", "write", "w", "g", "--content", "5\n"]);
+    ok(&repo, &["sandbox", "commit", "w", "-m", "y"]);
+    assert_eq!(ok(&tree, &["show", "HEAD:g"]), "5\n");
+    assert_eq!(ok(&tree, &["show", "HEAD:new"]), "n\n");
+}
+
+/// 2.2.5 made the commit from the overlay, and the directory stayed behind.
+#[test]
+fn a_commit_that_is_not_in_the_directory_is_not_dropped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("a");
+    repository(&repo);
+    let tree = workspace(&repo);
+    overlay_of_2_2_5(&repo, serde_json::json!({}));
+    fs::write(tree.join("new"), "n\n").unwrap();
+    ok(&tree, &["reset", "-q", "--hard", "HEAD~1"]);
+    let error = refused(&repo, &["sandbox", "commit", "w", "-m", "y"]);
+    let commit = error.split_whitespace().last().unwrap();
+    assert!(error.contains("merge it there first"), "{error}");
+    ok(&tree, &["merge", "-q", commit]);
+    ok(&repo, &["sandbox", "commit", "w", "-m", "y"]);
+    assert_eq!(ok(&tree, &["log", "-3", "--format=%s"]), "y\nx\none\n");
+    assert_eq!(ok(&tree, &["show", "HEAD:new"]), "n\n");
 }

@@ -12,7 +12,7 @@ use crate::cmd::kinetic::undo_op::undo_steps_in_repo;
 use crate::cmd::kinetic::ws_submodules::cleanup_workspace_submodule_keeps;
 use crate::cmd::kinetic::{
     build_revset_ctx, colocated, default_actor, flatten_tree_local, load_view_and_dag,
-    resolve_single_rev, restack_mutable_descendants,
+    resolve_single_rev, restack_mutable_descendants, ws_directory,
 };
 use crate::cmd::mcp::protocol::{
     query_conflict_list, query_diff, query_lane_list, query_lane_status, query_lease_check,
@@ -778,7 +778,6 @@ fn tool_sandbox_write(ctx: &McpContext, args: &Map<String, Value>) -> Result<Val
     let (repo, kstore, _) = open_kinetic_for_write(&ctx.repo_path, false, &default_actor())?;
     let mut rec = load_workspace_record(kstore.common_dir(), name)
         .map_err(|_| ToolError::Exec(format!("sandbox `{name}` not found")))?;
-    let _ = repo;
     let place = match rec.directory() {
         Some(root) => Some(resolve_confined_path(root, &norm, true)?),
         None if rec.in_memory.is_some() => None,
@@ -788,9 +787,11 @@ fn tool_sandbox_write(ctx: &McpContext, args: &Map<String, Value>) -> Result<Val
             )));
         }
     };
-    if let Some(ref mut mem) = rec.in_memory {
+    if let Some(mut mem) = rec.in_memory.take() {
+        ws_directory::note(&repo, &rec, &mut mem);
         mem.write_file(&norm, content.as_bytes().to_vec(), TreeMode::File)
             .map_err(exec_err)?;
+        rec.in_memory = Some(mem);
         save_workspace_record(kstore.common_dir(), &rec).map_err(exec_err)?;
     }
     if let Some(full) = place {
