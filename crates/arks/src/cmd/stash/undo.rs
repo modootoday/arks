@@ -48,7 +48,7 @@ pub(super) fn undo(
     let changed = add(repo, work, &mut now, &added, records)?;
     let differs = |path: &&String| side(now.get(*path)) != head.get(*path).copied();
     let undone: Vec<&String> = matched.iter().filter(differs).collect();
-    let eol_cfg = EolConfig::load(repo.common_dir());
+    let eol_cfg = EolConfig::load(repo.git_dir());
     let refusal = refusal(repo, work, &now, &undone)?;
     if refusal.is_none() {
         // What is not in `HEAD` goes first, and makes room.
@@ -133,7 +133,7 @@ fn add(
     added: &HashSet<String>,
     records: FileRecords,
 ) -> CliResult<bool> {
-    let eol_cfg = EolConfig::load(repo.common_dir());
+    let eol_cfg = EolConfig::load(repo.git_dir());
     let flags = stash_repo_flags(repo);
     let mut changed = false;
     for path in added {
@@ -194,7 +194,7 @@ pub(super) fn keep_index(
     o: &PushOpts,
     spec: Option<&Pathspec>,
 ) -> CliResult<()> {
-    let eol_cfg = EolConfig::load(repo.common_dir());
+    let eol_cfg = EolConfig::load(repo.git_dir());
     let attributes = pathspec_args::attributes(repo, work, stashed);
     let mut entries = by_path(stashed);
     let mut now = read_index(repo)?;

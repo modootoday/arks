@@ -112,7 +112,7 @@ pub(super) fn parse_opts(args: &[String], cmd: &str) -> CliResult<ParsedLogOpts>
     let remerge_patch = head.iter().any(|a| a == "--remerge-diff");
     let repo = open_repo().ok();
     let cfg = match &repo {
-        Some(r) => arks_config::ConfigSet::load(Some(r.common_dir())),
+        Some(r) => arks_config::ConfigSet::load(Some(r.git_dir())),
         None => arks_config::ConfigSet::load(None),
     };
     let mut chosen = Chosen::from_config(&cfg)?;

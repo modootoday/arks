@@ -390,8 +390,8 @@ fn prepare_message(
 /// the editor adds at the end starts a paragraph of its own. `commit.status = false` leaves
 /// out the notes, and with them the empty line.
 fn offered(repo: &Repository, message: String) -> String {
-    let has_notes = arks_config::ConfigSet::load(Some(repo.common_dir())).get_bool("commit.status")
-        != Some(false);
+    let has_notes =
+        arks_config::ConfigSet::load(Some(repo.git_dir())).get_bool("commit.status") != Some(false);
     match sequence_editor_plain() {
         Some(_) if has_notes => crate::cmd::commit::with_notes(&message, Cleanup::Strip),
         _ => message,

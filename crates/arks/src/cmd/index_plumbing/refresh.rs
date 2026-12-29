@@ -29,7 +29,7 @@ enum Found {
 impl Ui<'_> {
     pub(super) fn refresh(&mut self, really: bool) -> CliResult<()> {
         let trusted = TrustedModes::of(self.repo);
-        let eol_cfg = EolConfig::load(self.repo.common_dir());
+        let eol_cfg = EolConfig::load(self.repo.git_dir());
         let mut lines = Vec::new();
         let mut unmerged = BTreeSet::new();
         for e in &mut self.index.entries {

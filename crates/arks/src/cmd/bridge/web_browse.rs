@@ -72,7 +72,7 @@ pub fn cmd_web_browse(args: &[String]) -> CliResult<()> {
     }
     let browser = p.value("browser").or_else(|| p.value("tool"));
     let repo = crate::util::open_repo().ok();
-    let cfg = ConfigSet::load(repo.as_ref().map(|r| r.common_dir()));
+    let cfg = ConfigSet::load(repo.as_ref().map(|r| r.git_dir()));
     browse(&cfg, browser, p.value("config").as_deref(), &urls)
 }
 

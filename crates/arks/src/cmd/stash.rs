@@ -280,7 +280,7 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
         index.entries.iter().map(|e| e.path.clone()).collect();
     crate::cmd::operation::refuse_conflicts(&index)?;
     let (i_tree, missing) = index_tree(repo, &index.entries)?;
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
     let flags = stash_repo_flags(repo);
     // Work-tree state of tracked files (deleted files drop out); outside the
     // pathspec, and with --staged, the index state is kept.
@@ -447,7 +447,7 @@ fn checkout_blob(
                     fs::write(&abs, &payload)?;
                 }
             } else {
-                let out = eol_cfg.normalize_checkout(work, repo.common_dir(), path, &payload);
+                let out = eol_cfg.normalize_checkout(work, repo.git_dir(), path, &payload);
                 fs::write(&abs, out.as_ref())?;
                 crate::cmd::merge_helpers::set_exec(&abs, mode)?;
             }
@@ -507,7 +507,7 @@ fn stash_push(o: &PushOpts) -> CliResult<()> {
             .iter()
             .map(|e| (e.path.clone(), e.clone()))
             .collect();
-        let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+        let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
         let (check_filemode, check_symlinks) = stash_repo_flags(&repo);
         for p in &c.tracked {
             let h = head_entries.get(p).copied();
@@ -733,7 +733,7 @@ fn stash_show(args: &[String]) -> CliResult<()> {
     let mut a = p.unknown();
     if a.is_empty() {
         // stash.showStat / stash.showPatch, both defaulting to the stat view.
-        let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
         let yes = |k: &str, d: bool| {
             cfg.get(k)
                 .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"))
@@ -760,7 +760,7 @@ pub(crate) fn holds_another_blob(
     path: &str,
     expected: (Oid, u32),
 ) -> CliResult<bool> {
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
     let (filemode, symlinks) = stash_repo_flags(repo);
     worktree_differs(
         repo,

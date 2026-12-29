@@ -575,7 +575,7 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
         .collect();
     touched.sort();
     touched.dedup();
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
     let mut dirty = Vec::new();
     for p in &touched {
         let entry = index
@@ -600,7 +600,7 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
         return Err(left::edits_in_the_way(op, dirty));
     }
     let desc = describe(&repo, oid, &c);
-    let style = arks_config::ConfigSet::load(Some(repo.common_dir()))
+    let style = arks_config::ConfigSet::load(Some(repo.git_dir()))
         .get("merge.conflictStyle")
         .unwrap_or_default();
     let mut favor = Favor::None;

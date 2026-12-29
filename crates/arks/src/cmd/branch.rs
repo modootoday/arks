@@ -763,8 +763,8 @@ pub(crate) fn restore_paths_mode(
     src_map.retain(|path, _| !not_given.contains(path));
     let to_index = staged.then_some(&mut index);
     unmerged.settle(&repo, how, overlay, &mut matched, &mut src_map, to_index)?;
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
-    let symlinks_enabled = arks_config::ConfigSet::load(Some(repo.common_dir()))
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
+    let symlinks_enabled = arks_config::ConfigSet::load(Some(repo.git_dir()))
         .get_bool("core.symlinks")
         .unwrap_or(true);
     let mut written = Vec::new();
@@ -820,7 +820,7 @@ pub(crate) fn restore_paths_mode(
                         let payload =
                             arks_remote::smudge_worktree_blob(&repo, &work, &rel, &blob.payload)?;
                         let payload =
-                            eol_cfg.normalize_checkout(&work, repo.common_dir(), &rel, &payload);
+                            eol_cfg.normalize_checkout(&work, repo.git_dir(), &rel, &payload);
                         fs::write(&abs, payload.as_ref())?;
                         #[cfg(unix)]
                         {

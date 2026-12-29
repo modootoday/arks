@@ -405,7 +405,7 @@ fn message_seed(repo: &Repository, o: &Opts, prev: Option<&Commit>) -> CliResult
         }));
     }
     let template_path = o.template.clone().or_else(|| {
-        let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
         cfg.get("commit.template")
     });
     let template = match template_path {

@@ -871,7 +871,7 @@ pub(crate) fn write_worktree_file(
     }
     let blob = repo.get_object(oid)?;
     if mode == 0o120000 {
-        let symlinks_enabled = arks_config::ConfigSet::load(Some(repo.common_dir()))
+        let symlinks_enabled = arks_config::ConfigSet::load(Some(repo.git_dir()))
             .get_bool("core.symlinks")
             .unwrap_or(true);
         if symlinks_enabled {

@@ -684,7 +684,7 @@ pub fn cmd_check_ignore(args: &[String]) -> CliResult<()> {
     }
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
-    let quote_high = arks_config::ConfigSet::load(Some(repo.common_dir()))
+    let quote_high = arks_config::ConfigSet::load(Some(repo.git_dir()))
         .get_bool("core.quotePath")
         .unwrap_or(true);
     let tracked: HashSet<String> = if no_index {

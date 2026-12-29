@@ -82,7 +82,7 @@ pub(super) fn apply_tracked(
     } else {
         let merged = read_index(repo)?;
         let mut index = unstaged(before, merged);
-        let eol_cfg = EolConfig::load(repo.common_dir());
+        let eol_cfg = EolConfig::load(repo.git_dir());
         restore_staged(repo, &work, &staged, &eol_cfg, &mut index)?;
         sort_entries(&mut index.entries);
         write_index(repo, &index)?;

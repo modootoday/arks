@@ -485,7 +485,7 @@ fn merge_heads(
         merge_args.push(msg);
     }
     merge_args.extend(heads.iter().map(|h| h.oid.to_hex()));
-    let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let config = arks_config::ConfigSet::load(Some(repo.git_dir()));
     crate::cmd::merge::merge_after(Vec::new(), &merge_args, &config)
 }
 
@@ -668,7 +668,7 @@ fn refuse_dirty_for_rebase(repo: &arks_repo::Repository, autostash: bool) -> Cli
             .is_none_or(|f| f.oid != e.oid || f.mode != e.mode)
     });
     staged |= head.len() != index.entries.iter().filter(|e| e.stage() == 0).count();
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
     let unstaged = index.entries.iter().filter(|e| e.stage() == 0).any(|e| {
         !worktree_clean(repo, &work, &eol_cfg, records, &e.path, Some(e)).unwrap_or(false)
     });

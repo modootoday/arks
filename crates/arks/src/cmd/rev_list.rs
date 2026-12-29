@@ -306,7 +306,7 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
     let mut chosen = Chosen::none();
     let is_named = |a: &String| a.starts_with("--pretty") || a.starts_with("--format");
     if head.iter().any(|a| is_named(a) || a == "--oneline") {
-        let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        let config = arks_config::ConfigSet::load(Some(repo.git_dir()));
         chosen.take(&mut head, &config)?;
     }
     let default_abbrev = crate::cmd::shared::default_abbrev_len(&repo);

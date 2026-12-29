@@ -137,7 +137,7 @@ pub(crate) fn edited(repo: &Repository, work: &Path, e: &IndexEntry) -> CliResul
     }
     let raw = fs::read(&abs)?;
     let filtered = apply_clean_filter(work, &e.path, &raw)?;
-    let stored = EolConfig::load(repo.common_dir()).worktree_blob_oid(
+    let stored = EolConfig::load(repo.git_dir()).worktree_blob_oid(
         repo,
         work,
         &e.path,

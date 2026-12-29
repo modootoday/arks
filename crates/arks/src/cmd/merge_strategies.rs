@@ -522,7 +522,7 @@ pub(crate) fn recursive(
     let work = work_tree(repo)?;
     let records = crate::cmd::file_record::FileRecords::load(repo)?;
     let index = read_index(repo)?;
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
     let mut dirty: Vec<String> = o
         .keys()
         .chain(t.keys())
@@ -541,7 +541,7 @@ pub(crate) fn recursive(
             ),
         ));
     }
-    let style = arks_config::ConfigSet::load(Some(repo.common_dir()))
+    let style = arks_config::ConfigSet::load(Some(repo.git_dir()))
         .get("merge.conflictStyle")
         .unwrap_or_default();
     let labels = MergeLabels {

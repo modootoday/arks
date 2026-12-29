@@ -23,8 +23,8 @@ impl KeptLogs {
     pub(crate) fn of(repo: &Repository) -> CliResult<Self> {
         const KEY: &str = "core.logallrefupdates";
         let place = ConfigPlace::whole(repo.git_dir());
-        let settings = ConfigSet::read(Some(&place))
-            .unwrap_or_else(|_| ConfigSet::load(Some(repo.common_dir())));
+        let settings =
+            ConfigSet::read(Some(&place)).unwrap_or_else(|_| ConfigSet::load(Some(repo.git_dir())));
         let usual = match settings.get(KEY) {
             Some(value) if value.eq_ignore_ascii_case("always") => return Ok(Self::All),
             Some(value) => parse_bool(&value).ok_or_else(|| {

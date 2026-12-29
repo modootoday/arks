@@ -140,7 +140,7 @@ fn read_format(repo: &Repository, o: &mut Opts) -> CliResult<()> {
     if o.formats.is_empty() {
         return Ok(());
     }
-    let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let config = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let mut chosen = Chosen::none();
     chosen.take(&mut o.formats, &config)?;
     if !o.has_date {
@@ -321,7 +321,7 @@ fn resolve_cwd_context(repo: &Repository, o: &mut Opts) -> CliResult<()> {
 
 /// `diff.renameLimit` counts without `-l`.
 fn configured_limit(repo: &Repository, o: &mut Opts) -> CliResult<()> {
-    let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let config = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let limit = crate::cmd::diff_cmd::rename_limit(&config, "diff.renamelimit")?;
     o.diff.rename_limit = o.diff.rename_limit.or(limit);
     Ok(())

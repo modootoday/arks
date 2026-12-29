@@ -37,7 +37,7 @@ impl FileKinds {
     pub(crate) fn new(repo: Option<&Repository>) -> Self {
         let place = repo.map(|repo| {
             let work = repo.work_tree().map(Path::to_path_buf);
-            (work, repo.common_dir().to_path_buf())
+            (work, repo.git_dir().to_path_buf())
         });
         Self {
             place,
@@ -54,7 +54,7 @@ impl FileKinds {
 
     /// The driver that the attributes choose for `path` (from the top of the work tree).
     pub(crate) fn driver(&self, path: &str) -> DiffDriver {
-        let Some((work, common)) = self.place.as_ref() else {
+        let Some((work, git_dir)) = self.place.as_ref() else {
             return DiffDriver::default();
         };
         let directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
@@ -63,8 +63,8 @@ impl FileKinds {
         let attributes = found.unwrap_or_else(|| {
             // Without a work tree there are `info/attributes` and `core.attributesFile`.
             let in_work = |name: &str| std::fs::read_to_string(work.as_ref()?.join(name)).ok();
-            let top = work.as_ref().unwrap_or(common);
-            let read = Arc::new(Attributes::load_with(top, common, path, &in_work));
+            let top = work.as_ref().unwrap_or(git_dir);
+            let read = Arc::new(Attributes::load_with(top, git_dir, path, &in_work));
             known().insert(directory.to_string(), Arc::clone(&read));
             read
         });
@@ -75,18 +75,18 @@ impl FileKinds {
         match attributes.for_path(path).get("diff") {
             Some(AttrValue::Unset) => by_itself(true),
             Some(AttrValue::Set) => by_itself(false),
-            Some(AttrValue::Value(name)) => self.named(common, name),
+            Some(AttrValue::Value(name)) => self.named(git_dir, name),
             _ => DiffDriver::default(),
         }
     }
 
     /// The settings `diff.<name>.binary` and `diff.<name>.textconv`, read once.
-    fn named(&self, common: &Path, name: &str) -> DiffDriver {
+    fn named(&self, git_dir: &Path, name: &str) -> DiffDriver {
         let known = || self.drivers.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(driver) = known().get(name).cloned() {
             return driver;
         }
-        let config = arks_config::ConfigSet::load(Some(common));
+        let config = arks_config::ConfigSet::load(Some(git_dir));
         let program = config.get(&format!("diff.{name}.textconv"));
         let driver = DiffDriver {
             binary: config.get_bool(&format!("diff.{name}.binary")),

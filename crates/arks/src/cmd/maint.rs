@@ -818,7 +818,7 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
         let new_base = pack_dir.join(format!("pack-{hex}"));
         let index = PackIndex::from_entries(format, written.entries, written.checksum)?;
         let idx_bytes = index.encode()?;
-        let flush = flush_setting(Some(repo.common_dir()));
+        let flush = flush_setting(Some(repo.git_dir()));
         let pack = PackContent::Bytes(&written.pack);
         place_pack(&new_base, pack, &[], &idx_bytes, flush)?;
         old_packs::refuse_incomplete(&repo, &new_base, index.entries.len())?;

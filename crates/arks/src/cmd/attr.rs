@@ -308,7 +308,7 @@ fn has_bare_cr(data: &[u8]) -> bool {
 /// command, converting its encoding or taking back an expanded `$Id$`
 /// (gitattributes(5), `filter`, `working-tree-encoding` and `ident`).
 pub(crate) fn has_filter(repo: &arks_repo::Repository, work: &Path, rel: &str) -> bool {
-    let attrs = Attributes::load(work, repo.common_dir(), rel).for_path(rel);
+    let attrs = Attributes::load(work, repo.git_dir(), rel).for_path(rel);
     if matches!(attrs.get("ident"), Some(AttrValue::Set)) {
         return true;
     }
@@ -322,7 +322,7 @@ pub(crate) fn has_filter(repo: &arks_repo::Repository, work: &Path, rel: &str) -
         return true;
     }
     value("filter").is_some_and(|name| {
-        let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
         name == "lfs"
             || ["clean", "process"].iter().any(|kind| {
                 cfg.get(&format!("filter.{name}.{kind}"))
@@ -375,8 +375,8 @@ impl EolConfig {
 
     /// The settings of `add`. With `renormalize` nothing is refused or said for `core.safecrlf`:
     /// git stages such a file whatever that says.
-    pub fn load_for_add(common_dir: &Path, renormalize: bool) -> Self {
-        let mut settings = Self::load(common_dir);
+    pub fn load_for_add(git_dir: &Path, renormalize: bool) -> Self {
+        let mut settings = Self::load(git_dir);
         if renormalize {
             settings.safecrlf = SafeCrlf::Off;
         }
@@ -444,7 +444,7 @@ impl EolConfig {
         entry_oid: Option<&arks_oid::Oid>,
         payload: &'a [u8],
     ) -> std::borrow::Cow<'a, [u8]> {
-        self.normalize_checkin_with(work, repo.common_dir(), rel, payload, || {
+        self.normalize_checkin_with(work, repo.git_dir(), rel, payload, || {
             entry_oid.is_some_and(|oid| {
                 repo.store()
                     .get_shared(oid)
@@ -527,7 +527,7 @@ impl EolConfig {
         rel: &str,
         content: &[u8],
     ) -> std::io::Result<()> {
-        let content = self.normalize_checkout(work, repo.common_dir(), rel, content);
+        let content = self.normalize_checkout(work, repo.git_dir(), rel, content);
         std::fs::write(work.join(rel), content)
     }
 

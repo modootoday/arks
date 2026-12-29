@@ -270,7 +270,7 @@ fn whitespace_rules(
             return Ok(core_rules);
         };
         let path = p.display_path();
-        let attributes = Attributes::load(work, repo.common_dir(), path).for_path(path);
+        let attributes = Attributes::load(work, repo.git_dir(), path).for_path(path);
         core_rules.with_attribute(attributes.get("whitespace"))
     };
     patches.iter().map(rules_of).collect()
@@ -473,8 +473,8 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
     let core_rules = WhitespaceRules::from_config(&config)?;
     let o = parse_opts(args, Action::from_config(&config)?)?;
     let (mut patches, ends) = read_patches(&o)?;
-    let common = open_repo().ok().map(|repo| repo.common_dir().to_owned());
-    let quote_high = arks_config::ConfigSet::load(common.as_deref()).get_bool("core.quotePath");
+    let git_dir = open_repo().ok().map(|repo| repo.git_dir().to_owned());
+    let quote_high = arks_config::ConfigSet::load(git_dir.as_deref()).get_bool("core.quotePath");
     let quote_high = quote_high.unwrap_or(true);
     let quoted = |name: &str| quote_as_set(name, quote_high);
     let rules = whitespace_rules(&patches, core_rules)?;

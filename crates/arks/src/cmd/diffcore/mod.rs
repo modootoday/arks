@@ -253,12 +253,9 @@ impl<'r> Content<'r> {
         if let Some(cached) = slot.as_ref() {
             return cached.clone();
         }
-        let computed = crate::util::work_tree(self.repo).ok().map(|work| {
-            (
-                work,
-                crate::cmd::attr::EolConfig::load(self.repo.common_dir()),
-            )
-        });
+        let computed = crate::util::work_tree(self.repo)
+            .ok()
+            .map(|work| (work, crate::cmd::attr::EolConfig::load(self.repo.git_dir())));
         *slot = Some(computed.clone());
         computed
     }

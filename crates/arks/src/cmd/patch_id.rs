@@ -387,7 +387,7 @@ fn hash_pair(content: &Content<'_>, pair: &Pair, add: &mut dyn FnMut(&[u8])) -> 
 
 pub fn cmd_patch_id(args: &[String]) -> CliResult<()> {
     let repo = crate::util::open_repo().ok();
-    let cfg = arks_config::ConfigSet::load(repo.as_ref().map(|r| r.common_dir()));
+    let cfg = arks_config::ConfigSet::load(repo.as_ref().map(|r| r.git_dir()));
     let mut mode = if cfg.get_bool("patchid.verbatim") == Some(true) {
         Mode::Verbatim
     } else if cfg.get_bool("patchid.stable") == Some(true) {

@@ -246,7 +246,7 @@ fn add_given_files(
 /// repository and written here (`-o` stays relative to this directory).
 fn remote_repo(remote: &str) -> CliResult<Repository> {
     let repo = open_repo().ok();
-    let cfg = arks_config::ConfigSet::load(repo.as_ref().map(|r| r.common_dir()));
+    let cfg = arks_config::ConfigSet::load(repo.as_ref().map(|r| r.git_dir()));
     let url = crate::cmd::fetch::configured_source(&cfg, remote)
         .map(|s| s.url)
         .unwrap_or_else(|| remote.to_string());

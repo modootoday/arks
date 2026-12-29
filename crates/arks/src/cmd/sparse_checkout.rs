@@ -181,7 +181,7 @@ fn sparse_write(pats: Option<&[String]>, cone: bool, sparse_index: Option<bool>)
     if index.version < 3 {
         index.version = 3;
     }
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
     can_come_back(&repo, &work, &rules, &index.entries)?;
     // A file goes only when the others and the index are written.
     let mut leaving = Vec::new();
@@ -295,7 +295,7 @@ fn materialize_entry(
         crate::cmd::entry_mode::write_link(repo, &abs, &payload)?;
     } else {
         let payload = arks_remote::smudge_worktree_blob(repo, work, &entry.path, &payload)?;
-        let out = eol_cfg.normalize_checkout(work, repo.common_dir(), &entry.path, &payload);
+        let out = eol_cfg.normalize_checkout(work, repo.git_dir(), &entry.path, &payload);
         fs::write(&abs, out.as_ref())?;
         #[cfg(unix)]
         if entry.mode == 0o100755 {
@@ -348,7 +348,7 @@ fn restore_sparsity(
     let _lock = crate::index_lock::hold(&repo)?;
     let records = crate::cmd::file_record::FileRecords::load(&repo)?;
     let mut index = read_index(&repo)?;
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
     let mut leaving = Vec::new();
     let mut changed = false;
     for entry in &mut index.entries {
@@ -641,7 +641,7 @@ fn sparse_disable() -> CliResult<()> {
     let work = work_tree(&repo)?;
     let had_index = repo.index_path().is_file();
     let mut index = read_index(&repo)?;
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
     for entry in &mut index.entries {
         if entry.stage() != 0 {
             continue;

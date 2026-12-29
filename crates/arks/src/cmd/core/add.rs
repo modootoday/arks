@@ -490,8 +490,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     }
     if !dirty.is_empty() {
         let objects_dir = repo.store().objects_dir().to_path_buf();
-        let common_dir = repo.common_dir().to_path_buf();
-        let eol_cfg = crate::cmd::attr::EolConfig::load_for_add(&common_dir, renormalize);
+        let eol_cfg = crate::cmd::attr::EolConfig::load_for_add(repo.git_dir(), renormalize);
         let format = repo.object_format();
         let entry_meta_of = |rel: &str| -> (Option<arks_oid::Oid>, Option<u32>) {
             let idx = stage0_exact(&index.entries, rel);
@@ -724,7 +723,7 @@ fn stage_blob_entry(
         let norm = eol_cfg.normalize_checkin_for_entry(repo, work, rel, existing_oid, &payload);
         // `core.safecrlf=true`: an irreversible conversion is refused.
         if let Some((mode, from, to)) =
-            eol_cfg.safecrlf_violation(work, repo.common_dir(), rel, &payload, norm.as_ref())
+            eol_cfg.safecrlf_violation(work, repo.git_dir(), rel, &payload, norm.as_ref())
         {
             if mode == crate::cmd::attr::SafeCrlf::Fail {
                 return Err(CliError::fatal(format!(

@@ -359,7 +359,7 @@ pub fn cmd_send_pack(args: &[String]) -> CliResult<()> {
     // --remote=<name>: refresh that remote's tracking refs for pushed refs.
     if let (Some(name), false) = (p.value("remote"), opts.dry_run) {
         let repo = open_repo()?;
-        let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
         let specs = cfg.get_all(&format!("remote.{name}.fetch"));
         let mut repo_mut = open_repo()?;
         for (u, st) in updates.iter().zip(&statuses) {

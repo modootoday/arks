@@ -474,7 +474,7 @@ pub(crate) fn index_entry_for(
 fn print_unstaged(repo: &Repository, work: &Path) -> CliResult<()> {
     let records = FileRecords::load(repo)?;
     let index = read_index(repo)?;
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
     let mut lines = Vec::new();
     for e in index.entries.iter().filter(|e| e.stage() == 0) {
         let abs = work.join(&e.path);
@@ -538,7 +538,7 @@ pub fn cmd_rm(args: &[String]) -> CliResult<()> {
         super::rm_paths::selected(&repo, &work, &index, &paths, recursive, ignore_unmatch)?;
     if !force {
         let head = head_blob_map(&repo)?;
-        let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+        let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
         let mut staged_diff = Vec::new();
         let mut local_mod = Vec::new();
         let mut both = Vec::new();
@@ -905,7 +905,7 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
     paths.extend(p.after_dashdash());
     let directories = p.on("-d") || !paths.is_empty();
     let repo = open_repo()?;
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let require_force = cfg
         .get("clean.requireForce")
         .map(|v| {
@@ -1027,8 +1027,8 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
 pub(crate) fn worktree_map(repo: &Repository, work: &Path) -> CliResult<HashMap<String, Oid>> {
     let records = FileRecords::load(repo)?;
     let index = read_index(repo)?;
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
-    let repo_cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
+    let repo_cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let check_symlinks = repo_cfg.get_bool("core.symlinks").unwrap_or(true);
     let mut out = HashMap::new();
     for e in index.entries.iter().filter(|e| e.stage() == 0) {

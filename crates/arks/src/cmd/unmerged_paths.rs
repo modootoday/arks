@@ -46,7 +46,7 @@ impl Unmerged {
         }
         let style = match p.value("conflict") {
             Some(style) => style,
-            None if p.on("merge") => ConfigSet::load(Some(open_repo()?.common_dir()))
+            None if p.on("merge") => ConfigSet::load(Some(open_repo()?.git_dir()))
                 .get("merge.conflictStyle")
                 .unwrap_or_default()
                 .to_ascii_lowercase(),

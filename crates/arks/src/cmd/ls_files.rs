@@ -523,7 +523,7 @@ pub fn cmd_ls_files(args: &[String]) -> CliResult<()> {
         }
     }
     let records = crate::cmd::file_record::FileRecords::load(&repo)?;
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
     let mut index = read_index(&repo)?;
     if let Some(t) = &o.with_tree {
         // Paths of the tree missing from the index count as present.

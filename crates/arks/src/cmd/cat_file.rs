@@ -156,7 +156,7 @@ fn apply_mailmap(mm: &Mailmap, payload: &[u8]) -> Vec<u8> {
 }
 
 fn load_mailmap(repo: &Repository) -> Mailmap {
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     Mailmap::load(repo, &cfg)
 }
 

@@ -40,7 +40,7 @@ pub fn cmd_backfill(args: &[String]) -> CliResult<()> {
         None => DEFAULT_BATCH,
     };
     let mut repo = open_repo()?;
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let sparse = p
         .flag("sparse")
         .unwrap_or_else(|| cfg.get("core.sparseCheckout").as_deref() == Some("true"));
@@ -77,7 +77,7 @@ pub fn cmd_backfill(args: &[String]) -> CliResult<()> {
 
 /// Whether a file may be missing here and be with the other side.
 pub(crate) fn is_partial_clone(repo: &arks_repo::Repository) -> bool {
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     cfg.get("extensions.partialClone").is_some() || promisor(&cfg).is_some()
 }
 

@@ -34,8 +34,7 @@ pub struct WorktreeSourceCtx {
 impl WorktreeSourceCtx {
     /// To be asked for before the index is read.
     pub fn load(repo: &Repository, work: &Path) -> CliResult<Self> {
-        let common_dir = repo.common_dir();
-        let eol_cfg = crate::cmd::attr::EolConfig::load(common_dir);
+        let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
         let trusted = crate::cmd::shared::TrustedModes::of(repo);
         let (check_filemode, check_symlinks) = (trusted.execute, trusted.links);
         Ok(Self {
@@ -372,7 +371,7 @@ mod tests {
         let entry = make_entry("run.sh", 0o100755, oid, data.len() as u32);
         let ctx = WorktreeSourceCtx {
             work: work.to_path_buf(),
-            eol_cfg: crate::cmd::attr::EolConfig::load(repo.common_dir()),
+            eol_cfg: crate::cmd::attr::EolConfig::load(repo.git_dir()),
             check_filemode: false,
             check_symlinks: true,
             records: FileRecords::load(&repo).unwrap(),

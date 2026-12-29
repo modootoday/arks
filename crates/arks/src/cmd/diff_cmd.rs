@@ -32,7 +32,7 @@ use std::path::Path;
 /// Config-driven porcelain defaults (applied before explicit options win).
 pub fn porcelain_defaults(repo: Option<&Repository>, o: &mut DiffOptions) -> CliResult<()> {
     let cfg = match repo {
-        Some(r) => arks_config::ConfigSet::load(Some(r.common_dir())),
+        Some(r) => arks_config::ConfigSet::load(Some(r.git_dir())),
         None => arks_config::ConfigSet::load(None),
     };
     porcelain_defaults_from_config(&cfg, o)

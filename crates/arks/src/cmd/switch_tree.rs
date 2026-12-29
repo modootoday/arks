@@ -301,8 +301,7 @@ pub(crate) fn two_way_switch(
             "you need to resolve your current index first".into(),
         ));
     }
-    let common_dir = repo.common_dir().to_path_buf();
-    let eol_cfg = crate::cmd::attr::EolConfig::load(&common_dir);
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
     let has_intent = index.entries.iter().any(|e| {
         e.flags_extended
             .is_some_and(|f| f & crate::cmd::core::INTENT_TO_ADD != 0)
@@ -483,7 +482,7 @@ pub(crate) fn two_way_switch(
         if f.mode == 0o120000 {
             write_link(repo, &abs, &blob.payload)?;
         } else {
-            let out = eol_cfg.normalize_checkout(work, &common_dir, &p, &blob.payload);
+            let out = eol_cfg.normalize_checkout(work, repo.git_dir(), &p, &blob.payload);
             fs::write(&abs, out.as_ref())?;
             #[cfg(unix)]
             {

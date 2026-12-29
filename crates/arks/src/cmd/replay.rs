@@ -400,7 +400,7 @@ fn materialize_tree_only_with_modes(
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
     let _lock = crate::index_lock::hold_as_read(&repo)?;
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
     let prior = read_index(&repo).unwrap_or(Index {
         version: 2,
         entries: Vec::new(),
@@ -802,7 +802,7 @@ pub(crate) fn ensure_clean(repo: &Repository) -> CliResult<HashMap<String, Oid>>
     }
     if repo.head_oid().is_ok() {
         let work = work_tree(repo)?;
-        let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+        let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
         let by_path: HashMap<&str, &IndexEntry> = index
             .entries
             .iter()

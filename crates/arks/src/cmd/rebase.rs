@@ -222,7 +222,7 @@ fn options(p: &Parsed) -> CliResult<Opts> {
     let config = arks_config::ConfigSet::load(
         open_repo()
             .ok()
-            .map(|r| r.common_dir().to_path_buf())
+            .map(|r| r.git_dir().to_path_buf())
             .as_deref(),
     );
     let truthy = |k: &str| {

@@ -404,7 +404,7 @@ fn write_porcelain_v2(
         let name = d.branch.clone().unwrap_or_else(|| "(detached)".to_string());
         writeln!(out, "# branch.head {name}")?;
         if let (Some(b), Some(h)) = (&d.branch, head) {
-            let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+            let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
             if let (Some(remote), Some(merge)) = (
                 cfg.get(&format!("branch.{b}.remote")),
                 cfg.get(&format!("branch.{b}.merge")),
@@ -574,7 +574,7 @@ pub fn wants_no_optional_locks(args: &[String]) -> bool {
 /// Whether the short format has colours: `color.status`, then `color.ui`; `auto` colours a
 /// terminal. Cite: git-status(1) "Short Format", git-config(1).
 fn has_colours(repo: &Repository) -> bool {
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let when = cfg.get("color.status").or_else(|| cfg.get("color.ui"));
     // An unset or a `dumb` TERM is a terminal without colours.
     let able = || std::env::var("TERM").is_ok_and(|t| !t.is_empty() && t != "dumb");

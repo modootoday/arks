@@ -186,8 +186,7 @@ pub fn collect_for(repo: &Repository, mode: Untracked, amend: bool) -> CliResult
     let cwd_is_work = cwd_opt.as_deref() == Some(work.as_path());
     let records = crate::cmd::file_record::FileRecords::load(repo)?;
     let index = read_index(repo)?;
-    let common_dir = repo.common_dir().to_path_buf();
-    let eol_cfg = crate::cmd::attr::EolConfig::load(&common_dir);
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
     let trusted = crate::cmd::shared::TrustedModes::of(repo);
     let (check_filemode, check_symlinks) = (trusted.execute, trusted.links);
     let (branch, head_abbrev) = match crate::cmd::unreadable_refs::head(repo)? {

@@ -694,7 +694,7 @@ pub(crate) fn auto_abbrev_for_count(count: u64, hex_len: usize) -> usize {
 /// Default object-ID abbreviation length honoring `core.abbrev` (`auto` | `no` | `<n>`)
 /// and Git's `repo_approximate_object_count` auto-scaling (git-config `core.abbrev`).
 pub(crate) fn default_abbrev_len(repo: &Repository) -> usize {
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     default_abbrev_len_with_cfg(repo, &cfg)
 }
 
@@ -1066,7 +1066,7 @@ pub(crate) struct TrustedModes {
 
 impl TrustedModes {
     pub(crate) fn of(repo: &Repository) -> Self {
-        let shared = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        let shared = arks_config::ConfigSet::load(Some(repo.git_dir()));
         Self {
             execute: cfg!(unix)
                 && crate::util::settings(repo)
