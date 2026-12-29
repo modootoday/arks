@@ -398,7 +398,6 @@ pub(crate) fn two_way_switch(
     };
     // Nothing is written outside of the sparse patterns, whatever stands there.
     let mut inserts = enter_outside(repo, work, [&mut updates, &mut gitlinks], &index.entries)?;
-    index_matches_to &= !leave_to_staged(work, [&mut updates, &mut gitlinks], &index.entries);
     let entered: Vec<String> = inserts.iter().map(|e| format!("M\t{}", e.path)).collect();
     let gone: std::collections::HashSet<&str> = updates
         .iter()
@@ -407,10 +406,17 @@ pub(crate) fn two_way_switch(
         .collect();
     let new = updates.iter().filter_map(|(p, to)| {
         let same = from.is_none() && is_as_wanted(repo, work, &eol_cfg, p, to.as_ref()?);
-        let wanted = to.is_some() && !same && !staged(p) && !makes_room(work, &leaving, p);
-        wanted.then_some(p.as_str())
+        (to.is_some() && !same).then_some(p)
     });
-    let new: Vec<&str> = new.collect();
+    let is_dir = |p: &str| {
+        crate::cmd::submodule_state::in_directories(work, p)
+            && fs::symlink_metadata(work.join(p)).is_ok_and(|m| m.is_dir())
+    };
+    let new_links = gitlinks.iter().filter(|(p, to)| to.is_some() && !is_dir(p));
+    let new = new.chain(new_links.map(|(p, _)| p)).map(String::as_str);
+    let new = new.filter(|p| !staged(p) && !makes_room(work, &leaving, p));
+    let mut new: Vec<&str> = new.collect();
+    new.sort_unstable();
     let edited = edited_below(repo, work, &index, &new, |path| gone.contains(path))?;
     if !edited.is_empty() {
         conflicts.extend(edited);
@@ -424,7 +430,10 @@ pub(crate) fn two_way_switch(
             || crate::cmd::merge_engine::is_tracked_by_other_case(work, path, &gone)
     });
     refuse(work, &conflicts, &in_the_way, &new)?;
+    index_matches_to &= !leave_to_staged(work, [&mut updates, &mut gitlinks], &index.entries);
     look_above(work, &updates, staged)?;
+    let is_made = |p: &str| staged(p) && fs::symlink_metadata(work.join(p)).is_err();
+    look_above(work, &gitlinks, is_made)?;
     let mut removals: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut writes: Vec<(String, TreeFile)> = Vec::new();
     remove_submodules(work, &gitlinks, &updates, &mut removals);
@@ -448,6 +457,13 @@ pub(crate) fn two_way_switch(
     let mut room = Room::new(work, staged);
     for (p, _) in writes.iter().filter(|(p, _)| !staged(p)) {
         room.make(p, false);
+    }
+    for (p, _) in gitlinks.iter().filter(|(p, to)| to.is_some() && !staged(p)) {
+        room.make(p, true);
+        // Only an ignored file is left there.
+        if fs::symlink_metadata(work.join(p)).is_ok_and(|m| !m.is_dir()) {
+            fs::remove_file(work.join(p))?;
+        }
     }
 
     // Fail closed BEFORE writing if any target path would traverse an existing symlink ancestor.
@@ -665,28 +681,29 @@ pub(crate) fn enter_over_staged(repo: &Repository, work: &Path, to: &Oid) -> Cli
     write_index(repo, &index)
 }
 
-/// Refuse to write below a symbolic link before anything is changed. One above a new file gives
-/// way or is in the way as an untracked file; one above a known file does not give way.
+/// Refuse a name that is none in the work tree, and to write below a symbolic link, before
+/// anything is changed. A link above a new file gives way or is in the way as an untracked file;
+/// one above a known file does not give way.
 fn look_above(
     work: &Path,
     updates: &[(String, Option<TreeFile>)],
     known: impl Fn(&str) -> bool,
 ) -> CliResult<()> {
-    for (path, _) in updates.iter().filter(|(_, to)| to.is_some()) {
-        if known(path) {
+    for (path, to) in updates {
+        if to.is_some() && known(path) {
             verify_no_symlink_ancestors(work, path)?;
         } else {
-            refuse_unsafe_name(path)?;
+            refuse_unsafe_name(path, to.is_some())?;
         }
     }
     Ok(())
 }
 
 /// Refuse a path with a part that is no name of a file in the work tree.
-fn refuse_unsafe_name(rel: &str) -> CliResult<()> {
+fn refuse_unsafe_name(rel: &str, is_written: bool) -> CliResult<()> {
     let unsafe_part = |part: &str| {
         matches!(part, "" | "." | "..")
-            || part.contains(['\\', '\0'])
+            || ((is_written || cfg!(windows)) && part.contains(['\\', '\0']))
             || part.eq_ignore_ascii_case(".git")
     };
     match rel.split('/').any(unsafe_part) {
@@ -697,7 +714,7 @@ fn refuse_unsafe_name(rel: &str) -> CliResult<()> {
 
 /// Refuse to write a worktree path whose ancestor directory inside `work` is a symlink.
 pub(crate) fn verify_no_symlink_ancestors(work: &Path, rel: &str) -> CliResult<()> {
-    refuse_unsafe_name(rel)?;
+    refuse_unsafe_name(rel, true)?;
     let mut cur = work.to_path_buf();
     let mut parts = rel.split('/').peekable();
     while let Some(part) = parts.next() {
