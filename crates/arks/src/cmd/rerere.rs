@@ -28,7 +28,7 @@ const USAGE: &str =
 ";
 
 fn config_bool(repo: &Repository, key: &str) -> Option<bool> {
-    let v = arks_config::ConfigSet::load(Some(repo.common_dir())).get(key)?;
+    let v = arks_config::ConfigSet::load(Some(repo.git_dir())).get(key)?;
     match v.to_ascii_lowercase().as_str() {
         "true" | "yes" | "on" | "1" | "" => Some(true),
         "false" | "no" | "off" | "0" => Some(false),
@@ -304,7 +304,7 @@ fn mtime_age_days(p: &Path, now: std::time::SystemTime) -> Option<u64> {
 }
 
 fn gc(repo: &Repository) -> CliResult<()> {
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let days =
         |k: &str, d: u64| -> u64 { cfg.get(k).and_then(|v| v.trim().parse().ok()).unwrap_or(d) };
     let (resolved, unresolved) = (

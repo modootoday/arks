@@ -46,7 +46,7 @@ impl Unmerged {
         }
         let style = match p.value("conflict") {
             Some(style) => style,
-            None if p.on("merge") => ConfigSet::load(Some(open_repo()?.common_dir()))
+            None if p.on("merge") => ConfigSet::load(Some(open_repo()?.git_dir()))
                 .get("merge.conflictStyle")
                 .unwrap_or_default()
                 .to_ascii_lowercase(),
@@ -210,7 +210,7 @@ impl UnmergedPaths {
             renames: Default::default(),
             ..Default::default()
         };
-        let eol = crate::cmd::attr::EolConfig::load(repo.common_dir());
+        let eol = crate::cmd::attr::EolConfig::load(repo.git_dir());
         for path in paths {
             let version = |stage: u16| -> CliResult<Option<Vec<u8>>> {
                 let of_stage = self.0[path].iter().find(|(s, ..)| *s == stage);
@@ -232,7 +232,7 @@ impl UnmergedPaths {
             if let Some(parent) = file.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let bytes = eol.normalize_checkout(&work, repo.common_dir(), path, &merged.bytes);
+            let bytes = eol.normalize_checkout(&work, repo.git_dir(), path, &merged.bytes);
             std::fs::write(&file, bytes.as_ref())?;
         }
         Ok(())

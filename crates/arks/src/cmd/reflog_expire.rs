@@ -595,7 +595,7 @@ impl Limits {
             },
             patterns: Vec::new(),
         };
-        let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        let config = arks_config::ConfigSet::load(Some(repo.git_dir()));
         for entry in config.entries() {
             let Some((name, key)) = entry.key.rsplit_once('.') else {
                 continue;
@@ -677,7 +677,7 @@ fn expiry_time(value: &str) -> Option<i64> {
 /// `gc`: expire every reflog, unless both plain limits are "never"; git does not look at
 /// the patterns then either.
 pub(crate) fn expire_for_gc(repo: &Repository) -> CliResult<()> {
-    let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let config = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let is_never = |key: &str| -> CliResult<bool> {
         let entry = config.entries().iter().rev().find(|entry| entry.key == key);
         let Some(value) = entry.and_then(|entry| entry.value.as_deref()) else {

@@ -264,7 +264,7 @@ pub(crate) fn merge_one_file(repo: &mut Repository, a: &[String]) -> CliResult<u
             mode: mode(bm),
             oid: parse(theirs)?,
         };
-        let line_ends = crate::cmd::attr::EolConfig::load(repo.common_dir());
+        let line_ends = crate::cmd::attr::EolConfig::load(repo.git_dir());
         checkout_side(repo, &work, &line_ends, path, &side)?;
         set_index_path(repo, path, Some(side))?;
         return Ok(0);
@@ -289,7 +289,7 @@ pub(crate) fn merge_one_file(repo: &mut Repository, a: &[String]) -> CliResult<u
             mode: mode(am),
             oid: parse(ours)?,
         };
-        let line_ends = crate::cmd::attr::EolConfig::load(repo.common_dir());
+        let line_ends = crate::cmd::attr::EolConfig::load(repo.git_dir());
         checkout_side(repo, &work, &line_ends, path, &side)?;
         set_index_path(repo, path, Some(side))?;
         return Ok(0);
@@ -553,7 +553,7 @@ pub(crate) fn trivial_merge(
             }
         }
     }
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
     for path in rewritten {
         if !worktree_matches_index(repo, &work, &eol_cfg, &index.entries, records, path) {
             return Err(CliError::Exit(

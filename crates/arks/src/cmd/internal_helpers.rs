@@ -190,7 +190,7 @@ fn repo_core_fsmonitor_enabled_true() -> bool {
     let Ok(repo) = crate::util::open_repo() else {
         return false;
     };
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     cfg.get("core.fsmonitor")
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
 }

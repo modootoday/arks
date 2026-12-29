@@ -196,7 +196,7 @@ fn plan_path_grouped_batches(
 
 /// Whether a file may be missing here and be with the other side.
 pub(crate) fn is_partial_clone(repo: &arks_repo::Repository) -> bool {
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     cfg.get("extensions.partialClone").is_some() || promisor_remote(&cfg).is_some()
 }
 

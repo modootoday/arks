@@ -1538,7 +1538,7 @@ pub fn cmd_for_each_ref(args: &[String]) -> CliResult<()> {
             commit_filters.push((k, v));
         }
     }
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let color = want_color(p.last("color"), &cfg)?;
     let uses_mailmap =
         format.contains(":mailmap") || sorts.iter().any(|s| s.atom.contains("mailmap"));

@@ -53,7 +53,7 @@ pub fn cmd_mergetool(args: &[String]) -> CliResult<()> {
     let p = parse("mergetool", args, OPTS, Default::default())
         .map_err(|_| CliError::Exit(1, USAGE.into()))?;
     let mut repo = open_repo()?;
-    let cfg = ConfigSet::load(Some(repo.common_dir()));
+    let cfg = ConfigSet::load(Some(repo.git_dir()));
     let tc = ToolConfig {
         cfg: &cfg,
         mode: Mode::Merge,

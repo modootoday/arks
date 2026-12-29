@@ -811,7 +811,7 @@ fn is_commit_ancestor(repo: &Repository, ancestor: Oid, descendant: Oid) -> bool
 const MAX_PUSH_SECRET_FINDINGS: usize = 64;
 
 fn secret_scan_enabled_for_receive(repo: &Repository) -> bool {
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     if let Some(enabled) = cfg.get_bool("arks.secretScan") {
         return enabled;
     }

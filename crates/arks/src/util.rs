@@ -166,7 +166,7 @@ pub(crate) fn settings(repo: &Repository) -> arks_config::ConfigSet {
         .filter(|place| place.git_dir() == repo.git_dir())
         .unwrap_or_else(|| arks_config::ConfigPlace::whole(repo.git_dir()));
     arks_config::ConfigSet::read(Some(&place))
-        .unwrap_or_else(|_| arks_config::ConfigSet::load(Some(repo.common_dir())))
+        .unwrap_or_else(|_| arks_config::ConfigSet::load(Some(repo.git_dir())))
 }
 
 /// Open the repository the command runs in. The work tree is resolved once, here, as
@@ -397,7 +397,7 @@ pub(crate) fn tell_programs(name: &'static str, value: &'static str) {
 /// Whether the work tree does not follow from the place of the repository alone: an option, the
 /// environment or the configuration of `repo` says something about it.
 pub(crate) fn work_tree_is_configured(repo: &Repository) -> bool {
-    let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let config = arks_config::ConfigSet::load(Some(repo.git_dir()));
     effective_work_tree().is_some()
         || config.get("core.worktree").is_some()
         || config.get_bool("core.bare") == Some(true)
@@ -700,7 +700,7 @@ fn write_index_checked(
     let work = work_tree(repo).ok();
     let eol_cfg = std::cell::OnceCell::new();
     let unchanged = |e: &arks_index::IndexEntry| {
-        let eol_cfg = eol_cfg.get_or_init(|| crate::cmd::attr::EolConfig::load(repo.common_dir()));
+        let eol_cfg = eol_cfg.get_or_init(|| crate::cmd::attr::EolConfig::load(repo.git_dir()));
         work.as_deref()
             .is_some_and(|work| no_hidden_edit(repo, work, eol_cfg, e))
     };

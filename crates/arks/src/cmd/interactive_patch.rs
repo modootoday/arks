@@ -55,7 +55,7 @@ pub struct HunkLine {
 /// Collect dirty tracked + untracked file changes (WT vs index for tracked).
 pub fn collect_file_changes(repo: &Repository, work: &Path) -> CliResult<Vec<FileChange>> {
     let records = FileRecords::load(repo)?;
-    let eol_cfg = EolConfig::load(repo.common_dir());
+    let eol_cfg = EolConfig::load(repo.git_dir());
     let index = read_index(repo)?;
     let mut out = Vec::new();
     let stage0: HashMap<&str, &IndexEntry> = index
@@ -567,7 +567,7 @@ fn status_rows(specs: &[String]) -> CliResult<Vec<(String, String, String)>> {
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
     let records = FileRecords::load(&repo)?;
-    let eol_cfg = EolConfig::load(repo.common_dir());
+    let eol_cfg = EolConfig::load(repo.git_dir());
     let index = read_index(&repo)?;
     let mut head: Vec<IndexEntry> = Vec::new();
     if let Ok(h) = repo.head_oid() {

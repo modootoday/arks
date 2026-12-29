@@ -207,7 +207,7 @@ pub(crate) fn merge_trees_worktree(
 ) -> CliResult<MergeResult> {
     let _lock = crate::index_lock::keep(repo)?;
     let keep = ours_checked_out;
-    let eol = EolConfig::load(repo.common_dir());
+    let eol = EolConfig::load(repo.git_dir());
     let merged_eol = (!labels.merged_as_stored).then_some(&eol);
     let mut plan = plan_trees(repo, base_tree, ours_tree, theirs_tree, labels)?;
     untracked::refuse_outside(repo, work, &plan.ops, keep, labels.writes_outside)?;
@@ -655,7 +655,7 @@ pub(crate) fn write_version(
     path: &str,
     (mode, oid): (u32, Oid),
 ) -> CliResult<()> {
-    let eol = EolConfig::load(repo.common_dir());
+    let eol = EolConfig::load(repo.git_dir());
     write_blob(repo, work, &eol, path, &Side { mode, oid })
 }
 

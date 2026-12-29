@@ -459,9 +459,8 @@ pub(crate) fn collect_inner(
     let cwd_is_work = cwd_opt.as_deref() == Some(work.as_path());
     let records = crate::cmd::file_record::FileRecords::load(repo)?;
     let index = read_index_raw(repo)?;
-    let common_dir = repo.common_dir().to_path_buf();
-    let eol_cfg = crate::cmd::attr::EolConfig::load(&common_dir);
-    let repo_cfg = arks_config::ConfigSet::load(Some(&common_dir));
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
+    let repo_cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let sub_ignore = SubmoduleIgnoreConfig::load(&work, &repo_cfg);
     let trusted = crate::cmd::shared::TrustedModes::of(repo);
     let (check_filemode, check_symlinks) = (trusted.execute, trusted.links);
@@ -1092,7 +1091,7 @@ mod tests {
         let skipped = file_entry("missing_skipped.txt", oid, true);
         let sparse_dir = IndexEntry::sparse_dir("excluded/".to_owned(), oid);
 
-        let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+        let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
         let sub_ignore = SubmoduleIgnoreConfig::default();
         let ctx = WorktreeCheckCtx {
             repo: &repo,

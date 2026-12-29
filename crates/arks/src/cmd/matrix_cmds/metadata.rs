@@ -666,7 +666,7 @@ pub fn cmd_check_mailmap(args: &[String]) -> CliResult<()> {
         return Err(CliError::fatal("no contacts specified"));
     }
     let repo = open_repo()?;
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let map = crate::cmd::mailmap::Mailmap::load(&repo, &cfg);
     let mut out = String::new();
     for c in contacts {

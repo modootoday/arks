@@ -870,9 +870,9 @@ fn write_converted_worktree_file(
     }
     let blob = repo.get_object(oid)?;
     let smudged = arks_remote::smudge_worktree_blob(repo, work, rel, &blob.payload)?;
-    let out = crate::cmd::attr::EolConfig::load(repo.common_dir()).normalize_checkout(
+    let out = crate::cmd::attr::EolConfig::load(repo.git_dir()).normalize_checkout(
         work,
-        repo.common_dir(),
+        repo.git_dir(),
         rel,
         &smudged,
     );
@@ -901,7 +901,7 @@ pub(crate) fn write_worktree_file(
     }
     let blob = repo.get_object(oid)?;
     if mode == 0o120000 {
-        let symlinks_enabled = arks_config::ConfigSet::load(Some(repo.common_dir()))
+        let symlinks_enabled = arks_config::ConfigSet::load(Some(repo.git_dir()))
             .get_bool("core.symlinks")
             .unwrap_or(true);
         if symlinks_enabled {

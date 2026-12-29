@@ -202,7 +202,7 @@ pub fn cmd_branch(args: &[String]) -> CliResult<()> {
     }
     if p.on("recurse-submodules") {
         let repo = open_repo()?;
-        let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
         if cfg.get_bool("submodule.propagateBranches") != Some(true) {
             return Err(CliError::fatal(
                 "branch with --recurse-submodules can only be used if submodule.propagateBranches is enabled",
@@ -451,7 +451,7 @@ fn edit_description(repo: &Repository, branch: Option<&str>) -> CliResult<()> {
     if repo.refs().resolve(&named(&name)).is_err() {
         return Err(CliError::fatal(format!("No branch named '{name}'.")));
     }
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let key = format!("branch.{name}.description");
     let mut seed = cfg.get(&key).unwrap_or_default();
     if !seed.is_empty() && !seed.ends_with('\n') {
@@ -846,7 +846,7 @@ pub(crate) fn column_mode(p: &crate::cmd::opt_parse::Parsed) -> CliResult<bool> 
     let spec = match p.last("column") {
         None => {
             let repo = open_repo()?;
-            let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+            let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
             match cfg.get("column.ui") {
                 Some(v) => v,
                 None => return Ok(false),

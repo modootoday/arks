@@ -207,7 +207,7 @@ pub(crate) fn prepare_keep(repo: &Repository, work: &Path, target: &Oid) -> CliR
     for p in ignored_in_the_way(repo, work, written)? {
         fs::remove_file(work.join(p))?;
     }
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
     for e in index.entries {
         let is_file = e.mode != 0o160000 && !e.is_skip_worktree();
         let missing = || {
@@ -284,7 +284,7 @@ fn write_file(
         crate::cmd::entry_mode::write_link(repo, &abs, &payload)?;
     } else {
         let payload = arks_remote::smudge_worktree_blob(repo, work, p, &payload)?;
-        let out = eol_cfg.normalize_checkout(work, repo.common_dir(), p, &payload);
+        let out = eol_cfg.normalize_checkout(work, repo.git_dir(), p, &payload);
         fs::write(&abs, out.as_ref())?;
         #[cfg(unix)]
         {
@@ -373,7 +373,7 @@ pub(crate) fn merge_reset_tree(
         idx.contains_key(path) || unmerged.iter().any(|p| p == path)
     });
     let mut entries = Vec::new();
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
     for p in idx.keys().chain(unmerged.iter()) {
         if !tgt.contains_key(p) {
             let abs = work.join(p);

@@ -145,7 +145,7 @@ fn sanitize_identity(raw: &str, fallback: &str) -> String {
 }
 
 pub(crate) fn mcp_signature(repo: &Repository, actor_override: Option<&str>) -> Signature {
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let name = actor_override
         .map(str::to_string)
         .or_else(|| std::env::var("GIT_COMMITTER_NAME").ok())

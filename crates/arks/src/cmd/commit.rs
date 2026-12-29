@@ -405,7 +405,7 @@ fn message_seed(repo: &Repository, o: &Opts, prev: Option<&Commit>) -> CliResult
         }));
     }
     let template_path = o.template.clone().or_else(|| {
-        let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
         cfg.get("commit.template")
     });
     let template = match template_path {
@@ -685,7 +685,7 @@ fn dry_run(p: &Parsed, o: &Opts) -> CliResult<()> {
 const MAX_COMMIT_SECRET_FINDINGS: usize = 64;
 
 fn should_secret_scan_commit(repo: &Repository) -> bool {
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     if let Some(explicit) = cfg.get_bool("arks.secretScan") {
         return explicit;
     }

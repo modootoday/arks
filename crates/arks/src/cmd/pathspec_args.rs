@@ -222,7 +222,7 @@ pub(crate) fn attributes<'a>(
             .or_insert_with(|| attribute_text(repo, work, index, name));
         text.clone()
     };
-    move |path| Attributes::load_with(work, repo.common_dir(), path, &read).for_path(path)
+    move |path| Attributes::load_with(work, repo.git_dir(), path, &read).for_path(path)
 }
 
 /// Measured with git 2.43.0: a link in place of the file counts as missing, a directory as

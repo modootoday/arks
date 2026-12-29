@@ -79,7 +79,7 @@ fn refuse_merge(repo: &Repository, name: &str, takes: Takes) -> Option<String> {
         _ => return None,
     };
     let mut said = format!("error: '{name}' does not accept merge commits");
-    let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let config = arks_config::ConfigSet::load(Some(repo.git_dir()));
     if config.get_bool("advice.rebaseTodoError") != Some(false) {
         said += &format!(
             "\nhint: '{name}' does not take a merge commit. If you wanted to\nhint: {instead}\nhint: Disable this message with \"git config set advice.rebaseTodoError false\""
@@ -190,7 +190,7 @@ fn commits(repo: &Repository, lines: &[String]) -> Vec<Oid> {
 /// `rebase.missingCommitsCheck`: `None` to ignore, else whether it is an error.
 fn missing_is_error(repo: &Repository) -> Option<bool> {
     let value =
-        arks_config::ConfigSet::load(Some(repo.common_dir())).get("rebase.missingCommitsCheck")?;
+        arks_config::ConfigSet::load(Some(repo.git_dir())).get("rebase.missingCommitsCheck")?;
     match value.to_ascii_lowercase().as_str() {
         "warn" => Some(false),
         "error" => Some(true),

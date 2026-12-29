@@ -885,7 +885,7 @@ pub fn ensure_kinetic_repo_config(repo: &Repository) {
 /// Inspect repository remotes for mirror or wildcard push configurations that can
 /// publish internal `refs/arks/*` refs when using stock `git push`.
 pub fn collect_mirror_or_wildcard_push_warnings(repo: &Repository) -> Vec<String> {
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let mut remotes: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for entry in cfg.entries() {
         if let Some(rest) = entry.key.strip_prefix("remote.")
@@ -1513,7 +1513,7 @@ fn main_worktree_base(repo: &Repository) -> Option<PathBuf> {
 /// Precedence: Git config `workspace.root` / `arks.workspace.root`, then `.arks/policy.toml`
 /// `[workspace].root`, else sibling `<parent>/.arks-workspaces/<repo>/wt-<id>`.
 pub fn resolve_default_workspace_dir(repo: &Repository, ws_id: &str) -> CliResult<PathBuf> {
-    let cfg = ConfigSet::load(Some(repo.common_dir()));
+    let cfg = ConfigSet::load(Some(repo.git_dir()));
     let cfg_root = cfg
         .get("workspace.root")
         .or_else(|| cfg.get("arks.workspace.root"))

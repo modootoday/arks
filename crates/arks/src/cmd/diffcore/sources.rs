@@ -71,7 +71,7 @@ impl DiffWorktreeCtx {
         // `extensions.worktreeConfig`). What a file is compared by, and whether its execute
         // bit counts, is read as everywhere (this worktree's `config.worktree` only under
         // the extension).
-        let repo_cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        let repo_cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
         let eol_cfg = crate::cmd::attr::EolConfig::from_config(&repo_cfg);
         let trusted = crate::cmd::shared::TrustedModes::of(repo);
         let (check_filemode, check_symlinks) = (trusted.execute, trusted.links);

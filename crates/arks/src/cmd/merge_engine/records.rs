@@ -28,7 +28,7 @@ impl Records {
         files: FileRecords,
         written: &HashSet<String>,
     ) -> Self {
-        let eol = EolConfig::load(repo.common_dir());
+        let eol = EolConfig::load(repo.git_dir());
         let is_plain = |e: &&IndexEntry| {
             let has_mark = e.flags_extended.is_some_and(|marks| marks != 0);
             e.stage() == 0 && !has_mark && e.mode != 0o160_000 && !written.contains(&e.path)

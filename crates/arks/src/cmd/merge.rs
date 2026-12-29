@@ -55,7 +55,7 @@ const STRATEGIES: &[&str] = &["octopus", "ours", "recursive", "resolve", "subtre
 
 pub fn cmd_merge(args: &[String]) -> CliResult<()> {
     let repo = open_repo()?;
-    let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let config = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let of_branch = crate::cmd::merge_options::of_branch(&repo, &config)?;
     drop(repo);
     merge_after(of_branch, args, &config)
@@ -542,7 +542,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
         return Ok(());
     }
     if o.ff == Ff::Only {
-        let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        let config = arks_config::ConfigSet::load(Some(repo.git_dir()));
         return Err(crate::cmd::merge_options::cannot_fast_forward(&config));
     }
     if o.commit && !o.squash {
@@ -569,7 +569,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
         })?;
         crate::cmd::log_format::read_commit(&repo, &theirs)?.tree
     } else {
-        let settings = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        let settings = arks_config::ConfigSet::load(Some(repo.git_dir()));
         let style = settings.get("merge.conflictStyle").unwrap_or_default();
         let labels = crate::cmd::merge_engine::MergeLabels {
             ours: "HEAD".into(),
@@ -778,7 +778,7 @@ fn refuse_dirty_tracked(
     let records = crate::cmd::file_record::FileRecords::load(repo)?;
     let index = crate::util::read_index(repo)?;
     let work = work_tree(repo)?;
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
     let mut dirty = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for e in index.entries.iter().filter(|e| e.stage() == 0) {

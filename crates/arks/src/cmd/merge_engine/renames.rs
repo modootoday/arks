@@ -48,7 +48,7 @@ impl Renames {
 
     /// How renames are looked for, or `None` when they are not.
     pub(super) fn search(self, repo: &Repository) -> Option<DiffOptions> {
-        let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        let config = arks_config::ConfigSet::load(Some(repo.git_dir()));
         let configured = ["merge.renames", "diff.renames"].iter().find_map(|name| {
             let value = config.get(name)?;
             let is_copies = ["copies", "copy"].contains(&value.to_ascii_lowercase().as_str());

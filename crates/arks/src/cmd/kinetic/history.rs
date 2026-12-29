@@ -431,7 +431,7 @@ fn resolve_sync_remote_urls(
     repo: &Repository,
     remote_name: &str,
 ) -> CliResult<(String, String, bool)> {
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     if let Some(src) = configured_source(&cfg, remote_name) {
         let push_url = cfg
             .get_all(&format!("remote.{remote_name}.pushurl"))

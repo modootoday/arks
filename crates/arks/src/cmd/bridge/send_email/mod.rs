@@ -156,7 +156,7 @@ pub fn cmd_send_email(args: &[String]) -> CliResult<()> {
         },
     )?;
     let repo = crate::util::open_repo().ok();
-    let cfg = ConfigSet::load(repo.as_ref().map(|r| r.common_dir()));
+    let cfg = ConfigSet::load(repo.as_ref().map(|r| r.git_dir()));
     let identity = match p.last("identity") {
         Some(v) => v,
         None => cfg.get("sendemail.identity"),

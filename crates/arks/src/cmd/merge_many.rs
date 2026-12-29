@@ -172,7 +172,7 @@ pub(crate) fn merge_heads(names: &[String], o: &ManyOpts) -> CliResult<ManyOutco
     }
     let strategy = o.strategy.clone().unwrap_or_else(|| "octopus".to_string());
     if o.ff == Ff::Only {
-        let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        let config = arks_config::ConfigSet::load(Some(repo.git_dir()));
         return Err(cannot_fast_forward(&config));
     }
     if o.autostash {
@@ -316,7 +316,7 @@ fn merged_tree(
 fn back_to_head(repo: &Repository, head: &Oid) -> CliResult<()> {
     let mut before = tree_sides(repo, &tree_of(repo, head)?)?;
     let work = work_tree(repo)?;
-    let line_ends = EolConfig::load(repo.common_dir());
+    let line_ends = EolConfig::load(repo.git_dir());
     let _lock = crate::index_lock::hold(repo)?;
     let mut index = read_index(repo)?;
     let unchanged = |entry: &IndexEntry| {

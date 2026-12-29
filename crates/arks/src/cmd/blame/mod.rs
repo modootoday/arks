@@ -439,7 +439,7 @@ fn run_inner(
         boundary: HashSet::new(),
         patches: 0,
     };
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     if ignore_files.is_empty()
         && !p.items.iter().any(|it| {
             matches!(

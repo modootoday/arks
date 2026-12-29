@@ -77,7 +77,7 @@ pub(super) fn switch_orphan(name: &str) -> CliResult<()> {
         Err(_) => HashMap::new(),
     };
     let mut index = read_index(&repo)?;
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
     let mut conflicts = Vec::new();
     let mut paths: Vec<&String> = head_files.keys().collect();
     paths.sort();

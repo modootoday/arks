@@ -100,7 +100,7 @@ pub(crate) fn parse_name_hash_version(val: &str) -> CliResult<NameHashVersion> {
 /// Resolve `pack.nameHashVersion` from repository config (default `V1`),
 /// rejecting invalid configured values with exit status 128.
 pub(crate) fn config_name_hash_version(repo: &Repository) -> CliResult<NameHashVersion> {
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     match cfg.get("pack.namehashversion") {
         Some(v) => parse_name_hash_version(&v),
         None => Ok(NameHashVersion::V1),
@@ -108,7 +108,7 @@ pub(crate) fn config_name_hash_version(repo: &Repository) -> CliResult<NameHashV
 }
 
 fn config_use_bitmaps(repo: &Repository) -> bool {
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let parse_bool = |s: &str| match s.trim().to_ascii_lowercase().as_str() {
         "false" | "no" | "off" | "0" => Some(false),
         "true" | "yes" | "on" | "1" => Some(true),

@@ -142,7 +142,7 @@ pub fn is_lane_lease_required(repo: &Repository, work_tree: &Path) -> bool {
     {
         return true;
     }
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     for key in ["arks.lane.requireLease", "arks.lane.require-lease"] {
         if let Some(raw) = cfg.get(key) {
             let trimmed = raw.trim();

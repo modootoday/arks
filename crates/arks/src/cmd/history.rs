@@ -182,7 +182,7 @@ pub fn cmd_shortlog(args: &[String]) -> CliResult<()> {
             )),
         };
     };
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let mut chosen = crate::cmd::pretty::Chosen::none();
     chosen.take(&mut formats, &cfg)?;
     let date = chosen.date().unwrap_or_default();

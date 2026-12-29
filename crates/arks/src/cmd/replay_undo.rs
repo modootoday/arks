@@ -251,9 +251,9 @@ impl OnDisk {
 /// `blob` as a checkout writes it.
 fn checked_out(repo: &Repository, work: &Path, path: &str, blob: &[u8]) -> CliResult<Vec<u8>> {
     let bytes = arks_remote::smudge_worktree_blob(repo, work, path, blob)?;
-    let eol = EolConfig::load(repo.common_dir());
+    let eol = EolConfig::load(repo.git_dir());
     Ok(eol
-        .normalize_checkout(work, repo.common_dir(), path, &bytes)
+        .normalize_checkout(work, repo.git_dir(), path, &bytes)
         .into_owned())
 }
 

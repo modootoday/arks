@@ -165,7 +165,7 @@ pub fn cmd_credential_helper_selector(args: &[String]) -> CliResult<()> {
     }
     let desc = read_credential()?;
     let cfg = match crate::util::open_repo() {
-        Ok(repo) => arks_config::ConfigSet::load(Some(repo.common_dir())),
+        Ok(repo) => arks_config::ConfigSet::load(Some(repo.git_dir())),
         Err(_) => arks_config::ConfigSet::load(None),
     };
     let helper = match cfg.get(SELECTED_KEY).filter(|s| !s.is_empty()) {

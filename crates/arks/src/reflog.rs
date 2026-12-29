@@ -57,7 +57,7 @@ fn wait_for_lock(repo: &Repository, mut free: impl FnMut() -> bool) -> bool {
     if free() {
         return true;
     }
-    let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let config = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let wait = config.get("core.filesreflocktimeout");
     let wait: i64 = wait.and_then(|ms| ms.trim().parse().ok()).unwrap_or(100);
     let began = Instant::now();
