@@ -141,6 +141,17 @@ fn a_file_for_a_submodule_outside_is_not_written() {
     compare("submodule", "file", &states, &commands);
 }
 
+/// `reset --hard` makes the directory of an unmerged submodule outside, and marks no entry.
+#[test]
+fn a_hard_reset_makes_the_directory_of_an_unmerged_submodule() {
+    let unmerged = format!(
+        "id=$(git rev-parse HEAD); git update-index --force-remove out/s
+for n in 1 2 3; do echo \"160000 $id $n\tout/s\"; done | git update-index --index-info; {OUTSIDE}"
+    );
+    let states = [(unmerged.as_str(), "\nH out/s\n")];
+    compare("submodule", "file", &states, &["$P reset --hard"]);
+}
+
 /// A file as it is in the index makes way, also with a new time, and a changed one does not.
 #[test]
 fn a_submodule_takes_the_place_of_a_file() {

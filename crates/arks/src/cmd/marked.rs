@@ -254,25 +254,19 @@ pub(crate) fn new_outside<'a>(
 }
 
 /// The same for a hard reset, which also leaves a directory in the place of a file that the
-/// index has, and what stands in the place of a submodule.
+/// index has, and what stands in the place of a submodule that is not unmerged.
 pub(crate) fn left_outside(
     repo: &Repository,
     work: &Path,
     prior: &[IndexEntry],
     target: &HashMap<String, TreeFile>,
 ) -> CliResult<HashMap<String, IndexEntry>> {
-    let known = prior.iter().map(|e| {
-        (
-            e.path.as_str(),
-            e.is_assume_unchanged() && e.mode != 0o160000,
-        )
-    });
-    let known: HashMap<&str, bool> = known.collect();
+    let known: HashMap<&str, &IndexEntry> = prior.iter().map(|e| (e.path.as_str(), e)).collect();
     outside(repo, work, target, |path| match known.get(path) {
         None => true,
-        Some(is_assumed) => {
-            !is_assumed && (target[path].mode == 0o160000 || is_directory(work, path))
-        }
+        Some(e) if e.is_assume_unchanged() && e.mode != 0o160000 => false,
+        Some(e) if target[path].mode == 0o160000 => e.stage() == 0,
+        Some(_) => is_directory(work, path),
     })
 }
 
