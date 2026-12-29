@@ -272,3 +272,35 @@ fn archive_follows_export_ignore_of_directories_and_named_paths() {
         assert_eq!(String::from_utf8_lossy(&o.stderr), text);
     }
 }
+
+/// The archive of a directory that is left out itself, or lies in such a one, is empty.
+#[test]
+fn archive_in_a_directory_with_export_ignore_is_empty() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("r");
+    fs::create_dir_all(root.join("d/s")).unwrap();
+    out(&root, &["init", "-q", "-b", "main"]);
+    for name in ["d/s/c", "d/t"] {
+        fs::write(root.join(name), "1\n").unwrap();
+    }
+    let rows: [(&str, &[&str], &[&str]); 5] = [
+        ("d export-ignore\n", &[], &[]),
+        ("d/ export-ignore\nd/s -export-ignore\n", &[], &[]),
+        ("s export-ignore\n", &["t"], &[]),
+        ("d export-ignore=x\n", &["s/", "s/c", "t"], &["c"]),
+        ("t export-ignore\n", &["s/", "s/c"], &["c"]),
+    ];
+    for (attributes, in_d, in_s) in rows {
+        fs::write(root.join(".gitattributes"), attributes).unwrap();
+        out(&root, &["add", "."]);
+        out(&root, &["commit", "-qm", "attributes"]);
+        for (start, expected) in [("d", in_d), ("d/s", in_s)] {
+            for args in [&["archive", "HEAD"][..], &["archive", "HEAD", "."]] {
+                let o = arks(&root.join(start), args);
+                assert!(o.status.success(), "{attributes} {start}: {o:?}");
+                let names = member_names(&o.stdout);
+                assert_eq!(names, expected, "{attributes} {start} {args:?}");
+            }
+        }
+    }
+}

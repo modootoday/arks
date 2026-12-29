@@ -4,6 +4,7 @@
 //! Cite: <https://git-scm.com/docs/git-archive> (`<path>`). Messages and choices are those of
 //! git 2.43.0 and 2.56.1.
 
+use crate::cmd::attr::{AttrValue, Attributes};
 use crate::cmd::diff_cmd::cwd_prefix;
 use crate::cmd::diffcore::{flat_tree, tree_level};
 use crate::cmd::pathspec::{Everything, Kind};
@@ -112,14 +113,25 @@ impl Selected {
         Ok(Self { start, choice })
     }
 
-    /// The tree of the current directory and its path; `None` when `tree` has no such one.
-    pub(super) fn tree(&self, repo: &Repository, tree: &Oid) -> CliResult<Option<(Oid, String)>> {
+    /// The tree of the current directory and its path; `None` when `tree` has no such one, or
+    /// when it lies in a directory with `export-ignore` or has that itself.
+    pub(super) fn tree(
+        &self,
+        repo: &Repository,
+        tree: &Oid,
+        attrs: &Attributes,
+    ) -> CliResult<Option<(Oid, String)>> {
         let base = self.start.trim_end_matches('/');
         let mut at = *tree;
-        for name in base.split('/').filter(|name| !name.is_empty()) {
+        for (start, _) in self.start.match_indices('/') {
+            let path = &base[..start];
+            let name = path.rsplit('/').next().unwrap_or(path);
             match tree_level(repo, Some(&at))?.get(name) {
                 Some((0o040_000, oid)) => at = *oid,
                 _ => return Ok(None),
+            }
+            if is_left_out(&attrs.for_directory(path)) {
+                return Ok(None);
             }
         }
         Ok(Some((at, base.to_string())))
@@ -157,6 +169,11 @@ impl Selected {
             }
         }
     }
+}
+
+/// Whether a path with these attributes is left out of the archive.
+pub(super) fn is_left_out(states: &BTreeMap<String, AttrValue>) -> bool {
+    matches!(states.get("export-ignore"), Some(AttrValue::Set))
 }
 
 /// The names of the command line without `.` and doubled slashes, none for the whole tree. Each
