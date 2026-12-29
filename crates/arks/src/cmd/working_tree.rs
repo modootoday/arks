@@ -3,6 +3,7 @@
 use crate::cmd::branch::restore_paths_mode;
 use crate::cmd::file_record::FileRecords;
 use crate::cmd::marked::{self, Refusal};
+use crate::cmd::merge_engine::records::keep_and_refresh;
 use crate::cmd::merge_reset::{
     Asks, keep_or_merge_check, merge_reset_tree, prepare_keep, reset_failed,
 };
@@ -15,6 +16,7 @@ use crate::cmd::start_directory;
 use crate::cmd::switch_tree::worktree_clean;
 use crate::cmd::unchanged::Unchanged;
 use crate::cmd::unmerged_paths::{Unmerged, check_options, targets_of_restore};
+use crate::cmd::written_file::entry_without_times;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, rel_path_from_worktree, work_tree, write_index};
 use arks_index::{Index, IndexEntry, sort_entries};
@@ -119,7 +121,8 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         return crate::cmd::interactive_patch::cmd_reset_patch(&a);
     }
     let intent = p.on("intent-to-add");
-    let quiet = quiet || p.on("no-refresh");
+    let refresh = !p.on("no-refresh");
+    let quiet = quiet || !refresh;
     let (rev, paths) = (named.revision, named.paths);
     let paths = path_options::pathspecs_from(&p, paths)?;
     if paths.is_empty() {
@@ -135,6 +138,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         false => reset_head::target(&repo, &rev, !paths.is_empty())?,
     };
     let target_files = crate::cmd::switch_tree::commit_files(&repo, &target)?;
+    let files = FileRecords::load(&repo)?;
     let (mut index, lock) = reset_head::read_and_lock(&repo, mode, paths.is_empty())?;
     let work = work_tree(&repo)?;
     if !paths.is_empty() {
@@ -143,9 +147,10 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
             let why = format!("Cannot do {mode} reset with paths.");
             return Err(CliError::fatal(why));
         }
-        let (mut kept, dropped): (Vec<IndexEntry>, Vec<IndexEntry>) = index
-            .entries
-            .drain(..)
+        let prior = std::mem::take(&mut index.entries);
+        let (mut kept, dropped): (Vec<IndexEntry>, Vec<IndexEntry>) = prior
+            .iter()
+            .cloned()
             .partition(|e| !chosen.contains(&e.path));
         for (path, f) in &target_files {
             if chosen.contains(path) {
@@ -156,6 +161,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
             kept.extend(intent_entries(&repo, &dropped, &target_files)?);
         }
         marked::keep_marks(&dropped, &mut kept);
+        keep_and_refresh(&repo, &work, &prior, files, refresh, &mut kept);
         sort_entries(&mut kept);
         index.entries = kept;
         index.extensions.clear();
@@ -214,11 +220,11 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
     for (path, f) in &target_files {
         entries.push(index_entry_for(&repo, path, f.oid, f.mode)?);
     }
-    crate::cmd::merge_engine::records::keep_unedited(&repo, &work, &mut entries)?;
     if intent {
         entries.extend(intent_entries(&repo, &prior_index, &target_files)?);
     }
     marked::keep_marks(&prior_index, &mut entries);
+    keep_and_refresh(&repo, &work, &prior_index, files, refresh, &mut entries);
     sort_entries(&mut entries);
     let version = if entries.iter().any(|e| e.flags_extended.is_some()) {
         3
@@ -277,10 +283,8 @@ fn intent_entries(
         if target.contains_key(&e.path) {
             continue;
         }
-        let mut n = e.clone();
-        n.oid = empty;
-        n.size = 0;
-        n.flags = (e.path.len().min(0x0fff)) as u16 | arks_index::CE_EXTENDED;
+        let mut n = entry_without_times(&e.path, empty, e.mode, 0);
+        n.flags |= arks_index::CE_EXTENDED;
         n.flags_extended = Some(crate::cmd::core::INTENT_TO_ADD);
         out.push(n);
     }
