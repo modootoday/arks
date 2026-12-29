@@ -7,15 +7,18 @@
 //! <https://git-scm.com/docs/git-apply> (`--cached`).
 
 use super::apply::Stop;
-use super::put;
+use super::{put, stash_repo_flags, worktree_differs};
+use crate::cmd::attr::EolConfig;
 use crate::cmd::core::INTENT_TO_ADD;
 use crate::cmd::diffcore::{Content, DiffDriver, xdiff};
+use crate::cmd::written_file::entry_of_file;
 use crate::error::CliResult;
 use arks_index::{Index, IndexEntry};
 use arks_object::{FilePatch, Hunk, HunkLine, ObjectKind, apply_hunks};
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::collections::HashMap;
+use std::path::Path;
 
 /// Object id and file mode of an entry.
 pub(super) type Blob = (Oid, u32);
@@ -84,6 +87,37 @@ fn staged_changes(
     Err(Stop::Before(format!(
         "{refused}error: conflicts in index. Try without --index."
     )))
+}
+
+/// `--index`: put the staged changes of the stash ([`staged_changes`])
+/// into the index.
+pub(super) fn restore_staged(
+    repo: &Repository,
+    work: &Path,
+    staged: &[(String, Option<Blob>)],
+    eol_cfg: &EolConfig,
+    index: &mut Index,
+) -> CliResult<()> {
+    let (check_filemode, check_symlinks) = stash_repo_flags(repo);
+    for (p, side) in staged {
+        index.entries.retain(|e| &e.path != p);
+        let Some((o, mode)) = *side else {
+            continue;
+        };
+        let e = entry_of_file(work, p, (o, mode), || {
+            worktree_differs(
+                repo,
+                work,
+                p,
+                Some((o, mode)),
+                eol_cfg,
+                check_filemode,
+                check_symlinks,
+            )
+        })?;
+        index.entries.push(e);
+    }
+    Ok(())
 }
 
 /// Before staged changes come back, git makes the index equal to `head`. When something

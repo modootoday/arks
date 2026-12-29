@@ -102,7 +102,7 @@ pub(crate) fn fetch_dumb_with<T: Transport>(
     // local ODB without rewriting `refs/remotes/*` tracking refs.
     if let Some(oids) = &opts.want_oids {
         if !oids.is_empty() {
-            download_packs(transport, repo, url)?;
+            download_packs(transport, repo, url).map_err(|e| e.for_object(url, &oids[0]))?;
             for tip in oids {
                 ensure_object_closure(transport, repo, url, tip)?;
             }
@@ -115,7 +115,11 @@ pub(crate) fn fetch_dumb_with<T: Transport>(
     }
 
     let specs = specs_of(repo, remote_name, ad, opts)?;
-    download_packs(transport, repo, url)?;
+    let first = first_wanted(repo, ad, head_oid);
+    download_packs(transport, repo, url).map_err(|e| match &first {
+        Some(id) => e.for_object(url, id),
+        None => e,
+    })?;
 
     // The tags that are asked for come with the branches.
     let mut wants: Vec<Oid> = Vec::new();
@@ -168,12 +172,18 @@ fn head_from_dumb<T: Transport>(
     ad: &Advertisement,
 ) -> Result<(Option<String>, Option<Oid>), RemoteError> {
     let head_url = join_url(url, "HEAD");
-    if let Ok(resp) = transport.exchange(&HttpRequest {
+    let answer = transport.exchange(&HttpRequest {
         method: "GET".into(),
         url: head_url,
         headers: Vec::new(),
         body: Vec::new(),
-    }) && resp.status == 200
+    });
+    // As git: `HEAD` is unknown then, and the refs are taken all the same.
+    if matches!(answer, Err(RemoteError::CutShort { .. })) {
+        return Ok((None, None));
+    }
+    if let Ok(resp) = answer
+        && resp.status == 200
         && let Ok(text) = std::str::from_utf8(&resp.body)
     {
         let text = text.trim();
@@ -192,6 +202,14 @@ fn head_from_dumb<T: Transport>(
     Ok((None, None))
 }
 
+/// The object that a fetch needs first: the commit of `HEAD`, else that of the first ref.
+fn first_wanted(repo: &Repository, ad: &Advertisement, head: Option<Oid>) -> Option<Oid> {
+    let tips = || head.into_iter().chain(ad.refs.iter().map(|r| r.oid));
+    tips()
+        .find(|id| !repo.store().exists(id).unwrap_or(false))
+        .or_else(|| tips().next())
+}
+
 fn download_packs<T: Transport>(
     transport: &mut T,
     repo: &mut Repository,
@@ -205,7 +223,7 @@ fn download_packs<T: Transport>(
         body: Vec::new(),
     }) {
         Ok(r) => r,
-        Err(RemoteError::Http(msg)) if msg.starts_with("HTTP 404") => return Ok(()),
+        Err(e) if e.status() == Some(404) => return Ok(()),
         Err(e) => return Err(e),
     };
     if resp.status == 404 {
@@ -296,7 +314,8 @@ fn fetch_loose<T: Transport>(
 ) -> Result<(), RemoteError> {
     let rel: PathBuf = loose_rel_path(oid);
     let rel = rel.to_string_lossy().replace('\\', "/");
-    let bytes = get_bytes(transport, url, &format!("objects/{rel}"))?;
+    let bytes =
+        get_bytes(transport, url, &format!("objects/{rel}")).map_err(|e| e.for_object(url, oid))?;
     let plain = zlib_decompress(&bytes).map_err(|e| RemoteError::Protocol(e.to_string()))?;
     let obj =
         RawObject::decode_uncompressed(&plain).map_err(|e| RemoteError::Protocol(e.to_string()))?;
@@ -491,7 +510,7 @@ fn remote_head_symref<T: Transport>(
         body: Vec::new(),
     }) {
         Ok(r) => r,
-        Err(RemoteError::Http(msg)) if msg.starts_with("HTTP 404") => return Ok(None),
+        Err(e) if e.status() == Some(404) => return Ok(None),
         Err(e) => return Err(e),
     };
     if !(200..300).contains(&resp.status) {
@@ -546,7 +565,7 @@ fn upload_loose<T: Transport>(
     }) {
         Ok(resp) if resp.status == 200 => return Ok(()),
         Ok(_) => {}
-        Err(RemoteError::Http(msg)) if msg.starts_with("HTTP 404") => {}
+        Err(e) if e.status() == Some(404) => {}
         Err(e) => return Err(e),
     }
     let fanout = &oid.to_hex()[..2];
@@ -558,8 +577,7 @@ fn upload_loose<T: Transport>(
     }) {
         // 201 created; 405 exists — both OK for git-http-push-class clients.
         Ok(_) => {}
-        Err(RemoteError::Http(msg))
-            if msg.starts_with("HTTP 405") || msg.starts_with("HTTP 409") => {}
+        Err(e) if matches!(e.status(), Some(405 | 409)) => {}
         Err(e) => return Err(e),
     }
     let compressed = zlib_compress(&obj.encode_uncompressed())
@@ -641,9 +659,7 @@ impl DavLock {
         });
         match del {
             Ok(del) if del.status == 404 => Err(RemoteError::Rejected(NO_FILE.into())),
-            Err(RemoteError::Http(msg)) if msg.starts_with("HTTP 404") => {
-                Err(RemoteError::Rejected(NO_FILE.into()))
-            }
+            Err(e) if e.status() == Some(404) => Err(RemoteError::Rejected(NO_FILE.into())),
             del => require_success(&del?, &format!("DELETE {refname}")),
         }
     }
@@ -757,7 +773,7 @@ fn get_if_there<T: Transport>(
     }) {
         Ok(r) => r,
         // UreqTransport maps non-2xx to Err; treat missing tip as None.
-        Err(RemoteError::Http(msg)) if msg.starts_with("HTTP 404") => return Ok(None),
+        Err(e) if e.status() == Some(404) => return Ok(None),
         Err(e) => return Err(e),
     };
     if resp.status == 404 {
@@ -880,8 +896,7 @@ fn has_directory<T: Transport>(transport: &mut T, base: &str, rel: &str) -> bool
     });
     match made {
         Ok(resp) => resp.status == 405 || (200..300).contains(&resp.status),
-        Err(RemoteError::Http(msg)) => msg.starts_with("HTTP 405"),
-        Err(_) => false,
+        Err(e) => e.status() == Some(405),
     }
 }
 

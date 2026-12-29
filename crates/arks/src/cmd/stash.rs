@@ -20,23 +20,22 @@ mod entry;
 mod in_tables;
 mod list;
 mod lock;
-mod merge;
 mod patch;
 mod selected;
 mod staged;
+mod tracked;
 mod undo;
 mod untracked;
 mod work_tree_entry;
 
-use self::apply::{Stop, apply_and_tell};
+use self::apply::apply_and_tell;
 use self::cannot_save::{index_tree, no_index_tree, not_saved};
 use self::entry::{Entry, Says, entry};
 use self::in_tables::refuse_to_lose_entries;
-use self::merge::{PathMerge, merge_path, restore_staged, write_merged};
 pub(crate) use self::patch::push_patch_stash;
 use self::selected::{Selected, kind};
-use self::staged::ready_index;
-use self::work_tree_entry::work_tree_entry;
+use self::tracked::apply_tracked;
+use self::work_tree_entry::{new_entry, work_tree_entry};
 
 pub(crate) use autostash::{
     autostash_apply, autostash_place, autostash_pop, autostash_put, autostash_set_aside,
@@ -317,12 +316,22 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
         }
         w_entries.extend(found.entry);
     }
-    // Paths staged for deletion inside the pathspec.
+    // Paths staged for deletion inside the pathspec. Their files can be there still
+    // (`rm --cached`), with content that is nowhere else.
     for p in head_map.keys() {
-        if !indexed.contains(p) && matches(p) {
-            tracked.push(p.clone());
+        if indexed.contains(p) || !matches(p) {
+            continue;
+        }
+        tracked.push(p.clone());
+        // A file counts only when every directory above it is there.
+        let there = !o.staged && crate::cmd::submodule_state::in_directories(&work, p);
+        let file = there.then(|| new_entry(repo, &work, p)).flatten();
+        if let Some(e) = file {
+            w_entries
+                .extend(work_tree_entry(repo, &work, &e, true, &eol_cfg, records, flags)?.entry);
         }
     }
+    sort_entries(&mut w_entries);
     tracked.sort();
     tracked.dedup();
     if tracked.len() == beside && !any_untracked {
@@ -478,6 +487,8 @@ fn stash_push(o: &PushOpts) -> CliResult<()> {
         let head = commit_entry_map(&repo, &head)?;
         return undo::undo(&mut repo, &work, o, &head);
     }
+    // Before the reset: a file of `HEAD` can come back in the place of one of these.
+    untracked::remove_saved(&repo, &work, o, &c.untracked)?;
     if !o.staged {
         // It refuses to touch an edit that the entry cannot hold (`update-index
         // --assume-unchanged` and `--skip-worktree`).
@@ -537,7 +548,6 @@ fn stash_push(o: &PushOpts) -> CliResult<()> {
         write_index(&repo, &index)?;
     }
     drop(lock);
-    untracked::remove_saved(&repo, &work, o, &c.untracked)?;
     if o.pathspecs.is_empty() {
         crate::cmd::operation::end(&repo, false)?;
     }
@@ -739,156 +749,6 @@ fn stash_show(args: &[String]) -> CliResult<()> {
     a.push(from.to_hex());
     a.push(to.to_hex());
     crate::cmd::cmd_diff(&a)
-}
-
-/// The tracked files of the entry; `true` when they are left with conflicts.
-fn apply_tracked(
-    repo: &mut Repository,
-    w: &Oid,
-    wc: &Commit,
-    says: Says,
-    with_index: bool,
-) -> Result<bool, Stop> {
-    let base = *wc
-        .parents
-        .first()
-        .ok_or_else(|| CliError::Msg("stash commit has no parent".into()))?;
-    let base_map = commit_entry_map(repo, &base)?;
-    let w_map = commit_entry_map(repo, w)?;
-    let i_map = match wc.parents.get(1) {
-        Some(i) => commit_entry_map(repo, i)?,
-        None => HashMap::new(),
-    };
-    let work = work_tree(repo)?;
-    let head = match repo.head_oid() {
-        Ok(h) => commit_entry_map(repo, &h)?,
-        Err(_) => HashMap::new(),
-    };
-    let mut index = read_index(repo)?;
-    // `--index`: what the index will hold, or a refusal.
-    let staged = if with_index {
-        ready_index(repo, [&base_map, &i_map, &head], &mut index)?
-    } else {
-        Vec::new()
-    };
-    let idx: HashMap<String, (Oid, u32)> = index
-        .entries
-        .iter()
-        .filter(|e| e.stage() == 0)
-        .map(|e| (e.path.clone(), (e.oid, e.mode)))
-        .collect();
-    let mut paths: Vec<&String> = base_map.keys().chain(w_map.keys()).collect();
-    paths.sort();
-    paths.dedup();
-    let changed: Vec<&String> = paths
-        .into_iter()
-        .filter(|p| base_map.get(*p) != w_map.get(*p))
-        .collect();
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
-    let (check_filemode, check_symlinks) = stash_repo_flags(repo);
-    // Paths that changed in HEAD since the stash was made and are clean
-    // locally: their content is merged three-way (base = the stash's HEAD).
-    let mut merges: Vec<(String, PathMerge)> = Vec::new();
-    // Refuse instead of merging when a touched path has local changes.
-    for p in &changed {
-        let local_dirty = idx.get(*p) != head.get(*p)
-            || worktree_differs(
-                repo,
-                &work,
-                p,
-                idx.get(*p).copied(),
-                &eol_cfg,
-                check_filemode,
-                check_symlinks,
-            )?;
-        let head_moved = head.get(*p) != base_map.get(*p);
-        let kept_index_state = !head_moved
-            && idx.get(*p) == i_map.get(*p)
-            && !worktree_differs(
-                repo,
-                &work,
-                p,
-                idx.get(*p).copied(),
-                &eol_cfg,
-                check_filemode,
-                check_symlinks,
-            )?;
-        let refuse = || {
-            let unstashed = if with_index {
-                "\nIndex was not unstashed."
-            } else {
-                ""
-            };
-            Stop::Refused(format!(
-                "error: Your local changes to the following files would be overwritten by merge:\n\t{p}\n\
-                 Please commit your changes or stash them before you merge.\nAborting{unstashed}"
-            ))
-        };
-        if local_dirty && !kept_index_state {
-            return Err(refuse());
-        }
-        if head_moved {
-            // Git applies a stash as a three-way merge, so a change elsewhere
-            // in the file merges (#1001).
-            match merge_path(
-                repo,
-                &work,
-                p,
-                base_map.get(*p).copied(),
-                head.get(*p).copied(),
-                w_map.get(*p).copied(),
-            )? {
-                Some(m) => merges.push(((*p).clone(), m)),
-                None => return Err(refuse()),
-            }
-        }
-    }
-    // Remove deleted entries before materializing writes so replaced symlinks are unlinked first.
-    let mut to_write: Vec<(&String, (Oid, u32))> = Vec::new();
-    for p in &changed {
-        if merges.iter().any(|(m, _)| m == *p) {
-            continue;
-        }
-        match w_map.get(*p).copied() {
-            Some(entry_val) => to_write.push((*p, entry_val)),
-            None => {
-                let _ = checkout_blob(repo, &work, p, None, &eol_cfg)?;
-            }
-        }
-    }
-    for (p, _) in &to_write {
-        crate::cmd::switch_tree::verify_no_symlink_ancestors(&work, p)?;
-    }
-    for (p, entry_val) in to_write {
-        let entry = checkout_blob(repo, &work, p, Some(entry_val), &eol_cfg)?;
-        if !base_map.contains_key(p)
-            && i_map.contains_key(p)
-            && let Some(e) = entry
-        {
-            index.entries.retain(|x| &x.path != p);
-            index.entries.push(e);
-        }
-    }
-    let conflicted = write_merged(
-        repo,
-        &work,
-        &merges,
-        &eol_cfg,
-        says != Says::All,
-        &mut index,
-    )?;
-    if with_index && conflicted {
-        // The index holds the unmerged versions; git leaves the staged changes out too.
-        eprintln!("Index was not unstashed.");
-    } else {
-        restore_staged(repo, &work, &staged, &eol_cfg, &mut index)?;
-    }
-    sort_entries(&mut index.entries);
-    write_index(repo, &index)?;
-    if says != Says::Nothing && changed.is_empty() {
-        println!("Already up to date.");
-    }
-    Ok(conflicted)
 }
 
 /// Whether the work tree has something else than the blob and mode `expected` at `path`.

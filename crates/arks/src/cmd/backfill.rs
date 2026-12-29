@@ -133,6 +133,7 @@ fn fetch_batch(
         mark_promisor: true,
         ..Default::default()
     };
+    let _name = arks_remote::talk_to_remote(remote_name);
     arks_remote::fetch_remote_with(repo, url, remote_name, &opts)
         .map_err(|e| CliError::fatal(e.to_string()))?;
     Ok(())

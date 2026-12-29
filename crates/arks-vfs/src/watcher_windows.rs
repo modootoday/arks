@@ -6,6 +6,7 @@
 //! plus the native `#[cfg(target_os = "windows")]` [`WindowsRdcwWatcher`] backed by an
 //! overlapped `ReadDirectoryChangesW` reader thread and `FSCTL_QUERY_USN_JOURNAL` probing.
 
+use crate::watcher::changes::{Changes, is_git_internal_path};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -179,8 +180,7 @@ pub fn probe_usn_journal_capability(root: &Path) -> UsnJournalCapability {
 /// into repository-relative dirty directory hints and overflow/rescan status.
 #[derive(Debug, Clone, Default)]
 pub struct WindowsRdcwState {
-    dirty_dirs: BTreeSet<String>,
-    overflow_full_rescan: bool,
+    changes: Changes,
 }
 
 impl WindowsRdcwState {
@@ -194,11 +194,7 @@ impl WindowsRdcwState {
         if is_git_internal_path(&norm) {
             return;
         }
-        if norm.is_empty() {
-            self.dirty_dirs.insert(String::new());
-            return;
-        }
-        self.dirty_dirs.insert(parent_rel_dir(&norm));
+        self.changes.mark_entry(&norm);
     }
 
     /// Parse and incorporate a raw `FILE_NOTIFY_INFORMATION` buffer.
@@ -211,15 +207,18 @@ impl WindowsRdcwState {
     /// Mark that a kernel notification buffer overflow (`ERROR_NOTIFY_ENUM_DIR` or 0-byte
     /// completion) occurred, requiring a fail-safe full rescan.
     pub fn mark_overflow(&mut self) {
-        self.overflow_full_rescan = true;
-        self.dirty_dirs.insert(String::new());
+        self.changes.mark_overflow();
     }
 
     /// Drain sorted dirty directory hints and overflow flag, resetting both.
     pub fn drain(&mut self) -> (Vec<String>, bool) {
-        let dirty = std::mem::take(&mut self.dirty_dirs).into_iter().collect();
-        let overflow = std::mem::replace(&mut self.overflow_full_rescan, false);
-        (dirty, overflow)
+        let (dirs, overflow, _) = self.changes.drain();
+        (dirs, overflow)
+    }
+
+    /// Like [`Self::drain`], with the entries of the root that the records name.
+    pub fn drain_with_root_names(&mut self) -> (Vec<String>, bool, BTreeSet<String>) {
+        self.changes.drain()
     }
 }
 
@@ -232,23 +231,13 @@ fn normalize_windows_rel_path(raw: &str) -> String {
         .join("/")
 }
 
-fn is_git_internal_path(rel: &str) -> bool {
-    rel == ".git" || rel.starts_with(".git/") || rel.split('/').any(|seg| seg == ".git")
-}
-
-fn parent_rel_dir(rel: &str) -> String {
-    match rel.rsplit_once('/') {
-        Some((parent, _)) => parent.to_string(),
-        None => String::new(),
-    }
-}
-
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 mod windows_native {
     use super::{
         ERROR_NOTIFY_ENUM_DIR, FSCTL_QUERY_USN_JOURNAL, UsnJournalCapability, WindowsRdcwState,
     };
+    use std::collections::BTreeSet;
     use std::ffi::c_void;
     use std::io;
     use std::mem::size_of;
@@ -619,6 +608,12 @@ mod windows_native {
         /// Non-blocking drain of accumulated dirty directory hints and overflow status.
         pub fn drain_dirty_dirs(&self) -> (Vec<String>, bool) {
             self.state.lock().unwrap_or_else(|e| e.into_inner()).drain()
+        }
+
+        /// Like [`Self::drain_dirty_dirs`], with the entries of the root that the records name.
+        pub fn drain_with_root_names(&self) -> (Vec<String>, bool, BTreeSet<String>) {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.drain_with_root_names()
         }
     }
 

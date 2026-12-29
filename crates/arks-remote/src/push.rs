@@ -286,12 +286,14 @@ pub(crate) fn push_report_with<T: Transport>(
     validate_push_updates(updates)?;
 
     let info_url = join_url(url, "info/refs?service=git-receive-pack");
-    let info = transport.exchange(&HttpRequest {
-        method: "GET".into(),
-        url: info_url,
-        headers: vec![("Accept".into(), RECEIVE_AD.into())],
-        body: Vec::new(),
-    })?;
+    let info = transport
+        .exchange(&HttpRequest {
+            method: "GET".into(),
+            url: info_url,
+            headers: vec![("Accept".into(), RECEIVE_AD.into())],
+            body: Vec::new(),
+        })
+        .map_err(|e| e.for_refs(url))?;
     require_success(&info, "info/refs")?;
     // Smart clients fall back to dumb when the advertisement is not smart
     // (gitprotocol-http). Dumb push uses WebDAV (git-http-push / RFC 4918).

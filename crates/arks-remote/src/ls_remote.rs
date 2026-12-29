@@ -86,12 +86,14 @@ pub(crate) fn advertised_http<T: Transport>(
     } else {
         UPLOAD_AD
     };
-    let info = transport.exchange(&HttpRequest {
-        method: "GET".into(),
-        url: join_url(url, &format!("info/refs?service={service}")),
-        headers: vec![("Accept".into(), accept.into())],
-        body: Vec::new(),
-    })?;
+    let info = transport
+        .exchange(&HttpRequest {
+            method: "GET".into(),
+            url: join_url(url, &format!("info/refs?service={service}")),
+            headers: vec![("Accept".into(), accept.into())],
+            body: Vec::new(),
+        })
+        .map_err(|e| e.for_refs(url))?;
     require_success(&info, "info/refs")?;
     let ct = header(&info.headers, "content-type");
     if looks_like_dumb_info_refs(ct, &info.body) {

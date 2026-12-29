@@ -196,7 +196,7 @@ pub(super) fn start(
     let child = program.run(c, |c| {
         c.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::inherit())
             .spawn()
     });
     child.map_err(|error| {
