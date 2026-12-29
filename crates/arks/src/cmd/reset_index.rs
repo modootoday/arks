@@ -3,12 +3,15 @@
 //! Primary: <https://git-scm.com/docs/git-reset>.
 
 use crate::cmd::file_record::FileRecords;
-use crate::cmd::switch_tree::worktree_clean;
+use crate::cmd::marked::{keep_marks, new_outside};
+use crate::cmd::merge_engine::records::keep_and_refresh;
+use crate::cmd::switch_tree::{commit_files, worktree_clean};
 use crate::cmd::written_file::entry_without_times;
 use crate::error::CliResult;
-use crate::util::read_index;
-use arks_index::{Index, IndexEntry};
+use crate::util::{read_index, write_index};
+use arks_index::{Index, IndexEntry, sort_entries};
 use arks_object::{ObjectKind, RawObject};
+use arks_oid::Oid;
 use arks_repo::Repository;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -86,4 +89,51 @@ pub(super) fn print_unstaged(repo: &Repository, work: &Path) -> CliResult<()> {
         }
     }
     Ok(())
+}
+
+/// After `reset --keep` from `old` to `to` has written its files: the index is that of `to`, also
+/// where something else was staged. An entry that was the same already keeps its record and its
+/// marks (git-reset(1), "DISCUSSION"; measured, git 2.43.0 and 2.56.1).
+pub(super) fn take_index_of(
+    repo: &Repository,
+    work: &Path,
+    old: Option<&Oid>,
+    to: &Oid,
+) -> CliResult<()> {
+    let files = FileRecords::load(repo)?;
+    let index = read_index(repo)?;
+    let target = commit_files(repo, to)?;
+    let known = index.entries.iter().filter(|e| e.stage() == 0);
+    let known: HashMap<&str, &IndexEntry> = known.map(|e| (e.path.as_str(), e)).collect();
+    let is_same = |path: &str, file: &crate::cmd::switch_tree::TreeFile| {
+        let entry = known.get(path);
+        entry.is_some_and(|e| (e.oid, e.mode) == (file.oid, file.mode))
+    };
+    if index.entries.len() == target.len() && target.iter().all(|(path, file)| is_same(path, file))
+    {
+        return Ok(());
+    }
+    // A new path of the commit that is outside of the sparse patterns gets the skip-worktree bit.
+    // One that only was not in the index gets none.
+    let before = match old {
+        Some(old) => commit_files(repo, old)?,
+        None => HashMap::new(),
+    };
+    let mut new = target.clone();
+    new.retain(|path, file| !known.contains_key(path.as_str()) && before.get(path) != Some(file));
+    let mut left = new_outside(repo, work, std::iter::empty(), &new)?;
+    let entry = |(path, file): (&String, &crate::cmd::switch_tree::TreeFile)| {
+        let entry = left.remove(path);
+        entry.unwrap_or_else(|| entry_without_times(path, file.oid, file.mode, 0))
+    };
+    let mut entries: Vec<IndexEntry> = target.iter().map(entry).collect();
+    keep_marks(&index.entries, &mut entries);
+    keep_and_refresh(repo, work, &index.entries, files, false, &mut entries);
+    sort_entries(&mut entries);
+    let index = Index {
+        version: index.version,
+        entries,
+        extensions: Vec::new(),
+    };
+    write_index(repo, &index)
 }

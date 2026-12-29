@@ -590,7 +590,7 @@ pub(crate) fn two_way_switch(
 
 /// Take the new files and submodules outside of the sparse patterns out of `changes`, and give
 /// their entries. One with entries of the index below it that `changes` do not take away gets
-/// none: they stay (measured, git 2.43.0 and 2.56.1; not with [`enter_over_staged`]).
+/// none: they stay (measured, git 2.43.0 and 2.56.1; not with `reset --keep`).
 fn enter_outside(
     repo: &Repository,
     work: &Path,
@@ -624,7 +624,7 @@ fn enter_outside(
 
 /// Take the new submodules out of `changes`, and the new files where nothing stands, that have
 /// staged files below them: these stay, and the new ones get no entry (measured, git 2.43.0 and
-/// 2.56.1; not with [`enter_over_staged`]). Whether there were any.
+/// 2.56.1; not with `reset --keep`). Whether there were any.
 fn leave_to_staged(
     work: &Path,
     mut changes: [&mut Vec<(String, Option<TreeFile>)>; 2],
@@ -660,31 +660,6 @@ pub(crate) fn has_entries_below(
         .iter()
         .take_while(|e| e.path.starts_with(&dir));
     below.any(|e| stays(&e.path))
-}
-
-/// After `reset --keep` to `to`: a file or submodule gets its entry also where others were staged
-/// below it, and those go. Nothing is written (measured, git 2.43.0 and 2.56.1).
-pub(crate) fn enter_over_staged(repo: &Repository, work: &Path, to: &Oid) -> CliResult<()> {
-    let mut index = read_index(repo)?;
-    let mut over = commit_files(repo, to)?;
-    over.retain(|path, _| has_entries_below(&index.entries, path, |_| true));
-    if over.is_empty() {
-        return Ok(());
-    }
-    let mut entries = crate::cmd::marked::new_outside(repo, work, std::iter::empty(), &over)?;
-    over.retain(|path, _| !entries.contains_key(path));
-    for (path, file) in over {
-        let entry = crate::cmd::working_tree::index_entry_for(repo, &path, file.oid, file.mode)?;
-        entries.insert(path, entry);
-    }
-    let is_below = |path: &str| {
-        path.match_indices('/')
-            .any(|(end, _)| entries.contains_key(&path[..end]))
-    };
-    index.entries.retain(|e| !is_below(&e.path));
-    index.entries.extend(entries.into_values());
-    sort_entries(&mut index.entries);
-    write_index(repo, &index)
 }
 
 /// Refuse a name that is none in the work tree, and to write below a symbolic link, before
