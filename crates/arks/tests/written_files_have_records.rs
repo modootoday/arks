@@ -316,3 +316,34 @@ fn a_restored_file_does_not_stop_an_abort() {
         }
     }
 }
+
+/// Without a record, a file that the way back has to write counts as edited. Then nothing changes,
+/// and what is staged beside it stays.
+#[test]
+fn an_abort_over_a_file_without_a_record_keeps_what_is_staged() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let outer = TempDir::new().unwrap();
+    for (program, name) in [("git", "g"), (ARKS, "a")] {
+        let dir = repo(&outer.path().join(name));
+        // The first commit changes `mode`, and the second one stops in `c`.
+        git(&dir, &["checkout", "-q", "-b", "topic", "HEAD^"]);
+        for (path, text) in [("mode", "topic\n"), ("c", "topic\n")] {
+            fs::write(dir.join(path), text).unwrap();
+            git(&dir, &["commit", "-q", "-a", "-m", path]);
+        }
+        git(&dir, &["checkout", "-q", "main"]);
+        let stopped = output(program, &dir, &["cherry-pick", "main..topic"]);
+        assert_eq!(stopped.status.code(), Some(1), "{program}: {stopped:?}");
+        git(&dir, &["read-tree", "HEAD"]);
+        fs::write(dir.join("d/k"), "staged\n").unwrap();
+        git(&dir, &["add", "d/k"]);
+        let out = output(program, &dir, &["cherry-pick", "--abort"]);
+        assert_eq!(out.status.code(), Some(128), "{program}: {out:?}");
+        let staged = git(&dir, &["show", ":d/k"]);
+        assert_eq!(staged, "staged\n", "{program}");
+        assert_eq!(fs::read(dir.join("d/k")).unwrap(), b"staged\n", "{program}");
+        assert_eq!(fs::read(dir.join("mode")).unwrap(), b"topic\n", "{program}");
+    }
+}

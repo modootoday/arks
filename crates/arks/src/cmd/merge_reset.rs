@@ -22,9 +22,6 @@ use std::path::Path;
 pub(crate) enum Asks {
     Keep,
     Merge,
-    /// The way back of a stopped operation, which looks into a file that the index has no
-    /// record of.
-    Back,
 }
 
 /// How git ends when `reset` refuses to move to `rev`.
@@ -122,12 +119,7 @@ pub(crate) fn keep_or_merge_check(
                 }
                 // For `--merge` such an entry of `HEAD` itself counts as edited (measured, git
                 // 2.43.0 and 2.56.1).
-                Ok(_)
-                    if !keep
-                        && (i != h || asks == Asks::Back)
-                        && !is_marked(e)
-                        && never_statted(e) =>
-                {
+                Ok(_) if !keep && i != h && !is_marked(e) && never_statted(e) => {
                     !edited(repo, work, e)?
                 }
                 Ok(m) => {
