@@ -20,7 +20,10 @@ use crate::util::{open_repo, read_index, work_tree, write_index};
 use arks_index::sort_entries;
 use arks_refs::RefTarget;
 use first_checkout::{first_checkout, move_files};
-use for_branches::{is_for_branches, refuse_no_commit, refuse_path_options, refuse_without_paths};
+use for_branches::{
+    is_for_branches, refuse_merge_with_force, refuse_no_commit, refuse_path_options,
+    refuse_without_paths,
+};
 pub(crate) use guess::guess_config;
 use guess::{guess_for_checkout, guess_remote_branch};
 use start_name::{branch_after_remote, full_start, is_of_a_remote, upstream_of};
@@ -45,6 +48,8 @@ struct SwitchOpts {
     keeps_tree: bool,
     /// `--no-overwrite-ignore`.
     keeps_ignored: bool,
+    /// `--discard-changes` without `-f`: an untracked file is not given up.
+    keeps_untracked: bool,
 }
 
 fn switch_opts(p: &Parsed, force_key: &str) -> CliResult<SwitchOpts> {
@@ -79,6 +84,7 @@ fn switch_opts(p: &Parsed, force_key: &str) -> CliResult<SwitchOpts> {
         detach: p.on("detach"),
         keeps_tree: force_key != "force" || (p.opts().count() == 1 && p.value("-b").is_some()),
         keeps_ignored: p.flag("overwrite-ignore") == Some(false),
+        keeps_untracked: p.on("discard-changes") && !p.on("force"),
         track,
         guess: match p.flag("guess") {
             Some(guess) => guess,
@@ -151,7 +157,7 @@ pub(crate) fn set_upstream(
 ) -> CliResult<Option<String>> {
     let short = name.trim_start_matches("refs/heads/");
     if mode == Some("inherit") {
-        let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        let cfg = crate::util::settings(repo);
         let src = start.trim_start_matches("refs/heads/");
         let (Some(r), Some(m)) = (
             cfg.get(&format!("branch.{src}.remote")),
@@ -159,8 +165,7 @@ pub(crate) fn set_upstream(
         ) else {
             return Ok(None);
         };
-        crate::cmd::config::cmd_config(&[format!("branch.{short}.remote"), r.clone()])?;
-        crate::cmd::config::cmd_config(&[format!("branch.{short}.merge"), m.clone()])?;
+        crate::cmd::config::set_upstream(short, &r, &m)?;
         let shown = if r == "." {
             m.trim_start_matches("refs/heads/").to_string()
         } else {
@@ -169,8 +174,7 @@ pub(crate) fn set_upstream(
         return Ok(Some(format!("branch '{short}' set up to track '{shown}'.")));
     }
     let (remote, merge, shown) = upstream_of(repo, start)?;
-    crate::cmd::config::cmd_config(&[format!("branch.{short}.remote"), remote])?;
-    crate::cmd::config::cmd_config(&[format!("branch.{short}.merge"), merge])?;
+    crate::cmd::config::set_upstream(short, &remote, &merge)?;
     Ok(Some(format!("branch '{short}' set up to track '{shown}'.")))
 }
 
@@ -239,7 +243,7 @@ fn create_and_switch(
     let carried = if only_a_name {
         Vec::new()
     } else if o.force {
-        crate::cmd::working_tree::hard_reset_tree(&repo, &work, &oid, Refusal::First)?;
+        give_up_edits(&repo, &work, &oid, o)?;
         Vec::new()
     } else {
         operation::refuse_unmerged(&repo)?;
@@ -496,6 +500,14 @@ fn switch_inner(args: &[String]) -> CliResult<()> {
     let o = switch_opts(&p, "discard-changes")?;
     let mut positional = p.args();
     positional.extend(p.after_dashdash());
+    let is_known = |name: &String| {
+        let repo = open_repo()?;
+        CliResult::Ok(expand_previous(name).is_ok_and(|name| branch_or_rev(&repo, &name).is_ok()))
+    };
+    // A name that is unknown is told first.
+    if positional.first().map_or(Ok(true), is_known)? {
+        refuse_merge_with_force(&p)?;
+    }
     if let Some(name) = p.value("orphan") {
         if !positional.is_empty() {
             return Err(CliError::fatal("'--orphan' cannot take <start-point>"));
@@ -511,12 +523,6 @@ fn switch_inner(args: &[String]) -> CliResult<()> {
             129,
             "usage: git switch [<options>] [<branch>]".into(),
         ));
-    }
-    let edits_only = p.on("discard-changes") && !p.on("force");
-    if let Some(to) = positional.first().filter(|_| edits_only) {
-        let ignored_too = p.flag("overwrite-ignore") == Some(false);
-        let to = expand_previous(to)?;
-        crate::cmd::submodule_state::refuse_untracked(&open_repo()?, &to, ignored_too)?;
     }
     if let Some((name, force_create)) = create {
         let start = positional.first().cloned();
@@ -558,6 +564,7 @@ fn switch_inner(args: &[String]) -> CliResult<()> {
     if o.guess
         && let Some(remote) = guess_remote_branch(&repo, &name, true)?
     {
+        refuse_merge_with_force(&p)?;
         drop(repo);
         return create_and_switch(&name, Some(&remote), false, &o);
     }
@@ -593,6 +600,19 @@ pub(super) fn refuse_branch_held_elsewhere(
     }
 }
 
+/// The files of the commit `to`, whatever was edited: `-f` and `--discard-changes`.
+fn give_up_edits(
+    repo: &arks_repo::Repository,
+    work: &std::path::Path,
+    to: &arks_oid::Oid,
+    o: &SwitchOpts,
+) -> CliResult<()> {
+    if o.keeps_untracked {
+        crate::cmd::in_the_way::refuse_untracked(repo, work, to, o.keeps_ignored)?;
+    }
+    crate::cmd::working_tree::hard_reset_tree(repo, work, to, Refusal::First)
+}
+
 fn switch_branch(name: &str, o: &SwitchOpts) -> CliResult<()> {
     let mut repo = open_repo()?;
     let full = branch_ref(name);
@@ -620,7 +640,7 @@ fn switch_branch(name: &str, o: &SwitchOpts) -> CliResult<()> {
     let mut carried = Vec::new();
     if o.force {
         let work = work_tree(&repo)?;
-        crate::cmd::working_tree::hard_reset_tree(&repo, &work, &oid, Refusal::First)?;
+        give_up_edits(&repo, &work, &oid, o)?;
     } else if !(same_oid && index_populated) {
         let work = work_tree(&repo)?;
         let head = repo.head_oid().ok();
@@ -677,7 +697,7 @@ fn detach_to(rev: Option<&str>, o: &SwitchOpts) -> CliResult<()> {
     let carried = if keeps_tree {
         Vec::new()
     } else if o.force {
-        crate::cmd::working_tree::hard_reset_tree(&repo, &work, &oid, Refusal::First)?;
+        give_up_edits(&repo, &work, &oid, o)?;
         Vec::new()
     } else {
         move_files(&repo, &work, head.as_ref(), &oid, o.keeps_ignored)?
@@ -854,6 +874,7 @@ pub(crate) fn restore_paths_mode(
                     crate::cmd::submodule_state::restore_without(&work, &rel, src_map.keys());
                 } else if worktree && (abs.is_file() || abs.is_symlink()) {
                     fs::remove_file(&abs)?;
+                    crate::cmd::start_directory::remove_empty_parents(&work, &abs);
                 }
                 if staged {
                     index.entries.retain(|e| e.path != rel);

@@ -45,6 +45,7 @@ pub mod diff_cmd;
 pub mod diff_render;
 pub mod diffcore;
 mod dry_run_index;
+mod entry_mode;
 pub mod fast_export;
 mod fast_import_files;
 mod fast_import_ident;
@@ -165,6 +166,7 @@ pub mod shared;
 pub mod show_branch;
 pub mod sign;
 pub mod sparse_checkout;
+pub(crate) mod start_directory;
 pub mod stash;
 pub mod status_report;
 pub mod submodule;
@@ -268,6 +270,7 @@ pub use plumbing::{
     cmd_write_tree,
 };
 pub mod ergonomics;
+mod extended_pattern;
 mod onboarding;
 mod stale_refs;
 pub use ergonomics::cmd_migrate;

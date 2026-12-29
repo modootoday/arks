@@ -6,6 +6,7 @@
 //!
 //! Spec: `sot:root/v0-2-0-scope-expansion` §2.7 (E6).
 
+use crate::cmd::config::{Change, shared_config};
 use crate::cmd::shared::{head_blob_map, resolve_rev, tree_blob_map};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
@@ -137,19 +138,23 @@ fn cmd_lfs_install(args: &[String]) -> CliResult<()> {
     let _local = args.iter().any(|a| a == "--local");
     let repo = open_repo()?;
     let cfg_path = repo.common_dir().join("config");
-    let mut text = crate::cmd::config::read_to_edit(&cfg_path)?;
-    if !text.contains("[filter \"lfs\"]") {
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(
-            "[filter \"lfs\"]\n\
+    let is_there = |text: &str| text.contains("[filter \"lfs\"]");
+    if !is_there(&crate::cmd::config::read_as_text(&cfg_path)?) {
+        let file = Change::of_settings(&shared_config(&repo))?;
+        let mut text = file.text().to_string();
+        if !is_there(&text) {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(
+                "[filter \"lfs\"]\n\
 \tclean = arks lfs clean -- %f\n\
 \tsmudge = arks lfs smudge -- %f\n\
 \tprocess = arks lfs filter-process\n\
 \trequired = true\n",
-        );
-        fs::write(&cfg_path, text)?;
+            );
+            file.save(&text)?;
+        }
     }
     println!(
         "Updated Git LFS filter configuration in {}",

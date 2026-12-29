@@ -245,7 +245,7 @@ pub(crate) fn merge_one_file(repo: &mut Repository, a: &[String]) -> CliResult<u
             println!("Removing {path}");
             if abs.symlink_metadata().is_ok() {
                 let _ = fs::remove_file(&abs);
-                remove_empty_parents(&work, &abs);
+                crate::cmd::start_directory::remove_empty_parents(&work, &abs);
             }
         }
         if abs.symlink_metadata().is_err() {
@@ -431,11 +431,8 @@ pub(crate) fn checkout_side(
     if abs.symlink_metadata().is_ok() && !abs.is_dir() {
         let _ = fs::remove_file(&abs);
     }
-    #[cfg(unix)]
     if side.mode == 0o120000 {
-        let target = String::from_utf8_lossy(&payload).to_string();
-        std::os::unix::fs::symlink(target, &abs)?;
-        return Ok(());
+        return crate::cmd::entry_mode::write_link(repo, &abs, &payload);
     }
     fs::write(&abs, payload)?;
     set_exec(&abs, side.mode)
@@ -459,19 +456,6 @@ pub(crate) fn set_exec(abs: &Path, mode: u32) -> CliResult<()> {
     #[cfg(not(unix))]
     let _ = (abs, mode);
     Ok(())
-}
-
-/// Remove now-empty parent directories of `abs` up to (not including) `work`.
-pub(crate) fn remove_empty_parents(work: &Path, abs: &Path) {
-    let mut dir = abs.parent();
-    let start = std::env::current_dir().and_then(fs::canonicalize).ok();
-    let is_start = |d: &Path| start.is_some() && fs::canonicalize(d).ok() == start;
-    while let Some(d) = dir {
-        if d == work || !d.starts_with(work) || is_start(d) || fs::remove_dir(d).is_err() {
-            break;
-        }
-        dir = d.parent();
-    }
 }
 
 /// Result of a trivial (read-tree style) three-way merge into the index.
@@ -577,7 +561,7 @@ pub(crate) fn trivial_merge(
                 let abs = work.join(path);
                 if abs.symlink_metadata().is_ok() {
                     let _ = fs::remove_file(&abs);
-                    remove_empty_parents(&work, &abs);
+                    crate::cmd::start_directory::remove_empty_parents(&work, &abs);
                 }
             }
         }

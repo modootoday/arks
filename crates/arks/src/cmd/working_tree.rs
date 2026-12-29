@@ -6,6 +6,7 @@ use crate::cmd::merge_reset::{keep_or_merge_check, merge_reset_tree, prepare_kee
 use crate::cmd::mv_target;
 use crate::cmd::reset_head::{self, may_be_path, move_head, on_unborn_branch};
 use crate::cmd::shared::{head_blob_map, resolve_rev};
+use crate::cmd::start_directory;
 use crate::cmd::unmerged_paths::{Unmerged, check_options};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, rel_path_from_worktree, work_tree, write_index};
@@ -186,6 +187,9 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
     let old = repo.head_oid().ok();
     // Apply worktree/index transitions BEFORE advancing HEAD so a refused checkout
     // (e.g. symlink directory escape or conflict) never leaves HEAD silently moved.
+    if matches!(mode, "keep" | "merge" | "hard") {
+        start_directory::refuse_a_reset(&repo, &work, &target, &reset_failed(&rev))?;
+    }
     match mode {
         "keep" => {
             prepare_keep(&repo, &work, &target)?;
@@ -315,6 +319,7 @@ pub(crate) fn hard_reset_tree(
     refusal: Refusal,
 ) -> CliResult<()> {
     let _lock = crate::index_lock::keep(repo)?;
+    start_directory::refuse_a_target(repo, work, target)?;
     let prior = crate::util::read_index_to_replace(repo)?.entries;
     reset_tree_paths(repo, work, target, &prior, refusal)
 }
@@ -326,6 +331,7 @@ pub(crate) fn may_reset_hard(
     target: &Oid,
     refusal: Refusal,
 ) -> CliResult<()> {
+    start_directory::refuse_a_target(repo, work, target)?;
     let mut prior = read_index(repo)?.entries;
     marked::look_at_present_files(repo, work, &mut prior);
     let files = crate::cmd::switch_tree::commit_files(repo, target)?;
@@ -385,6 +391,7 @@ fn reset_tree_paths(
                 .is_ok_and(|m| m.file_type().is_file() || m.file_type().is_symlink())
             {
                 let _ = fs::remove_file(&abs);
+                start_directory::remove_empty_parents(work, &abs);
             }
         }
     }
@@ -658,13 +665,7 @@ pub fn cmd_rm(args: &[String]) -> CliResult<()> {
                 fs::remove_file(&abs)?;
             }
             // Remove now-empty leading directories (git `remove_dir_recursively` class).
-            let mut dir = abs.parent().map(Path::to_path_buf);
-            while let Some(d) = dir {
-                if d == work || fs::remove_dir(&d).is_err() {
-                    break;
-                }
-                dir = d.parent().map(Path::to_path_buf);
-            }
+            start_directory::remove_empty_parents(&work, &abs);
         }
     }
     Ok(())

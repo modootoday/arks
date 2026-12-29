@@ -9,7 +9,7 @@
 //! subcommand), <https://git-scm.com/docs/git-checkout>,
 //! <https://git-scm.com/docs/git-reset>, <https://git-scm.com/docs/git-stash>.
 
-use crate::cmd::shared::{effective_file_mode, trust_filemode};
+use crate::cmd::shared::{TrustedModes, effective_file_mode};
 use crate::cmd::unified_diff::{HunkStyle, write_hunks};
 use crate::error::CliResult;
 use crate::util::{read_index, work_tree, write_index};
@@ -511,7 +511,12 @@ fn contents(repo: &Repository, entry: Option<(u32, Oid)>, other: &Side) -> CliRe
     Ok(Some((mode, bytes)))
 }
 
-fn read_worktree(work: &Path, path: &str, existing_mode: Option<u32>, trust_fm: bool) -> Side {
+fn read_worktree(
+    work: &Path,
+    path: &str,
+    existing_mode: Option<u32>,
+    trusted: TrustedModes,
+) -> Side {
     let abs = work.join(path);
     let meta = fs::symlink_metadata(&abs).ok()?;
     if meta.is_dir() {
@@ -521,7 +526,7 @@ fn read_worktree(work: &Path, path: &str, existing_mode: Option<u32>, trust_fm: 
     let mode = if is_link {
         0o120000
     } else {
-        effective_file_mode(&meta, existing_mode, trust_fm, None)
+        effective_file_mode(&meta, existing_mode, trusted, None)
     };
     let bytes = if is_link {
         crate::cmd::shared::read_link_git_bytes(&abs).ok()?
@@ -547,7 +552,7 @@ fn collect(
     specs: &[String],
 ) -> CliResult<Vec<(String, Side, Side)>> {
     let work = work_tree(repo)?;
-    let trust_fm = trust_filemode(repo);
+    let trusted = TrustedModes::of(repo);
     let index = read_index(repo)?;
     let mut idx: BTreeMap<String, (u32, Oid, bool)> = BTreeMap::new();
     for e in &index.entries {
@@ -560,7 +565,7 @@ fn collect(
         let entry = idx.get(p).filter(|(_, _, ita)| !ita);
         Source::Entry(entry.map(|(m, o, _)| (*m, *o)))
     };
-    let work_side = |p: &str, existing| Source::Read(read_worktree(&work, p, existing, trust_fm));
+    let work_side = |p: &str, existing| Source::Read(read_worktree(&work, p, existing, trusted));
     let tree = |r: &str| -> CliResult<BTreeMap<String, (u32, Oid)>> {
         match commit_tree(repo, r) {
             Ok(t) => Ok(t),
@@ -1088,6 +1093,7 @@ fn lock_or_say(repo: &Repository, then: &str) -> Option<arks_index::IndexLockGua
 
 /// Set (or remove) `path` in the index. The caller holds the lock.
 fn set_index(repo: &mut Repository, work: &Path, path: &str, side: &Side) -> CliResult<()> {
+    let trusted = TrustedModes::of(repo);
     let mut index = read_index(repo)?;
     let old = index
         .entries
@@ -1128,7 +1134,7 @@ fn set_index(repo: &mut Repository, work: &Path, path: &str, side: &Side) -> Cli
         e.mode = *mode;
         e.size = bytes.len().min(u32::MAX as usize) as u32;
         let same_as_worktree =
-            read_worktree(work, path, Some(*mode), false).is_some_and(|(_, w)| &w == bytes);
+            read_worktree(work, path, Some(*mode), trusted).is_some_and(|(_, w)| &w == bytes);
         if !same_as_worktree {
             e.mtime_sec = 0;
             e.mtime_nsec = 0;
@@ -1152,7 +1158,7 @@ fn set_index(repo: &mut Repository, work: &Path, path: &str, side: &Side) -> Cli
         if u64::from(e.mtime_sec) < read_at || e.mode == 0o160000 || e.path == path {
             continue;
         }
-        let matches = read_worktree(work, &e.path, Some(e.mode), false).is_some_and(|(_, w)| {
+        let matches = read_worktree(work, &e.path, Some(e.mode), trusted).is_some_and(|(_, w)| {
             RawObject::new(ObjectKind::Blob, w)
                 .oid(repo.object_format())
                 .ok()

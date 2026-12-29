@@ -148,10 +148,7 @@ fn clone_network_no_checkout(
             b"Unnamed repository; edit this file 'description' to name the repository.\n",
         )?;
         let mut core_cfg = ConfigOut::default();
-        core_cfg.set("core.repositoryformatversion", "0");
-        core_cfg.set("core.filemode", if cfg!(unix) { "true" } else { "false" });
-        core_cfg.set("core.bare", "false");
-        core_cfg.set("core.logallrefupdates", "true");
+        core_cfg.set_core(&git_dir, "0", false)?;
         let config_path = git_dir.join("config");
         fs::write(&config_path, core_cfg.render())?;
         arks_remote::add_remote(&config_path, "origin", url.trim())?;

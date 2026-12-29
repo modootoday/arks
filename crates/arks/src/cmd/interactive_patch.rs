@@ -6,7 +6,7 @@
 use crate::cmd::add_patch::{self, PatchMode};
 use crate::cmd::core::cmd_add;
 use crate::cmd::shared::{
-    collect_untracked, effective_file_mode, index_stat_matches, trust_filemode,
+    TrustedModes, collect_untracked, effective_file_mode, index_stat_matches,
 };
 use crate::cmd::stash::holds_another_blob;
 use crate::cmd::written_file::entry_of_file;
@@ -484,13 +484,13 @@ fn stage_bytes(repo: &Repository, work: &Path, path: &str, bytes: &[u8]) -> CliR
         .iter()
         .find(|e| e.path == path && e.stage() == 0)
         .map(|e| e.mode);
-    let trust_fm = trust_filemode(repo);
+    let trusted = TrustedModes::of(repo);
     let objects_dir = repo.store().objects_dir().to_path_buf();
     // Write temp content? For staging we hash `bytes` directly, not WT.
     let obj = RawObject::new(ObjectKind::Blob, bytes.to_vec());
     let oid = write_loose(&objects_dir, repo.object_format(), &obj)?;
     let mode = match fs::metadata(work.join(path)) {
-        Ok(meta) if meta.is_file() => effective_file_mode(&meta, existing_mode, trust_fm, None),
+        Ok(meta) if meta.is_file() => effective_file_mode(&meta, existing_mode, trusted, None),
         _ => 0o100644,
     };
     // The editor may have taken a part out: the file holds more than the entry then.

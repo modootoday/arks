@@ -4,6 +4,7 @@
 
 use super::{PushOpts, Selected, Untracked, put};
 use crate::cmd::attr::EolConfig;
+use crate::cmd::shared::{TrustedModes, effective_file_mode};
 use crate::error::CliResult;
 use crate::util::read_index;
 use arks_index::{IndexEntry, sort_entries};
@@ -80,7 +81,7 @@ pub(super) fn remove_saved(
             continue;
         }
         let _ = fs::remove_file(&abs);
-        remove_empty_parents(work, &abs);
+        crate::cmd::start_directory::remove_empty_parents(work, &abs);
     }
     if o.untracked != Untracked::None {
         let index = read_index(repo)?;
@@ -114,19 +115,11 @@ pub(super) fn entries(
         if meta.file_type().is_symlink() {
             ent.mode = 0o120000;
             ent.size = byte_len.min(u32::MAX as usize) as u32;
+        } else {
+            ent.mode = effective_file_mode(&meta, None, TrustedModes::of(repo), None);
         }
         u_entries.push(ent);
     }
     sort_entries(&mut u_entries);
     Ok(u_entries)
-}
-
-pub(super) fn remove_empty_parents(work: &Path, abs: &Path) {
-    let mut dir = abs.parent();
-    while let Some(d) = dir {
-        if d == work || fs::remove_dir(d).is_err() {
-            break;
-        }
-        dir = d.parent();
-    }
 }

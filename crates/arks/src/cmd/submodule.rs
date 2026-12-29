@@ -12,10 +12,13 @@
 //! refs (nearest by breadth-first distance); clones of non-local URLs keep the
 //! arks-remote transports; `update --remote` and fetches use local transports.
 
+use self::written::{edit_gitmodules, edit_settings, not_in_gitmodules, register_added};
+use crate::cmd::config::{shared_config, then};
 use crate::cmd::other_repository::{run_in_submodule, work_in_submodule};
 use crate::cmd::written_file::{entry_of_gitmodules, entry_without_times};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, open_repo_at, read_index, work_tree, write_index};
+use arks_config::ConfigFile;
 use arks_index::sort_entries;
 use arks_object::{Commit, ObjectKind, RawObject};
 use arks_oid::Oid;
@@ -28,6 +31,7 @@ use std::path::{Path, PathBuf};
 
 mod deinit;
 mod why_kept;
+mod written;
 use deinit::sm_deinit;
 
 const USAGE: &str = "usage: git submodule [--quiet] [--cached]
@@ -521,42 +525,6 @@ fn cfg_remove_section(text: &str, section: &str) -> String {
     out
 }
 
-/// Rewrite a config file under git's `<file>.lock` protocol: a held lock
-/// (another writer, e.g. SUB-009 sync vs update) is refused, not raced.
-fn edit_file(path: &Path, f: impl FnOnce(&str) -> String) -> CliResult<()> {
-    let mut lock_name = path.as_os_str().to_owned();
-    lock_name.push(".lock");
-    let lock = PathBuf::from(lock_name);
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lock)
-        .map_err(|_| {
-            CliError::Exit(
-                255,
-                format!(
-                    "error: could not lock config file {}: File exists",
-                    path.display()
-                ),
-            )
-        })?;
-    let text = match crate::cmd::config::read_to_edit(path) {
-        Ok(text) => text,
-        Err(e) => {
-            let _ = fs::remove_file(&lock);
-            return Err(e);
-        }
-    };
-    let res = std::io::Write::write_all(&mut file, f(&text).as_bytes())
-        .and_then(|()| file.sync_all())
-        .and_then(|()| fs::rename(&lock, path));
-    if res.is_err() {
-        let _ = fs::remove_file(&lock);
-    }
-    res?;
-    Ok(())
-}
-
 // ----------------------------------------------------------- module list --
 
 /// A gitlink in the index together with its `.gitmodules` entry.
@@ -896,7 +864,7 @@ fn sm_init(args: &[String]) -> CliResult<()> {
 /// Register `.gitmodules` URLs in the repository config (`active` + `url`).
 fn init_modules(sp: &Super, specs: &[String], quiet: bool) -> CliResult<()> {
     let list = module_list(sp, specs)?;
-    let cfg_path = sp.config_path();
+    let config = shared_config(&sp.repo);
     for e in list {
         let Some(m) = &e.module else { continue };
         let cfg = sp.config();
@@ -905,18 +873,27 @@ fn init_modules(sp: &Super, specs: &[String], quiet: bool) -> CliResult<()> {
         }
         let url = sp.resolve_url(&m.url);
         let sec = format!("submodule.{}", m.name);
-        edit_file(&cfg_path, |t| {
-            let t = if cfg.get(&format!("submodule.{}.active", m.name)).is_none()
-                && cfg.get("submodule.active").is_none()
-            {
+        let to_activate = cfg.get(&format!("submodule.{}.active", m.name)).is_none()
+            && cfg.get("submodule.active").is_none();
+        edit_settings(&config, |t| {
+            let t = if to_activate {
                 cfg_set(t, &sec, "active", "true")
             } else {
                 t.to_string()
             };
             cfg_set(&t, &sec, "url", &url)
+        })
+        .map_err(|why| {
+            let path = sp.display(&e.path);
+            if let (true, CliError::Exit(255, first)) = (to_activate, &why) {
+                // Measured: git tries both settings and says it for each.
+                eprintln!("{first}");
+            }
+            let next = format!("fatal: Failed to register url for submodule path '{path}'");
+            then(why, 128, &next)
         })?;
         if let Some(u) = m.update.as_deref().filter(|u| !u.starts_with('!')) {
-            edit_file(&cfg_path, |t| cfg_set(t, &sec, "update", u))?;
+            edit_settings(&config, |t| cfg_set(t, &sec, "update", u))?;
         }
         if !quiet {
             eprintln!(
@@ -1340,8 +1317,13 @@ fn link_worktree(abs: &Path, gitdir: &Path) -> CliResult<()> {
         abs.join(".git"),
         format!("gitdir: {}\n", relative_path(&abs_c, &gd_c)),
     )?;
-    edit_file(&gitdir.join("config"), |t| {
-        cfg_set(t, "core", "worktree", &relative_path(&gd_c, &abs_c))
+    let worktree = relative_path(&gd_c, &abs_c);
+    edit_settings(&ConfigFile::at(gitdir.join("config")), |t| {
+        cfg_set(t, "core", "worktree", &worktree)
+    })
+    .map_err(|why| {
+        let next = format!("fatal: could not set 'core.worktree' to '{worktree}'");
+        then(why, 128, &next)
     })
 }
 
@@ -1400,8 +1382,12 @@ fn sync_in(
         if !quiet {
             println!("Synchronizing submodule url for '{display}'");
         }
-        edit_file(&sp.config_path(), |t| {
+        edit_settings(&shared_config(&sp.repo), |t| {
             cfg_set(t, &format!("submodule.{}", m.name), "url", &url)
+        })
+        .map_err(|why| {
+            let next = format!("fatal: failed to register url for submodule path '{display}'");
+            then(why, 128, &next)
         })?;
         if let Some(sub) = open_populated(sp, &e.path)? {
             let scfg = arks_config::ConfigSet::load(Some(sub.common_dir()));
@@ -1412,8 +1398,13 @@ fn sync_in(
                 _ => None,
             }
             .unwrap_or_else(|| "origin".into());
-            edit_file(&sub.common_dir().join("config"), |t| {
+            let config = ConfigFile::at(sub.common_dir().join("config"));
+            edit_settings(&config, |t| {
                 cfg_set(t, &format!("remote.{remote}"), "url", &url)
+            })
+            .map_err(|why| {
+                let next = format!("fatal: failed to update remote for submodule '{display}'");
+                then(why, 128, &next)
             })?;
             if recursive {
                 let abs = sp.work.join(&e.path);
@@ -1472,12 +1463,13 @@ fn sm_set_branch(args: &[String]) -> CliResult<()> {
     let sec = format!("submodule.{name}");
     let text = fs::read_to_string(&gm).unwrap_or_default();
     match branch {
-        Some(b) => edit_file(&gm, |t| cfg_set(t, &sec, "branch", &b)),
+        Some(b) => edit_gitmodules(&gm, |t| cfg_set(t, &sec, "branch", &b)),
         None if cfg_unset(&text, &sec, "branch").is_none() => Err(CliError::silent(1)),
-        None => edit_file(&gm, |t| {
+        None => edit_gitmodules(&gm, |t| {
             cfg_unset(t, &sec, "branch").unwrap_or_else(|| t.to_string())
         }),
     }
+    .map_err(|why| not_in_gitmodules(why, &sec, "branch"))
 }
 
 fn sm_set_url(args: &[String]) -> CliResult<()> {
@@ -1490,9 +1482,9 @@ fn sm_set_url(args: &[String]) -> CliResult<()> {
     };
     let sp = Super::open()?;
     let (name, mapped) = section_name_for_path(&sp, path);
-    edit_file(&sp.gitmodules_path(), |t| {
-        cfg_set(t, &format!("submodule.{name}"), "url", url)
-    })?;
+    let sec = format!("submodule.{name}");
+    edit_gitmodules(&sp.gitmodules_path(), |t| cfg_set(t, &sec, "url", url))
+        .map_err(|why| not_in_gitmodules(why, &sec, "url"))?;
     if !mapped {
         return Ok(());
     }
@@ -2024,7 +2016,8 @@ fn sm_add(args: &[String]) -> CliResult<()> {
                 .update(&format!("refs/heads/{b}"), &tip, None)?;
             fs::write(sub.git_dir().join("HEAD"), format!("ref: refs/heads/{b}\n"))?;
             let sec = format!("branch.{b}");
-            edit_file(&sub.common_dir().join("config"), |t| {
+            let config = ConfigFile::at(sub.common_dir().join("config"));
+            edit_settings(&config, |t| {
                 let t = cfg_set(t, &sec, "remote", "origin");
                 cfg_set(&t, &sec, "merge", &format!("refs/heads/{b}"))
             })?;
@@ -2039,26 +2032,11 @@ fn sm_add(args: &[String]) -> CliResult<()> {
     let sec = format!("submodule.{name}");
     if sub.oid_kind() != sp.repo.oid_kind() && !existing {
         // git has written the URL by the time it refuses; the clone stays as well.
-        edit_file(&sp.repo.common_dir().join("config"), |t| {
-            cfg_set(t, &sec, "url", &real)
-        })?;
+        edit_settings(&shared_config(&sp.repo), |t| cfg_set(t, &sec, "url", &real))?;
     }
     crate::cmd::other_format::refuse_submodule(&sp.repo, &sub, &path, existing)?;
 
-    // .gitmodules: path, url (as given), branch.
-    edit_file(&sp.gitmodules_path(), |t| {
-        let t = cfg_set(t, &sec, "path", &path);
-        let t = cfg_set(&t, &sec, "url", &repo_arg);
-        match &module.branch {
-            Some(b) => cfg_set(&t, &sec, "branch", b),
-            None => t,
-        }
-    })?;
-    // Repository config: url (resolved) and active.
-    edit_file(&sp.config_path(), |t| {
-        let t = cfg_set(t, &sec, "url", &real);
-        cfg_set(&t, &sec, "active", "true")
-    })?;
+    register_added(&sp, &module, &path, &real, &repo_arg)?;
 
     // Stage the gitlink and .gitmodules.
     let mut repo = open_repo()?;

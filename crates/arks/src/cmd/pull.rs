@@ -180,7 +180,7 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
     let p = parse("pull", args, PULL_OPTS, Mode::default())?;
     let operands = p.operands();
     let repo = open_repo()?;
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = crate::util::settings(&repo);
     let rebase_mode = match p.opts().rev().find(|(key, _, _)| *key == "rebase") {
         Some((_, _, true)) => Some("false".to_string()),
         Some((_, value, false)) => Some(value.unwrap_or("true").to_string()),
@@ -262,6 +262,7 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
         };
     }
 
+    crate::cmd::start_directory::go_to_the_top()?;
     if rebase {
         if heads.len() > 1 {
             return Err(CliError::fatal("Cannot rebase onto multiple branches."));
@@ -719,7 +720,7 @@ fn refuse_dirty_for_rebase(repo: &arks_repo::Repository, autostash: bool) -> Cli
 fn no_merge_candidates(args: &[String], repo: &arks_repo::Repository) -> CliError {
     let current = crate::cmd::shared::current_branch_name(repo).ok();
     let b = current.as_deref().unwrap_or("<branch>");
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = crate::util::settings(repo);
     let remote = cfg.get(&format!("branch.{b}.remote"));
     if let (Some(remote), Some(merge)) = (remote, cfg.get(&format!("branch.{b}.merge")))
         && current.is_some()

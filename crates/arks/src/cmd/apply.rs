@@ -19,7 +19,6 @@ use super::apply_whitespace::{Action, Whitespace};
 use super::attr::Attributes;
 use super::plumbing::quote_as_set;
 use super::whitespace::WhitespaceRules;
-use crate::cmd::merge_helpers::remove_empty_parents;
 use crate::cmd::switch_tree::verify_no_symlink_ancestors;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
@@ -389,6 +388,23 @@ fn make_room(work: &Path, path: &str, mode: u32) -> CliResult<()> {
     Ok(())
 }
 
+/// Refuse to put one of the files `made` in the place of the directory that the command was started
+/// in, or of one above it.
+fn refuse_start_directory<'a>(
+    work: &Path,
+    made: impl Iterator<Item = (&'a String, u32)>,
+) -> CliResult<()> {
+    for (path, mode) in made {
+        let place = work.join(path);
+        let is_directory = place.symlink_metadata().is_ok_and(|found| found.is_dir());
+        if is_directory && crate::cmd::start_directory::is_in(&place) {
+            let what = format!("error: unable to write file '{path}' mode {mode:o}");
+            return Err(CliError::Exit(128, format!("{what}: Is a directory")));
+        }
+    }
+    Ok(())
+}
+
 pub fn cmd_apply(args: &[String]) -> CliResult<()> {
     let config = arks_config::ConfigSet::load_discovered(&std::env::current_dir()?);
     let core_rules = WhitespaceRules::from_config(&config)?;
@@ -672,7 +688,13 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
         return Ok(());
     }
     let mut repo = repo;
-    for (path, content) in &patched.results() {
+    let results = patched.results();
+    if let Some(work) = work.as_deref().filter(|_| use_work) {
+        let made = results.iter();
+        let made = made.filter_map(|(path, file)| Some((path, file.as_ref()?.1)));
+        refuse_start_directory(work, made)?;
+    }
+    for (path, content) in &results {
         if use_work {
             let abs = work.as_ref().expect("work tree").join(path);
             match content {
@@ -690,7 +712,7 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
                     let _ = fs::remove_file(&abs);
                     let work = work.as_ref().expect("work tree");
                     if verify_no_symlink_ancestors(work, path).is_ok() {
-                        remove_empty_parents(work, &abs);
+                        crate::cmd::start_directory::remove_empty_parents(work, &abs);
                     }
                 }
             }

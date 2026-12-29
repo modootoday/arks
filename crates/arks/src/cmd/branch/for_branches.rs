@@ -111,6 +111,20 @@ pub(super) fn refuse_path_options(p: &Parsed, picks_side: bool, switches: bool) 
             refuse("'--ours/--theirs' cannot be used with switching branches".into())
         }
         true => refuse("'--ours/--theirs' needs the paths to check out".into()),
+        false => refuse_merge_with_force(p),
+    }
+}
+
+/// Edits are given up or merged into the branch, not both.
+pub(super) fn refuse_merge_with_force(p: &Parsed) -> CliResult<()> {
+    if !p.on("merge") && p.value("conflict").is_none() {
+        return Ok(());
+    }
+    if p.on("force") {
+        return refuse("'-f' cannot be used with '-m'".into());
+    }
+    match p.on("discard-changes") {
+        true => refuse("'--discard-changes' cannot be used with '--merge'".into()),
         false => Ok(()),
     }
 }

@@ -5,6 +5,7 @@
 
 use crate::error::RemoteError;
 use crate::url::{GitDaemonUrl, HttpRemoteUrl, LocalRemoteUrl, SshRemoteUrl};
+use arks_config::ConfigLock;
 use std::fs;
 use std::path::Path;
 
@@ -33,6 +34,26 @@ pub fn list_remotes(config_file: &Path) -> Result<Vec<RemoteConfig>, RemoteError
     Ok(parse_remotes(&text))
 }
 
+/// Takes the lock of a `config` and reads it; the text is empty if there is no such file.
+fn locked(config_file: &Path) -> Result<(ConfigLock, String), RemoteError> {
+    let lock = ConfigLock::behind_links(config_file).map_err(|e| {
+        RemoteError::Config(format!(
+            "could not lock config file {}: {e}",
+            config_file.display()
+        ))
+    })?;
+    let bytes = lock
+        .text()
+        .map_err(|e| RemoteError::Config(e.to_string()))?;
+    let text = String::from_utf8(bytes).map_err(|e| RemoteError::Config(e.to_string()))?;
+    Ok((lock, text))
+}
+
+fn written(lock: ConfigLock, text: &str) -> Result<(), RemoteError> {
+    lock.write(text.as_bytes())
+        .map_err(|e| RemoteError::Config(e.to_string()))
+}
+
 /// Append a remote section. Accepts http(s), SSH, `git://`, and local/file:// URLs.
 pub fn add_remote(config_file: &Path, name: &str, url: &str) -> Result<(), RemoteError> {
     validate_name(name)?;
@@ -44,18 +65,13 @@ pub fn add_remote(config_file: &Path, name: &str, url: &str) -> Result<(), Remot
     {
         return Err(RemoteError::UnsupportedUrl(url.to_string()));
     }
-    let existing = list_remotes(config_file)?;
-    if existing.iter().any(|r| r.name == name) {
+    let (lock, mut text) = locked(config_file)?;
+    if parse_remotes(&text).iter().any(|r| r.name == name) {
         return Err(RemoteError::Config(format!(
             "remote '{name}' already exists"
         )));
     }
     // Preserve non-remote lines by appending a new section.
-    let mut text = match fs::read_to_string(config_file) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(RemoteError::Config(e.to_string())),
-    };
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
@@ -64,8 +80,7 @@ pub fn add_remote(config_file: &Path, name: &str, url: &str) -> Result<(), Remot
         "[remote \"{name}\"]\n\turl = {encoded_url}\n\tfetch = {}\n",
         default_fetch_spec(name)
     ));
-    fs::write(config_file, text).map_err(|e| RemoteError::Config(e.to_string()))?;
-    Ok(())
+    written(lock, &text)
 }
 
 /// Set `core.repositoryformatversion=1`, `extensions.partialClone=<remote>`,
@@ -80,11 +95,7 @@ pub fn enable_partial_clone(
     filter: Option<&str>,
 ) -> Result<(), RemoteError> {
     let config_file = git_dir.join("config");
-    let mut text = match fs::read_to_string(&config_file) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(RemoteError::Config(e.to_string())),
-    };
+    let (lock, mut text) = locked(&config_file)?;
     text = upsert_config_key(&text, "core", "repositoryformatversion", "1");
     text = upsert_config_key(&text, "extensions", "partialClone", remote_name);
     let remote_section = format!("remote \"{remote_name}\"");
@@ -95,8 +106,7 @@ pub fn enable_partial_clone(
     if !text.ends_with('\n') {
         text.push('\n');
     }
-    fs::write(&config_file, text).map_err(|e| RemoteError::Config(e.to_string()))?;
-    Ok(())
+    written(lock, &text)
 }
 
 fn section_header_matches(header_inner: &str, target: &str) -> bool {
@@ -175,7 +185,7 @@ pub fn set_remote_url(config_file: &Path, name: &str, url: &str) -> Result<(), R
     {
         return Err(RemoteError::UnsupportedUrl(url.to_string()));
     }
-    let text = fs::read_to_string(config_file).map_err(|e| RemoteError::Config(e.to_string()))?;
+    let (lock, text) = locked(config_file)?;
     let encoded_url = encode_config_value(url);
     let mut out = String::with_capacity(text.len() + encoded_url.len());
     let mut in_remote = false;
@@ -215,14 +225,13 @@ pub fn set_remote_url(config_file: &Path, name: &str, url: &str) -> Result<(), R
         return Err(RemoteError::Config(format!("No such remote: '{name}'")));
     }
     let _ = url_written;
-    fs::write(config_file, out).map_err(|e| RemoteError::Config(e.to_string()))?;
-    Ok(())
+    written(lock, &out)
 }
 
 /// Delete the `[remote "<name>"]` section. Other sections stay byte-stable aside from that cut.
 pub fn remove_remote(config_file: &Path, name: &str) -> Result<(), RemoteError> {
     validate_name(name)?;
-    let text = fs::read_to_string(config_file).map_err(|e| RemoteError::Config(e.to_string()))?;
+    let (lock, text) = locked(config_file)?;
     let mut out = String::new();
     let mut skipping = false;
     let mut found = false;
@@ -243,7 +252,7 @@ pub fn remove_remote(config_file: &Path, name: &str) -> Result<(), RemoteError> 
     if !found {
         return Err(RemoteError::Config(format!("no such remote '{name}'")));
     }
-    fs::write(config_file, out).map_err(|e| RemoteError::Config(e.to_string()))
+    written(lock, &out)
 }
 
 pub(crate) fn fetch_specs_for(config_file: &Path, remote_name: &str) -> Vec<String> {

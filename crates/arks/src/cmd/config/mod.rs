@@ -10,17 +10,23 @@
 //! (1 invalid key / missing, 2 no section, 5 unset missing / multiple values).
 //! Cite: <https://git-scm.com/docs/git-config>.
 
+mod bytes;
 mod edit;
 mod loc;
 mod query;
+mod text;
 mod types;
 mod writer;
+
+pub(crate) use edit::{
+    Change, read_as_text, read_to_edit, shared_config, then, then_for_a_section,
+};
+pub(crate) use text::ManyValues;
+pub(crate) use types::{Key, bool_value, value_matcher};
 
 #[cfg(test)]
 mod tests;
 
-pub(crate) use edit::read_to_edit;
-pub(crate) use types::bool_value;
 pub(crate) use types::{expiry_date, parse_color, parse_int};
 
 use crate::cmd::opt_parse::{self, OptDef, Takes::*, o};
@@ -98,6 +104,28 @@ pub(super) fn usage(msg: &str) -> CliError {
 
 pub(super) fn err(code: u8, msg: impl Into<String>) -> CliError {
     CliError::Exit(code, format!("error: {}", msg.into()))
+}
+
+/// Writes what `branch` follows. Measured: when the file is locked, git says so, then this, and
+/// ends with 1 (`branch`, `checkout`, `switch`) or goes on (`push`, `fetch`, `pull`). The advice
+/// comes with `advice.setUpstreamFailure=false` too, and names the whole ref after the remote.
+pub(crate) fn set_upstream(branch: &str, remote: &str, merge: &str) -> CliResult<()> {
+    let upstream = match remote {
+        "." => merge.to_string(),
+        _ => format!("{remote}/{merge}"),
+    };
+    let next = format!(
+        "error: unable to write upstream branch configuration\n\
+         hint:\n\
+         hint: After fixing the error cause you may try to fix up\n\
+         hint: the remote tracking information by invoking:\n\
+         hint:   git branch --set-upstream-to={upstream}"
+    );
+    for (name, value) in [("remote", remote), ("merge", merge)] {
+        cmd_config(&[format!("branch.{branch}.{name}"), value.to_string()])
+            .map_err(|why| then(why, 1, &next))?;
+    }
+    Ok(())
 }
 
 pub fn cmd_config(args: &[String]) -> CliResult<()> {

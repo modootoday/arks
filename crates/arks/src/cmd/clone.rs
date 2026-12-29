@@ -79,6 +79,19 @@ impl ConfigOut {
         self.entries.push((key.to_string(), value.to_string()));
     }
 
+    /// The keys of `core` that every new repository has.
+    fn set_core(&mut self, git_dir: &Path, version: &str, is_bare: bool) -> CliResult<()> {
+        let disk = arks_repo::DiskAbilities::of(git_dir)?;
+        self.set("core.repositoryformatversion", version);
+        self.set("core.filemode", disk.filemode());
+        self.set("core.bare", if is_bare { "true" } else { "false" });
+        self.set("core.logallrefupdates", "true");
+        for (name, value) in disk.exceptions() {
+            self.set(&format!("core.{name}"), value);
+        }
+        Ok(())
+    }
+
     /// Render as a git config file, opening a section whenever it changes.
     fn render(&self) -> String {
         let mut out = String::new();
@@ -516,10 +529,7 @@ fn init_clone_layout_and_config(
     } else {
         "0"
     };
-    cfg.set("core.repositoryformatversion", format_version);
-    cfg.set("core.filemode", if cfg!(unix) { "true" } else { "false" });
-    cfg.set("core.bare", if bare { "true" } else { "false" });
-    cfg.set("core.logallrefupdates", "true");
+    cfg.set_core(&git_dir, format_version, bare)?;
     if sha256 {
         cfg.set("extensions.objectformat", "sha256");
     }

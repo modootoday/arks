@@ -66,7 +66,7 @@ fn count_only_in(repo: &Repository, tip: &Oid, base: &Oid) -> CliResult<usize> {
 
 /// `[<upstream>: ahead N, behind M]` for `-vv` (None without an upstream).
 fn upstream_info(repo: &Repository, branch: &str, tip: &Oid) -> CliResult<Option<String>> {
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = crate::util::settings(repo);
     let (Some(remote), Some(merge)) = (
         cfg.get(&format!("branch.{branch}.remote")),
         cfg.get(&format!("branch.{branch}.merge")),
@@ -412,14 +412,25 @@ fn unset_upstream_cmd(repo: &Repository, branch: Option<&str>) -> CliResult<()> 
             }
         },
     };
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = crate::util::settings(repo);
     if cfg.get(&format!("branch.{name}.merge")).is_none() {
         return Err(CliError::fatal(format!(
             "branch '{name}' has no upstream information"
         )));
     }
-    let _ = crate::cmd::config::cmd_config(&["--unset".into(), format!("branch.{name}.remote")]);
-    let _ = crate::cmd::config::cmd_config(&["--unset".into(), format!("branch.{name}.merge")]);
+    for key in ["remote", "merge"].map(|key| format!("branch.{name}.{key}")) {
+        let next = format!("fatal: could not unset '{key}'");
+        match crate::cmd::config::cmd_config(&["--unset".into(), key]) {
+            // The setting can stand in another file.
+            Err(CliError::Exit(5, why)) if why.is_empty() => {
+                return Err(CliError::Exit(128, next));
+            }
+            Err(CliError::Exit(5, why)) => {
+                return Err(CliError::Exit(128, format!("{why}\n{next}")));
+            }
+            done => done.map_err(|why| crate::cmd::config::then(why, 128, &next))?,
+        }
+    }
     Ok(())
 }
 
@@ -469,10 +480,14 @@ fn edit_description(repo: &Repository, branch: Option<&str>) -> CliResult<()> {
     let desc = crate::cmd::trailers::stripspace(&text, true);
     if desc.is_empty() {
         if cfg.get(&key).is_some() {
-            crate::cmd::config::cmd_config(&["--unset".into(), key])?;
+            let next = format!("fatal: could not unset '{key}'");
+            crate::cmd::config::cmd_config(&["--unset".into(), key])
+                .map_err(|why| crate::cmd::config::then(why, 128, &next))?;
         }
     } else {
-        crate::cmd::config::cmd_config(&[key, desc])?;
+        let next = format!("fatal: could not set '{key}' to '{desc}'");
+        crate::cmd::config::cmd_config(&[key, desc])
+            .map_err(|why| crate::cmd::config::then(why, 128, &next))?;
     }
     Ok(())
 }
@@ -735,7 +750,7 @@ fn delete_branches(names: &[String], force: bool, remotes: bool, quiet: bool) ->
 }
 
 fn upstream_oid(repo: &Repository, branch: &str) -> Option<Oid> {
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = crate::util::settings(repo);
     let remote = cfg.get(&format!("branch.{branch}.remote"))?;
     let merge = cfg.get(&format!("branch.{branch}.merge"))?;
     let short = merge.trim_start_matches("refs/heads/");

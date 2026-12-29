@@ -190,6 +190,7 @@ dependencies = [
 name = "arks-remote"
 version = "1.3.16"
 dependencies = [
+ "arks-config",
  "arks-index",
  "arks-net",
  "arks-object",
