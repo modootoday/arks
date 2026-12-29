@@ -18,6 +18,7 @@ pub mod rename;
 mod shortest;
 pub mod similarity;
 pub mod sources;
+mod word_diff;
 pub mod xdiff;
 
 use crate::cmd::bre::Bre;
