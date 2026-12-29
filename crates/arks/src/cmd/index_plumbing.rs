@@ -16,6 +16,7 @@ mod written;
 
 use crate::cmd::file_record::FileRecords;
 use crate::cmd::merge_engine::edited;
+use crate::cmd::merge_reset::never_statted;
 use crate::cmd::opt_parse::{self, Item, OptDef, Takes::*, o};
 use crate::cmd::read_tree_merge::Merge;
 use crate::cmd::read_tree_room::make_room;
@@ -1326,7 +1327,9 @@ pub(crate) fn checkout_index(args: &[String]) -> CliResult<()> {
         }
         let exists = fs::symlink_metadata(&abs).is_ok();
         if exists {
-            if prefix.is_empty() && e.stage() == 0 && stat_uptodate(&repo, &work, records, &e) {
+            // A file without a record can be anything, also when it has the content of the entry.
+            let is_known = prefix.is_empty() && e.stage() == 0 && !never_statted(&e);
+            if is_known && stat_uptodate(&repo, &work, records, &e) {
                 continue;
             }
             if !force {
@@ -1352,7 +1355,7 @@ pub(crate) fn checkout_index(args: &[String]) -> CliResult<()> {
             changed = true;
         }
     }
-    if changed {
+    if changed && !failed && refused.is_none() {
         crate::util::write_index(&repo, &index)?;
     }
     let _ = &mut repo;
