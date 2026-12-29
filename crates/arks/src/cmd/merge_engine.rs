@@ -265,10 +265,13 @@ pub(crate) fn merge_trees_worktree(
             }
             WorkOp::Write { path, side, ours } => {
                 if !(keep && ours) {
-                    if side.mode == 0o160000 {
-                        crate::cmd::switch_tree::clear_moved(work, &path, &side.oid, &before)?;
+                    let is_free = side.mode != 0o160000
+                        || crate::cmd::switch_tree::clear_moved(
+                            repo, work, &path, &side.oid, &before,
+                        )?;
+                    if is_free {
+                        write_blob(repo, work, &eol, &path, &side)?;
                     }
-                    write_blob(repo, work, &eol, &path, &side)?;
                     if side.mode != 0o160000 {
                         fresh.push(entry_of_written(work, &path, side.oid, side.mode)?);
                     }

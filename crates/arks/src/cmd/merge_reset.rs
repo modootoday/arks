@@ -7,7 +7,7 @@ use crate::cmd::merge_engine::{
     edited, ignored_in_the_way, in_the_place_of, mode_counts, untracked_in_the_way,
 };
 use crate::cmd::replay_room::Room;
-use crate::cmd::working_tree::stat_entry;
+use crate::cmd::working_tree::{index_entry_for, stat_entry};
 use crate::error::{CliError, CliResult};
 use crate::util::{read_index, write_index};
 use arks_index::{Index, IndexEntry, sort_entries};
@@ -356,6 +356,12 @@ pub(crate) fn merge_reset_tree(
     }
     let known = idx.keys().chain(&unmerged).map(String::as_str);
     let outside = new_outside(repo, work, known, &tgt)?;
+    // What is in the directory of a submodule outside of the sparse patterns stays (measured, git
+    // 2.43.0 and 2.56.1).
+    let is_full = |p: &str| fs::read_dir(work.join(p)).is_ok_and(|mut d| d.next().is_some());
+    let full = idx.values().filter(|e| e.mode == 0o160000);
+    let full = full.map(|e| e.path.as_str()).filter(|p| is_full(p));
+    let full = crate::cmd::marked::names_outside(repo, work, full);
     // The check has found nothing of the user in a directory where a file goes.
     let mut room = Room::new(work, |path| {
         idx.contains_key(path) || unmerged.iter().any(|p| p == path)
@@ -380,6 +386,9 @@ pub(crate) fn merge_reset_tree(
         match idx.get(p) {
             Some(e) if e.oid == f.oid && e.mode == f.mode => entries.push(e.clone()),
             None if outside.contains_key(p) => entries.push(outside[p].clone()),
+            _ if f.mode != 0o160000 && full.contains(p.as_str()) => {
+                entries.push(index_entry_for(repo, p, f.oid, f.mode)?);
+            }
             // A submodule: only its index entry goes back, as in a checkout.
             prior if f.mode == 0o160000 => {
                 make_room(work, p)?;

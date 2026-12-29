@@ -367,3 +367,42 @@ set +e; $P reset -q --merge gone"
         );
     }
 }
+
+/// `out/s` is a submodule outside of the patterns; `next` has another commit there, or a file.
+#[test]
+fn what_stands_in_the_place_of_a_submodule_that_changes_stays() {
+    let link = |id: &str| {
+        let id = id.repeat(40);
+        format!("git update-index --add --replace --cacheinfo 160000,{id},out/s")
+    };
+    let setup = |to: &str| {
+        format!(
+            "{}; git commit -qm one; git switch -q -c next; {to}; git commit -qm two
+git switch -q -f main; git sparse-checkout set in; rm -rf out; mkdir -p out",
+            link("1")
+        )
+    };
+    let moved = setup(&link("2"));
+    for command in [
+        "switch -q next",
+        "checkout -q next",
+        "merge -q --ff-only next",
+        "cherry-pick next",
+        "reset -q --keep next",
+    ] {
+        let left = same(&format!("{moved}; echo mine > out/s; set +e; $P {command}"));
+        assert!(left.contains("= 0\n"), "{command}: {left}");
+        assert!(left.contains("out/s: mine"), "{command}: {left}");
+    }
+    let file = setup("rm -rf out/s; git rm -q --cached out/s; echo file > out/s; git add out/s");
+    let left = same(&format!(
+        "{file}; mkdir -p out/s; echo hidden > out/s/x.ign; set +e; $P reset -q --merge next"
+    ));
+    assert!(left.contains("= 0\n"), "{left}");
+    assert!(left.contains("out/s/x.ign: hidden"), "{left}");
+    // The empty directory above goes with the submodule.
+    let gone = setup("git rm -q --cached out/s; rmdir out/s");
+    for command in ["reset -q --hard next", "switch -q -f next"] {
+        same(&format!("{gone}/s; set +e; $P {command}; ls"));
+    }
+}

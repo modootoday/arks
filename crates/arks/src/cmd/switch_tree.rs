@@ -153,8 +153,16 @@ pub(crate) fn moves_submodule(
 }
 
 /// A submodule that moves gets its directory back: a file in its place goes, as in git, which
-/// keeps it when the index has the submodule of the target already or the target has none.
-pub(crate) fn clear_moved(work: &Path, path: &str, to: &Oid, index: &Index) -> std::io::Result<()> {
+/// keeps it when the index has the submodule of the target already or the target has none. It
+/// also stays outside of the sparse patterns (measured, git 2.43.0 and 2.56.1). Whether the place
+/// is free, or a directory, now.
+pub(crate) fn clear_moved(
+    repo: &Repository,
+    work: &Path,
+    path: &str,
+    to: &Oid,
+    index: &Index,
+) -> std::io::Result<bool> {
     let place = work.join(path);
     let at = index.entries.partition_point(|e| *e.path < *path);
     let entry = index.entries.get(at).filter(|e| e.path == path);
@@ -162,13 +170,18 @@ pub(crate) fn clear_moved(work: &Path, path: &str, to: &Oid, index: &Index) -> s
         && fs::symlink_metadata(&place).is_ok_and(|m| m.is_file())
         && crate::cmd::submodule_state::in_directories(work, path)
     {
+        let outside = crate::cmd::marked::names_outside(repo, work, std::iter::once(path));
+        if !outside.is_empty() {
+            return Ok(false);
+        }
         fs::remove_file(&place)?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Move the index entries of submodules, and make the directory of one that comes.
 fn move_gitlinks(
+    repo: &Repository,
     work: &Path,
     gitlinks: &[(String, Option<TreeFile>)],
     index: &mut Index,
@@ -176,7 +189,7 @@ fn move_gitlinks(
 ) -> CliResult<()> {
     for (p, tv) in gitlinks {
         let Some(f) = tv else { continue };
-        clear_moved(work, p, &f.oid, index)?;
+        clear_moved(repo, work, p, &f.oid, index)?;
         let abs = work.join(p);
         if fs::symlink_metadata(&abs).is_err() {
             ensure_safe_parent_dir(work, p)?;
@@ -481,7 +494,7 @@ pub(crate) fn two_way_switch(
             inserts.push(new_entry);
         }
     }
-    move_gitlinks(work, &gitlinks, &mut index, &mut inserts)?;
+    move_gitlinks(repo, work, &gitlinks, &mut index, &mut inserts)?;
     if !removals.is_empty() {
         index.entries.retain(|e| !removals.contains(&e.path));
     }
