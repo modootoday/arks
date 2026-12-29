@@ -65,10 +65,14 @@ pub(crate) fn configured_source(cfg: &arks_config::ConfigSet, name: &str) -> Opt
         .into_iter()
         .next()?;
     let url = arks_net::rewrite_url_instead_of_from_config(cfg, &raw_url, false);
+    // One refspec can stand in `config` and in `config.worktree`; it counts once.
+    let mut config_specs = cfg.get_all(&format!("remote.{name}.fetch"));
+    let mut seen = std::collections::HashSet::new();
+    config_specs.retain(|spec| seen.insert(spec.clone()));
     Some(FetchSource {
         name: Some(name.to_string()),
         url,
-        config_specs: cfg.get_all(&format!("remote.{name}.fetch")),
+        config_specs,
         tag_opt: cfg.get(&format!("remote.{name}.tagopt")),
     })
 }
@@ -111,7 +115,7 @@ pub fn cmd_fetch(args: &[String]) -> CliResult<()> {
 fn fetch_parsed(p: &Parsed, action: &Action) -> CliResult<()> {
     let operands = p.operands();
     let repo = open_repo()?;
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = crate::util::settings(&repo);
     let shallow = repo.common_dir().join("shallow");
     // SHAL-001 (M20 Cx-4) / CORR-005 (M20 Cx-6): plant shallow.lock → fetch/deepen refuse.
     // Cite: https://git-scm.com/docs/gitrepository-layout (shallow)

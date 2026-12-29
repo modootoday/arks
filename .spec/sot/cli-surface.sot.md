@@ -152,7 +152,7 @@ Minimum local daily-driver surface (still a **subset claim** until later waves c
 
 | Command | Intent | Compat note |
 |---------|--------|-------------|
-| `arks init` | Create repository layout stock Git can open | gitrepository-layout |
+| `arks init` | Create repository layout stock Git can open | gitrepository-layout; `init`, `clone` and `submodule add` try the disk and write `core.filemode` always, `core.symlinks=false`, `core.ignorecase=true` and (macOS) `core.precomposeunicode=true` only where the disk needs them (git-config `core.fileMode`, `core.ignoreCase`, `core.symlinks`) |
 | `arks hash-object` | Write/read blob OID from content | Loose object format |
 | `arks cat-file` | Type/size/content by OID | Object header + inflate |
 | `arks update-ref` | Create/update/delete a ref | Refs + locking as documented |

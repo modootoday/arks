@@ -266,8 +266,7 @@ fn cmd_history_import(args: &[String]) -> CliResult<()> {
     if !was_enabled {
         let ws_id = colocated::workspace_id_for_repo(&repo);
         let _ = kstore.reconcile_external_git(&repo, &ws_id);
-        let _ = colocated::configure_kinetic_hide_refs(&repo, true);
-        let _ = colocated::configure_notes_rewrite_in_config(repo.common_dir());
+        colocated::ensure_kinetic_repo_config(&repo);
     }
     let report = import_kinetic_history_from_notes(&repo, &kstore)
         .map_err(|e| CliError::Msg(e.to_string()))?;

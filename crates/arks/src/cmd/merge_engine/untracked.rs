@@ -123,10 +123,16 @@ pub(super) fn refuse_untracked(
     let files = untracked_in_the_way(repo, work, written.iter().copied())?;
     let mut in_the_way = directories_in_the_way(repo, work, ops, &written)?;
     in_the_way.files = files.into_iter().map(str::to_owned).collect();
-    if in_the_way.is_empty() {
-        return Ok(());
-    }
-    let text = in_the_way.text(&[], "merge", "merge");
+    let text = if in_the_way.is_empty() {
+        let is_dir = |p: &&str| fs::symlink_metadata(work.join(p)).is_ok_and(|m| m.is_dir());
+        let dirs = written.iter().copied().filter(is_dir);
+        match crate::cmd::start_directory::merge_refusal(work, dirs) {
+            None => return Ok(()),
+            Some(text) => text,
+        }
+    } else {
+        in_the_way.text(&[], "merge", "merge")
+    };
     Err(CliError::Exit(1, format!("error: {text}")))
 }
 

@@ -15,17 +15,9 @@ use crate::fetch::{FetchOptions, fetch_git_with, fetch_http_with, fetch_ssh_with
 use crate::unfinished::UnfinishedClone;
 use crate::url::{GitDaemonUrl, HttpRemoteUrl, LocalRemoteUrl, SshRemoteUrl};
 use arks_refs::RefTarget;
-use arks_repo::Repository;
+use arks_repo::{DiskAbilities, Repository};
 use std::fs;
 use std::path::{Path, PathBuf};
-
-const CORE_CONFIG: &[u8] = b"\
-[core]
-\trepositoryformatversion = 0
-\tfilemode = true
-\tbare = false
-\tlogallrefupdates = true
-";
 
 pub fn clone_http(url: &str, dest: &Path) -> Result<(), RemoteError> {
     clone_http_with(url, dest, &FetchOptions::default())
@@ -244,7 +236,15 @@ fn init_git_dir(git_dir: &Path) -> Result<(), RemoteError> {
     fs::create_dir_all(git_dir.join("refs/tags")).map_err(|e| RemoteError::Msg(e.to_string()))?;
     fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n")
         .map_err(|e| RemoteError::Msg(e.to_string()))?;
-    fs::write(git_dir.join("config"), CORE_CONFIG).map_err(|e| RemoteError::Msg(e.to_string()))?;
+    let disk = DiskAbilities::of(git_dir).map_err(|e| RemoteError::Msg(e.to_string()))?;
+    let mut core = format!(
+        "[core]\n\trepositoryformatversion = 0\n\tfilemode = {}\n\tbare = false\n\tlogallrefupdates = true\n",
+        disk.filemode()
+    );
+    for (name, value) in disk.exceptions() {
+        core += &format!("\t{name} = {value}\n");
+    }
+    fs::write(git_dir.join("config"), core).map_err(|e| RemoteError::Msg(e.to_string()))?;
     Ok(())
 }
 

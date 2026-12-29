@@ -235,9 +235,7 @@ fn sparse_set(pats: &[String], cone: bool, sparse_index: Option<bool>) -> CliRes
                 .is_ok_and(|m| m.file_type().is_file() || m.file_type().is_symlink())
             {
                 let _ = fs::remove_file(&abs);
-                if let Some(parent) = abs.parent() {
-                    let _ = remove_empty_parents(parent, &work);
-                }
+                crate::cmd::start_directory::remove_empty_parents(&work, &abs);
             }
         } else {
             let was_skipped = entry.is_skip_worktree();
@@ -355,9 +353,7 @@ fn restore_sparsity_in(repo: &arks_repo::Repository) -> CliResult<()> {
         changed = true;
         if present {
             let _ = fs::remove_file(&abs);
-            if let Some(parent) = abs.parent() {
-                let _ = remove_empty_parents(parent, &work);
-            }
+            crate::cmd::start_directory::remove_empty_parents(&work, &abs);
         }
     }
     if !changed {
@@ -462,7 +458,8 @@ fn is_worktree_entry_dirty(
         return false;
     }
     let is_link = ft.is_symlink();
-    if is_link != (entry.mode == 0o120000) {
+    let stands_for_a_link = crate::cmd::entry_mode::stands_for_a_link(repo, entry, &meta);
+    if is_link != (entry.mode == 0o120000) && !stands_for_a_link {
         return true;
     }
     if !is_link && index_stat_matches(entry, &meta) {
@@ -506,13 +503,7 @@ fn materialize_entry(
     }
     let payload = repo.get_object(&entry.oid)?.payload;
     if entry.mode == 0o120000 {
-        #[cfg(unix)]
-        {
-            let target = String::from_utf8_lossy(&payload).into_owned();
-            std::os::unix::fs::symlink(&target, &abs)?;
-        }
-        #[cfg(not(unix))]
-        fs::write(&abs, &payload)?;
+        crate::cmd::entry_mode::write_link(repo, &abs, &payload)?;
     } else {
         let out = eol_cfg.normalize_checkout(work, repo.common_dir(), &entry.path, &payload);
         fs::write(&abs, out.as_ref())?;
@@ -997,22 +988,6 @@ fn config_get_simple(text: &str, section: &str, name: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn remove_empty_parents(mut dir: &Path, work: &Path) -> std::io::Result<()> {
-    while dir.starts_with(work) && dir != work {
-        match fs::remove_dir(dir) {
-            Ok(()) => {
-                if let Some(parent) = dir.parent() {
-                    dir = parent;
-                } else {
-                    break;
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -2,12 +2,15 @@
 
 use super::context::{
     Module, Opts, Super, at_directory, canonical, cfg_remove_section, cfg_set, cfg_unset,
-    edit_file, in_submodule, is_active, module_list, open_populated,
+    in_submodule, is_active, module_list, open_populated,
 };
 use super::why_kept::why_kept;
+use super::written::edit_settings;
+use crate::cmd::config::{Change, shared_config, then, then_for_a_section};
 use crate::cmd::other_repository::run_in_submodule;
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo_at;
+use arks_config::ConfigFile;
 use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
@@ -26,7 +29,7 @@ pub(super) fn sm_init(args: &[String]) -> CliResult<()> {
 /// Register `.gitmodules` URLs in the repository config (`active` + `url`).
 fn init_modules(sp: &Super, specs: &[String], quiet: bool) -> CliResult<()> {
     let list = module_list(sp, specs)?;
-    let cfg_path = sp.config_path();
+    let config = shared_config(&sp.repo);
     for e in list {
         let Some(m) = &e.module else { continue };
         let cfg = sp.config();
@@ -35,18 +38,27 @@ fn init_modules(sp: &Super, specs: &[String], quiet: bool) -> CliResult<()> {
         }
         let url = sp.resolve_url(&m.url);
         let sec = format!("submodule.{}", m.name);
-        edit_file(&cfg_path, |t| {
-            let t = if cfg.get(&format!("submodule.{}.active", m.name)).is_none()
-                && cfg.get("submodule.active").is_none()
-            {
+        let to_activate = cfg.get(&format!("submodule.{}.active", m.name)).is_none()
+            && cfg.get("submodule.active").is_none();
+        edit_settings(&config, |t| {
+            let t = if to_activate {
                 cfg_set(t, &sec, "active", "true")
             } else {
                 t.to_string()
             };
             cfg_set(&t, &sec, "url", &url)
+        })
+        .map_err(|why| {
+            let path = sp.display(&e.path);
+            if let (true, CliError::Exit(255, first)) = (to_activate, &why) {
+                // Measured: git tries both settings and says it for each.
+                eprintln!("{first}");
+            }
+            let next = format!("fatal: Failed to register url for submodule path '{path}'");
+            then(why, 128, &next)
         })?;
         if let Some(u) = m.update.as_deref().filter(|u| !u.starts_with('!')) {
-            edit_file(&cfg_path, |t| cfg_set(t, &sec, "update", u))?;
+            edit_settings(&config, |t| cfg_set(t, &sec, "update", u))?;
         }
         if !quiet {
             eprintln!(
@@ -470,8 +482,13 @@ pub(crate) fn link_worktree(abs: &Path, gitdir: &Path) -> CliResult<()> {
         abs.join(".git"),
         format!("gitdir: {}\n", relative_path(&abs_c, &gd_c)),
     )?;
-    edit_file(&gitdir.join("config"), |t| {
-        cfg_set(t, "core", "worktree", &relative_path(&gd_c, &abs_c))
+    let worktree = relative_path(&gd_c, &abs_c);
+    edit_settings(&ConfigFile::at(gitdir.join("config")), |t| {
+        cfg_set(t, "core", "worktree", &worktree)
+    })
+    .map_err(|why| {
+        let next = format!("fatal: could not set 'core.worktree' to '{worktree}'");
+        then(why, 128, &next)
     })
 }
 
@@ -556,30 +573,36 @@ pub(super) fn sm_deinit(args: &[String]) -> CliResult<()> {
             if !quiet {
                 println!("Cleared directory '{display}'");
             }
-            let mcfg = sp.module_dir(&m.name).join("config");
-            match fs::read_to_string(&mcfg) {
-                Ok(t) => {
-                    if let Some(n) = cfg_unset(&t, "core", "worktree") {
-                        fs::write(&mcfg, n)?;
+            let of_module = ConfigFile {
+                path: sp.module_dir(&m.name).join("config"),
+                shown: format!(".git/modules/{}/config", m.name),
+            };
+            match Change::of_settings(&of_module) {
+                Ok(change) => {
+                    if let Some(text) = cfg_unset(change.text(), "core", "worktree") {
+                        change.save(&text)?;
                     }
                 }
-                Err(_) => {
-                    eprintln!(
-                        "error: could not lock config file .git/modules/{}/config: No such file or directory",
-                        m.name
-                    );
+                Err(CliError::Exit(255, why)) => {
+                    eprintln!("{why}");
                     eprintln!(
                         "warning: Could not unset core.worktree setting in submodule '{display}'"
                     );
                 }
+                Err(why) => return Err(why),
             }
         }
         let cfg = sp.config();
         if let Some(url) = cfg.get(&format!("submodule.{}.url", m.name)) {
             let _ = url;
-            edit_file(&sp.config_path(), |t| {
+            let left = edit_settings(&shared_config(&sp.repo), |t| {
                 cfg_remove_section(t, &format!("submodule.{}", m.name))
-            })?;
+            });
+            match left.map_err(|why| then_for_a_section(why, 0, "")) {
+                // Measured: git says it and goes on.
+                Err(CliError::Exit(0, why)) => eprintln!("{}", why.trim_end()),
+                done => done?,
+            }
             if !quiet {
                 println!(
                     "Submodule '{}' ({}) unregistered for path '{display}'",

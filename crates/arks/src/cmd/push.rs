@@ -64,7 +64,7 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
     let p = parse("push", args, PUSH_OPTS, Mode::default())?;
     let operands = p.operands();
     let repo = open_repo()?;
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = crate::util::settings(&repo);
     if p.on("mirror") && (p.on("all") || p.on("branches") || p.on("tags") || p.on("delete")) {
         return Err(CliError::fatal(
             "options '--mirror' and '--all/--branches/--tags/--delete' cannot be used together",
@@ -410,6 +410,7 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
     };
     let mut repo_mut = open_repo()?;
     let mut tail = Vec::new();
+    let mut unset = Vec::new();
     if !opts.dry_run {
         // git-push: update refs/remotes/<remote>/<branch> after a successful push.
         if let Some(src) = &configured {
@@ -439,11 +440,14 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
                     .map(String::from)
                     .or_else(|| (u.src_label == "HEAD").then(|| current.clone()).flatten());
                 let Some(lb) = local_branch else { continue };
-                crate::cmd::config::cmd_config(&[
-                    format!("branch.{lb}.remote"),
-                    remote_name.clone(),
-                ])?;
-                crate::cmd::config::cmd_config(&[format!("branch.{lb}.merge"), u.dst.clone()])?;
+                match crate::cmd::config::set_upstream(&lb, &remote_name, &u.dst) {
+                    // The push is done: git says why the upstream is not set and ends with 0.
+                    Err(CliError::Exit(1, why)) => {
+                        unset.push(why);
+                        continue;
+                    }
+                    done => done?,
+                }
                 tail.push(format!(
                     "branch '{lb}' set up to track '{remote_name}/{b}'."
                 ));
@@ -453,6 +457,9 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
     let mut out = std::io::stdout().lock();
     for l in &tail {
         writeln!(out, "{l}")?;
+    }
+    for why in &unset {
+        eprintln!("{why}");
     }
     if opts.porcelain {
         writeln!(out, "Done")?;

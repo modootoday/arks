@@ -8,9 +8,9 @@
 
 use super::{MailMessage, Opts, in_the_way, names};
 use crate::cmd::merge_engine::write_version;
-use crate::cmd::merge_helpers::remove_empty_parents;
 use crate::cmd::replay::put_blob;
 use crate::cmd::replay_room::would_be_overwritten;
+use crate::cmd::start_directory::remove_empty_parents;
 use crate::cmd::switch_tree::verify_no_symlink_ancestors;
 use crate::error::CliResult;
 use crate::util::{read_index, work_tree};

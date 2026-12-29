@@ -5,7 +5,6 @@
 use crate::cmd::fetch::remote_names;
 use crate::cmd::remote_local::parse_refspec;
 use crate::error::{CliError, CliResult};
-use arks_config::ConfigSet;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
 
@@ -66,7 +65,7 @@ pub(super) fn is_of_a_remote(repo: &Repository, full: &str) -> bool {
 
 /// The remote and its ref for which `full` is written, by `remote.<name>.fetch`.
 fn fetched_from(repo: &Repository, full: &str) -> Option<(String, String)> {
-    let config = ConfigSet::load(Some(repo.common_dir()));
+    let config = crate::util::settings(repo);
     remote_names(&config).into_iter().find_map(|remote| {
         let specs = config.get_all(&format!("remote.{remote}.fetch"));
         let mut specs = specs.iter().map(|spec| parse_refspec(spec));

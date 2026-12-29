@@ -6,11 +6,11 @@
 //!
 //! Spec: `.spec/sot/arks-kinetic-virtual-lanes.sot.md` §3.1–§3.2.
 
-use crate::atomic::write_atomic;
 use crate::envelope::ChangeUid;
 use crate::error::KineticError;
 use crate::journal::{BookmarkTrackView, RefState, RepoView};
 use crate::store::KineticStore;
+use arks_config::ConfigLock;
 use arks_object::{Commit, ObjectKind};
 use arks_oid::Oid;
 use arks_refs::{RefTarget, is_valid_refname};
@@ -456,7 +456,7 @@ pub fn rename_bookmark(
     let new_ref = format!("{HEADS_PREFIX}{new_valid}");
 
     let _bm_lock = crate::acquire_bookmarks_lock(repo.common_dir(), "bookmark rename")?;
-    read_config(repo.common_dir())?;
+    let settings = Settings::lock(repo.common_dir())?;
     let (heads, mut view) = kstore.journal().current_view()?;
     if view.refs.contains_key(&new_ref) || repo.refs().read(&new_ref).is_ok() {
         return Err(KineticError::InvalidOp(format!(
@@ -511,13 +511,10 @@ pub fn rename_bookmark(
         };
         view.bookmark_tracking
             .insert(new_valid.clone(), updated_tv.clone());
-        remove_branch_tracking_config(repo.common_dir(), &old_valid)?;
-        write_branch_tracking_config(
-            repo.common_dir(),
-            &new_valid,
-            &updated_tv.remote,
-            &updated_tv.merge,
-        )?;
+        settings.change(|text| {
+            let text = remove_branch_tracking_in_text(text, &old_valid);
+            set_branch_tracking_in_text(&text, &new_valid, &updated_tv.remote, &updated_tv.merge)
+        })?;
     }
 
     kstore.journal().commit_op(
@@ -563,7 +560,7 @@ pub fn delete_bookmark(
     let refname = format!("{HEADS_PREFIX}{valid_name}");
 
     let _bm_lock = crate::acquire_bookmarks_lock(repo.common_dir(), "bookmark delete")?;
-    read_config(repo.common_dir())?;
+    let settings = Settings::lock(repo.common_dir())?;
     let (heads, mut view) = kstore.journal().current_view()?;
     let git_oid = repo.refs().resolve(&refname).ok();
     let old_state = view.refs.remove(&refname);
@@ -587,7 +584,7 @@ pub fn delete_bookmark(
 
     view.bookmark_changes.remove(&valid_name);
     view.bookmark_tracking.remove(&valid_name);
-    let _ = remove_branch_tracking_config(repo.common_dir(), &valid_name);
+    settings.change(|text| remove_branch_tracking_in_text(text, &valid_name))?;
 
     let mut old_targets: Vec<String> = old_state
         .map(|s| s.targets().into_iter().map(String::from).collect())
@@ -1272,17 +1269,42 @@ fn read_branch_tracking(common_dir: &Path, name: &str) -> Option<BookmarkTrackSp
     read_all_branch_tracking(common_dir).remove(name)
 }
 
-/// Text of the repository's `config` for a change; empty if there is no such file. A file
-/// that cannot be read as it is, is an error, since writing it back would drop the rest.
-fn read_config(common_dir: &Path) -> Result<String, KineticError> {
-    let path = common_dir.join("config");
-    match fs::read_to_string(&path) {
-        Ok(text) => Ok(text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(e) => Err(KineticError::Io(format!(
-            "cannot change {}: {e}; nothing was written",
-            path.display()
-        ))),
+/// The repository's `config` for a change, under its lock.
+struct Settings {
+    lock: ConfigLock,
+    text: String,
+}
+
+impl Settings {
+    /// A file that is locked or cannot be read as it is, is an error, since writing it back
+    /// would drop what another process writes or the rest of the text.
+    fn lock(common_dir: &Path) -> Result<Self, KineticError> {
+        let path = common_dir.join("config");
+        let refused = |why: &dyn std::fmt::Display| {
+            KineticError::Io(format!(
+                "cannot change {}: {why}; nothing was written",
+                path.display()
+            ))
+        };
+        let lock = ConfigLock::behind_links(&path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => {
+                refused(&"another process holds the lock file `config.lock`")
+            }
+            _ => refused(&e),
+        })?;
+        let bytes = lock.text().map_err(|e| refused(&e))?;
+        let text = String::from_utf8(bytes).map_err(|e| refused(&e.utf8_error()))?;
+        Ok(Self { lock, text })
+    }
+
+    fn change(self, change: impl Fn(&str) -> String) -> Result<(), KineticError> {
+        let updated = change(&self.text);
+        if updated != self.text {
+            self.lock
+                .durable(crate::atomic::fsync_enabled())
+                .replace(updated.as_bytes())?;
+        }
+        Ok(())
     }
 }
 
@@ -1292,23 +1314,12 @@ fn write_branch_tracking_config(
     remote: &str,
     merge: &str,
 ) -> Result<(), KineticError> {
-    let cfg_path = common_dir.join("config");
-    let existing = read_config(common_dir)?;
-    let updated = set_branch_tracking_in_text(&existing, name, remote, merge);
-    if updated != existing {
-        write_atomic(&cfg_path, updated.as_bytes())?;
-    }
-    Ok(())
+    Settings::lock(common_dir)?
+        .change(|text| set_branch_tracking_in_text(text, name, remote, merge))
 }
 
 fn remove_branch_tracking_config(common_dir: &Path, name: &str) -> Result<(), KineticError> {
-    let cfg_path = common_dir.join("config");
-    let existing = read_config(common_dir)?;
-    let updated = remove_branch_tracking_in_text(&existing, name);
-    if updated != existing {
-        write_atomic(&cfg_path, updated.as_bytes())?;
-    }
-    Ok(())
+    Settings::lock(common_dir)?.change(|text| remove_branch_tracking_in_text(text, name))
 }
 
 fn set_branch_tracking_in_text(text: &str, name: &str, remote: &str, merge: &str) -> String {

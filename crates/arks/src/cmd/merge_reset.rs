@@ -283,20 +283,14 @@ fn write_file(
     make_room(work, p)?;
     crate::cmd::switch_tree::ensure_safe_parent_dir(work, p)?;
     let abs = work.join(p);
+    crate::cmd::start_directory::remove_empty_directories(&abs);
     if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
         let _ = fs::remove_file(&abs);
     }
     let payload = repo.get_object(&f.oid)?.payload;
     if f.mode == 0o120000 {
         let _ = fs::remove_file(&abs);
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            let target = std::ffi::OsStr::from_bytes(&payload);
-            std::os::unix::fs::symlink(target, &abs)?;
-        }
-        #[cfg(not(unix))]
-        fs::write(&abs, &payload)?;
+        crate::cmd::entry_mode::write_link(repo, &abs, &payload)?;
     } else {
         let payload = arks_remote::smudge_worktree_blob(repo, work, p, &payload)?;
         let out = eol_cfg.normalize_checkout(work, repo.common_dir(), p, &payload);
@@ -383,7 +377,7 @@ pub(crate) fn merge_reset_tree(
                 .is_ok_and(|m| m.file_type().is_file() || m.file_type().is_symlink())
             {
                 fs::remove_file(&abs)?;
-                crate::cmd::merge_helpers::remove_empty_parents(work, &abs);
+                crate::cmd::start_directory::remove_empty_parents(work, &abs);
             }
         }
     }

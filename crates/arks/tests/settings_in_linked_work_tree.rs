@@ -203,3 +203,56 @@ fn cherry_finds_the_upstream() {
         &[&[&["cherry"]]],
     );
 }
+
+/// The remote `wt` stands only in the `config.worktree` of `l`, and `l` follows its `main`.
+fn remote_of_one_work_tree(root: &Path) {
+    set(root, &[("extensions.worktreeConfig", "true")]);
+    stray_file(root);
+}
+
+/// The same file without the extension: git does not read it.
+fn stray_file(root: &Path) {
+    let text = "[remote \"wt\"]\n\turl = ../new.git\n\tfetch = +refs/heads/*:refs/remotes/wt/*\n\
+                [branch \"l\"]\n\tremote = wt\n\tmerge = refs/heads/main\n";
+    fs::write(root.join(OWN).join("config.worktree"), text).unwrap();
+}
+
+const OF_ONE_WORK_TREE: &[&[&[&str]]] = &[
+    &[&["remote"], &["remote", "-v"], &["remote", "get-url", "wt"]],
+    &[&["remote", "add", "wt", "../o.git"]],
+    &[&["remote", "rename", "origin", "wt"]],
+    &[
+        &["remote", "set-url", "wt", "../o.git"],
+        &["remote", "get-url", "--all", "wt"],
+    ],
+    &[&["remote", "set-url", "--add", "wt", "../o.git"]],
+    &[&["remote", "set-url", "--push", "wt", "../o.git"]],
+    &[
+        &["fetch", "-q", "wt"],
+        &["rev-parse", "--verify", "l@{upstream}"],
+    ],
+    &[&["fetch", "-q"]],
+    &[
+        &["fetch", "-q", "wt"],
+        &["checkout", "-q", "more"],
+        &["rev-parse", "--verify", "more@{upstream}"],
+    ],
+    &[
+        &["fetch", "-q", "wt"],
+        &["branch", "-q", "x", "wt/more"],
+        &["rev-parse", "--verify", "x@{upstream}"],
+    ],
+    &[&["fetch", "-q", "wt"], &["rebase", "-q"]],
+    &[&["push", "-q", "wt", "HEAD:refs/heads/pushed"]],
+    &[&["ls-remote", "wt"], &["ls-remote", "--get-url"]],
+];
+
+#[test]
+fn a_remote_of_one_work_tree_is_known_there() {
+    as_git(remote_of_one_work_tree, OF_ONE_WORK_TREE);
+}
+
+#[test]
+fn a_remote_of_one_work_tree_does_not_count_without_the_extension() {
+    as_git(stray_file, OF_ONE_WORK_TREE);
+}

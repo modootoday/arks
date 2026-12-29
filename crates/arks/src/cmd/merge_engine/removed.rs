@@ -1,7 +1,7 @@
 //! Paths that a merge result does not have.
 
 use super::WorkOp;
-use crate::cmd::merge_helpers::remove_empty_parents;
+use crate::cmd::start_directory::remove_empty_parents;
 use crate::cmd::submodule_state::{any_below, remove_gitlink_dir};
 use arks_index::Index;
 use std::collections::HashSet;

@@ -12,7 +12,9 @@ mod refresh;
 mod unread;
 
 use crate::cmd::opt_parse::{self, Item, OptDef, Takes::*, o};
-use crate::cmd::shared::{CtimeCheck, index_stat_matches, resolve_rev};
+use crate::cmd::shared::{
+    CtimeCheck, TrustedModes, effective_file_mode, index_stat_matches, resolve_rev,
+};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree};
 use arks_index::{CE_EXTENDED, CE_VALID, Index, IndexEntry, IndexLockGuard, sort_entries};
@@ -349,15 +351,11 @@ impl Ui<'_> {
                 }
                 let oid = hash_file(self.repo, &abs, &meta, !self.st.info_only)?;
                 let mut e = entry_from_stat(path, oid, &meta);
-                if let Some(old) = self
-                    .index
-                    .entries
-                    .iter()
-                    .find(|x| x.path == path && x.stage() == 0)
-                    && !filemode_trusted(self.repo)
-                    && e.mode != 0o120000
-                {
-                    e.mode = old.mode;
+                if meta.is_file() {
+                    let mut entries = self.index.entries.iter();
+                    let old = entries.find(|x| x.path == path && x.stage() == 0);
+                    let trusted = TrustedModes::of(self.repo);
+                    e.mode = effective_file_mode(&meta, old.map(|x| x.mode), trusted, None);
                 }
                 // A file as young as the index has been read. It can be the one that is known.
                 let is_known = old.is_some_and(|old| {
@@ -534,10 +532,6 @@ impl Ui<'_> {
         }
         Ok(())
     }
-}
-
-fn filemode_trusted(repo: &Repository) -> bool {
-    crate::cmd::shared::trust_filemode(repo)
 }
 
 /// Take the lock. Beside a lock of another command `update-index` goes on, and ends with the
@@ -993,16 +987,6 @@ fn stat_uptodate(
     true
 }
 
-fn remove_empty_parents(work: &Path, file: &Path) {
-    let mut cur = file.parent();
-    while let Some(dir) = cur {
-        if dir == work || fs::remove_dir(dir).is_err() {
-            break;
-        }
-        cur = dir.parent();
-    }
-}
-
 pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
     let items = opt_parse::parse(
         "read-tree",
@@ -1326,7 +1310,7 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
                 None => {
                     if abs.is_file() || abs.is_symlink() {
                         let _ = fs::remove_file(&abs);
-                        remove_empty_parents(w, &abs);
+                        crate::cmd::start_directory::remove_empty_parents(w, &abs);
                     }
                 }
             }

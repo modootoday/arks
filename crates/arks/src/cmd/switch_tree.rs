@@ -7,6 +7,7 @@
 //! untracked file would be overwritten.
 //! Cite: `.spec/sot/cloud-agent-dropin.sot.md` §O.
 
+use crate::cmd::entry_mode::{stands_for_a_link, write_link};
 use crate::cmd::in_the_way::{InTheWay, edited_below};
 use crate::cmd::replay_room::Room;
 use crate::cmd::shared::{file_mode, file_times, index_stat_matches};
@@ -132,7 +133,7 @@ fn remove_submodules(
             .filter(|(_, tv)| tv.is_some());
         let needed = crate::cmd::submodule_state::any_below(p, new.map(|(path, _)| path));
         if crate::cmd::submodule_state::remove_gitlink_dir(work, p, needed) {
-            remove_empty_parents(work, &work.join(p));
+            crate::cmd::start_directory::remove_empty_parents(work, &work.join(p));
         }
         removals.insert(p.clone());
     }
@@ -216,6 +217,25 @@ pub(crate) fn of_a_merge(e: CliError) -> CliError {
             .replace("switch branches", "merge"),
     });
     CliError::Msg(lines.collect::<Vec<_>>().join("\n"))
+}
+
+/// Refuse a switch, before anything is changed: `edited` files, what is `in_the_way`, or one of
+/// the `new` files in the place of the directory that the command was started in.
+fn refuse(work: &Path, edited: &[String], in_the_way: &InTheWay, new: &[&str]) -> CliResult<()> {
+    let text = if edited.is_empty() {
+        crate::cmd::start_directory::merge_refusal(work, new.iter().copied())
+    } else {
+        None
+    };
+    match text {
+        Some(text) => Err(CliError::Msg(text)),
+        None if edited.is_empty() && in_the_way.is_empty() => Ok(()),
+        None => Err(CliError::Msg(in_the_way.text(
+            edited,
+            "checkout",
+            "switch branches",
+        ))),
+    }
 }
 
 /// Whether the file at `path` has the content of `want` already.
@@ -375,14 +395,7 @@ pub(crate) fn two_way_switch(
             || (below.is_some() && staged(path))
             || crate::cmd::merge_engine::is_tracked_by_other_case(work, path, &gone)
     });
-    if !conflicts.is_empty() || !in_the_way.is_empty() {
-        return Err(CliError::Msg(in_the_way.text(
-            &conflicts,
-            "checkout",
-            "switch branches",
-        )));
-    }
-
+    refuse(work, &conflicts, &in_the_way, &new)?;
     look_above(work, &updates, staged)?;
     let mut removals: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut writes: Vec<(String, TreeFile)> = Vec::new();
@@ -393,7 +406,7 @@ pub(crate) fn two_way_switch(
                 let abs = work.join(&p);
                 let _ = fs::remove_file(&abs);
                 removals.insert(p);
-                remove_empty_parents(work, &abs);
+                crate::cmd::start_directory::remove_empty_parents(work, &abs);
             }
             Some(f) => writes.push((p, f)),
         }
@@ -421,13 +434,7 @@ pub(crate) fn two_way_switch(
         }
         let _ = fs::remove_file(&abs);
         if f.mode == 0o120000 {
-            #[cfg(unix)]
-            {
-                let target = String::from_utf8_lossy(&blob.payload).to_string();
-                std::os::unix::fs::symlink(target, &abs)?;
-            }
-            #[cfg(not(unix))]
-            fs::write(&abs, &blob.payload)?;
+            write_link(repo, &abs, &blob.payload)?;
         } else {
             let out = eol_cfg.normalize_checkout(work, &common_dir, &p, &blob.payload);
             fs::write(&abs, out.as_ref())?;
@@ -677,7 +684,7 @@ fn worktree_clean_at(
     if is_link && e.mode != 0o120000 {
         return Ok(false);
     }
-    if cfg!(unix) && e.mode == 0o120000 && !is_link {
+    if e.mode == 0o120000 && !is_link && !stands_for_a_link(repo, e, &meta) {
         return Ok(false);
     }
     if !is_link && !meta.is_file() {
@@ -824,14 +831,4 @@ fn carried_changes_full(
         }
     }
     Ok((out, has_staged_diff))
-}
-
-fn remove_empty_parents(work: &Path, file: &Path) {
-    let mut cur = file.parent();
-    while let Some(dir) = cur {
-        if dir == work || fs::remove_dir(dir).is_err() {
-            break;
-        }
-        cur = dir.parent();
-    }
 }

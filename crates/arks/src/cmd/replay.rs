@@ -11,6 +11,7 @@
 //! no invented async multi-sequencer dialect). Catalog:
 //! `.spec/sot/multi-agent-git-concurrency-scenarios.sot.md`.
 
+use crate::cmd::entry_mode::{stands_for_a_link, write_link};
 use crate::cmd::replay_room::{Room, non_directory_parent, would_be_overwritten};
 use crate::cmd::shared::{committer_signature, flatten_tree, head_blob_map, resolve_rev};
 use crate::error::{CliError, CliResult};
@@ -300,14 +301,7 @@ fn write_cherry_pick_conflict(
             let _ = fs::remove_file(&abs);
         }
         if mode == 0o120000 {
-            #[cfg(unix)]
-            {
-                use std::os::unix::ffi::OsStrExt;
-                let target = std::ffi::OsStr::from_bytes(&blob.payload);
-                std::os::unix::fs::symlink(target, &abs)?;
-            }
-            #[cfg(not(unix))]
-            fs::write(&abs, &blob.payload)?;
+            write_link(&repo, &abs, &blob.payload)?;
         } else {
             fs::write(&abs, &blob.payload)?;
             #[cfg(unix)]
@@ -427,7 +421,7 @@ fn materialize_tree_only_with_modes(
             .is_ok_and(|m| m.file_type().is_file() || m.file_type().is_symlink())
         {
             let _ = fs::remove_file(&p);
-            crate::cmd::merge_helpers::remove_empty_parents(&work, &p);
+            crate::cmd::start_directory::remove_empty_parents(&work, &p);
         }
     }
     let mut entries = Vec::with_capacity(paths.len());
@@ -469,14 +463,7 @@ fn materialize_tree_only_with_modes(
         }
         if mode == 0o120000 {
             let _ = fs::remove_file(&abs);
-            #[cfg(unix)]
-            {
-                use std::os::unix::ffi::OsStrExt;
-                let target = std::ffi::OsStr::from_bytes(&blob.payload);
-                std::os::unix::fs::symlink(target, &abs)?;
-            }
-            #[cfg(not(unix))]
-            fs::write(&abs, &blob.payload)?;
+            write_link(&repo, &abs, &blob.payload)?;
         } else {
             fs::write(&abs, &blob.payload)?;
             #[cfg(unix)]
@@ -864,7 +851,7 @@ pub(crate) fn ensure_clean(repo: &Repository) -> CliResult<HashMap<String, Oid>>
                         "worktree path '{path}' is dirty; clean apply refused"
                     )));
                 }
-                if cfg!(unix) && entry.mode == 0o120000 && !is_link {
+                if entry.mode == 0o120000 && !is_link && !stands_for_a_link(repo, entry, &meta) {
                     return Err(CliError::Msg(format!(
                         "worktree path '{path}' is dirty; clean apply refused"
                     )));

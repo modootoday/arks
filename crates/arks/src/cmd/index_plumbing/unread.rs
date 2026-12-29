@@ -1,7 +1,7 @@
 //! Files that need not be read, because the index knows their size and times.
 
 use crate::cmd::file_record::FileRecords;
-use crate::cmd::shared::CtimeCheck;
+use crate::cmd::shared::{CtimeCheck, TrustedModes};
 use crate::error::CliResult;
 use arks_index::{Index, IndexEntry};
 use arks_repo::Repository;
@@ -41,7 +41,11 @@ fn same_mode(repo: &Repository, e: &IndexEntry, meta: &fs::Metadata) -> bool {
     } else {
         crate::cmd::shared::file_mode(meta)
     };
-    e.mode == mode || !super::filemode_trusted(repo) && e.mode & 0o170000 == mode & 0o170000
+    // Where the disk has no execute bit or no links, the entry says what the file is.
+    let as_entry = || {
+        crate::cmd::shared::effective_file_mode(meta, Some(e.mode), TrustedModes::of(repo), None)
+    };
+    e.mode == mode || meta.is_file() && e.mode == as_entry()
 }
 
 /// What `update-index` looks at to leave a file unread: whole seconds, as git.

@@ -452,7 +452,7 @@ fn checkout_blob(
         }
         None => {
             let _ = fs::remove_file(&abs);
-            untracked::remove_empty_parents(work, &abs);
+            crate::cmd::start_directory::remove_empty_parents(work, &abs);
             Ok(None)
         }
     }

@@ -6,13 +6,13 @@
 
 use crate::cmd::file_record::FileRecords;
 use crate::cmd::merge_engine::{is_tracked_by_other_case, touched};
-use crate::cmd::replay_room::Room;
+use crate::cmd::replay_room::{Room, non_directory_parent};
 use crate::error::{CliError, CliResult};
 use arks_index::Index;
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::fs;
 use std::path::Path;
@@ -99,6 +99,53 @@ impl InTheWay {
         }
         format!("{}Aborting", parts.join("error: "))
     }
+}
+
+/// `switch --discard-changes` gives up edits, not a file that git does not know: refuse to go to
+/// `to` where one is in the way. An ignored file counts only with `keeps_ignored`. As with git,
+/// the first path is named, and equal content does not help.
+/// Cite: <https://git-scm.com/docs/git-switch> (`--discard-changes`).
+pub(crate) fn refuse_untracked(
+    repo: &Repository,
+    work: &Path,
+    to: &Oid,
+    keeps_ignored: bool,
+) -> CliResult<()> {
+    const SUBMODULE: u32 = 0o160000;
+    let index = crate::util::read_index(repo)?;
+    let known: HashMap<&str, u32> = index
+        .entries
+        .iter()
+        .map(|e| (e.path.as_str(), e.mode))
+        .collect();
+    let files = crate::cmd::switch_tree::commit_files(repo, to)?;
+    let is_dir = |path: &str| fs::symlink_metadata(work.join(path)).is_ok_and(|m| m.is_dir());
+    let new = files
+        .iter()
+        .filter(|(path, file)| {
+            !known.contains_key(path.as_str()) && !(file.mode == SUBMODULE && is_dir(path))
+        })
+        .map(|(path, _)| path.as_str());
+    // A tracked file that goes, when a directory is in its place.
+    let gone = known
+        .iter()
+        .filter(|(path, mode)| **mode != SUBMODULE && !files.contains_key(**path))
+        .map(|(path, _)| *path)
+        .filter(|path| is_dir(path) && non_directory_parent(work, path).is_none());
+    let paths: BTreeSet<&str> = new.chain(gone).collect();
+    let is_known = |_: Option<&str>, path: &str| known.contains_key(path);
+    let found = InTheWay::of(work, paths.into_iter(), keeps_ignored, is_known);
+    let text = match (found.files.first(), found.dirs.first()) {
+        (None, None) => return Ok(()),
+        (Some(file), dir) if dir.is_none_or(|dir| file < dir) => {
+            format!("error: Untracked working tree file '{file}' would be overwritten by merge.")
+        }
+        (_, dir) => {
+            let dir = dir.map_or("", String::as_str);
+            format!("error: Updating '{dir}' would lose untracked files in it")
+        }
+    };
+    Err(CliError::Exit(128, text))
 }
 
 /// Refuse to go from `from` to `to` when an ignored file, or another untracked one, is in the

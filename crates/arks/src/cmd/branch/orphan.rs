@@ -11,7 +11,6 @@ use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
 
 /// `checkout --orphan <new-branch> [<start-point>]`.
 ///
@@ -117,16 +116,8 @@ pub(super) fn switch_orphan(name: &str) -> CliResult<()> {
         let abs = work.join(p);
         if abs.is_file() || abs.is_symlink() {
             let _ = fs::remove_file(&abs);
-            // Directories emptied by the removal go as well, as in Git;
-            // `remove_dir` leaves one that still holds other files (#1014).
-            // The directory that the command was started in stays too.
-            let mut dir = abs.parent();
-            while let Some(d) = dir {
-                if d == work || is_start(d) || fs::remove_dir(d).is_err() {
-                    break;
-                }
-                dir = d.parent();
-            }
+            // Directories emptied by the removal go as well (#1014).
+            crate::cmd::start_directory::remove_empty_parents(&work, &abs);
         }
     }
     index.entries.retain(|e| !head_files.contains_key(&e.path));
@@ -136,12 +127,4 @@ pub(super) fn switch_orphan(name: &str) -> CliResult<()> {
         eprintln!("Switched to a new branch '{name}'");
     }
     operation::end(&repo, !crate::util::quiet())
-}
-
-/// Whether `dir` is the directory that the command was started in.
-fn is_start(dir: &Path) -> bool {
-    crate::util::cwd().is_ok_and(|start| {
-        start == dir
-            || matches!((start.canonicalize(), dir.canonicalize()), (Ok(a), Ok(b)) if a == b)
-    })
 }

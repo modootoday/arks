@@ -242,6 +242,17 @@ pub(crate) struct LocalFetchOpts {
     pub action: String,
 }
 
+/// `--set-upstream`. The fetch is done: git says why the upstream is not set and ends with 0.
+fn set_upstream(branch: &str, remote: &str, merge: &str) -> CliResult<()> {
+    match crate::cmd::config::set_upstream(branch, remote, merge) {
+        Err(CliError::Exit(1, why)) => {
+            eprintln!("{why}");
+            Ok(())
+        }
+        done => done,
+    }
+}
+
 /// `fetch` from a local repository. Returns `Err(Exit(1))` when a ref update
 /// was rejected (after reporting), as git does.
 pub(crate) fn fetch_local(
@@ -255,7 +266,7 @@ pub(crate) fn fetch_local(
     let remote_refs = advertised_refs(&src)?;
     let explicit = !cmdline.is_empty();
     // For-merge: explicit refs, else the current branch's configured upstream.
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = crate::util::settings(&repo);
     let current = checked_out_branch(&repo);
     let upstreams = configured_upstreams(&cfg, current.as_deref(), source);
     let has_config_specs = source.name.is_some() && !source.config_specs.is_empty();
@@ -576,8 +587,7 @@ pub(crate) fn fetch_local(
         ) {
             (Some(b), [one]) if explicit => {
                 let remote = source.name.clone().unwrap_or_else(|| url.to_string());
-                crate::cmd::config::cmd_config(&[format!("branch.{b}.remote"), remote])?;
-                crate::cmd::config::cmd_config(&[format!("branch.{b}.merge"), one.src.clone()])?;
+                set_upstream(b, &remote, &one.src)?;
             }
             (None, _) => eprintln!(
                 "warning: could not set upstream of HEAD to '{}' from '{}' when it does not point to any branch.",

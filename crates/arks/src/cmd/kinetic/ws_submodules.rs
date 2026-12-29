@@ -361,7 +361,7 @@ fn prepare_submodule_gitdir(
             &dst_cfg,
             format!(
                 "[core]\n\trepositoryformatversion = 0\n\tfilemode = {}\n\tbare = false\n",
-                cfg!(unix)
+                arks_repo::DiskAbilities::of(ws_sub_gitdir)?.filemode()
             ),
         )?;
     }
