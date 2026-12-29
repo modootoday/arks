@@ -10,7 +10,7 @@ use crate::cmd::kinetic::{current_at_op, flatten_tree_local};
 use crate::cmd::shared::file_times;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
-use arks_config::{ConfigFile, ConfigScope, ConfigSet};
+use arks_config::{ConfigFile, ConfigSet};
 use arks_index::{CE_EXTENDED, Index, IndexEntry, sort_entries};
 use arks_kinetic::{ConflictManifest, RefState, RepoView, SparseProfile};
 use arks_object::{Commit, ObjectKind, TreeMode};
@@ -651,14 +651,7 @@ pub fn current_wc_oid_for_repo(repo: &Repository, view: &RepoView) -> Option<Oid
 }
 
 fn load_repo_config(repo: &Repository) -> ConfigSet {
-    let mut cfg = ConfigSet::load(Some(repo.common_dir()));
-    if repo.git_dir() != repo.common_dir() {
-        let wt_cfg = repo.git_dir().join("config.worktree");
-        if wt_cfg.is_file() {
-            let _ = cfg.add_file(&wt_cfg, ConfigScope::Local);
-        }
-    }
-    cfg
+    ConfigSet::load(Some(repo.git_dir()))
 }
 
 /// Return the configured `arks.history.trailer` mode (`auto`, `always`, `never`, with `off`/`false`/`no` as synonyms of `never`; default `"auto"`).

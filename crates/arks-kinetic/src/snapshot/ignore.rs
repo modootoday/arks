@@ -1,5 +1,6 @@
-//! Gitignore rule parsing, matching, and `[core]` Git config key resolution.
+//! Gitignore rule parsing and matching, and the settings that they need.
 
+use arks_config::ConfigSet;
 use arks_repo::Repository;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -41,7 +42,7 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 fn resolve_excludes_file_path(repo: &Repository, work_tree: &Path) -> Option<PathBuf> {
-    let configured = read_effective_core_key(repo, "excludesfile");
+    let configured = ConfigSet::load(Some(repo.git_dir())).get("core.excludesfile");
     resolve_excludes_file_value(
         configured.as_deref(),
         work_tree,
@@ -108,210 +109,11 @@ pub(super) fn resolve_excludes_file_value(
     home.map(|h| h.join(".config").join("git").join("ignore"))
 }
 
-/// Resolve `core.symlinks` across global/local/worktree/env Git configs (default `true`).
+/// `core.symlinks` as the work tree reads it (default `true`).
 pub(crate) fn resolve_core_symlinks(repo: &Repository) -> bool {
-    match read_effective_core_key(repo, "symlinks") {
-        Some(raw) => {
-            let trimmed = raw.trim();
-            !(trimmed.eq_ignore_ascii_case("false")
-                || trimmed == "0"
-                || trimmed.eq_ignore_ascii_case("no")
-                || trimmed.eq_ignore_ascii_case("off"))
-        }
-        None => true,
-    }
-}
-
-pub(crate) fn read_effective_core_key(repo: &Repository, target_key: &str) -> Option<String> {
-    let mut val: Option<String> = None;
-
-    // 1. Global Git config (`$GIT_CONFIG_GLOBAL` replaces XDG + `~/.gitconfig`).
-    if let Some(global_override) = std::env::var_os("GIT_CONFIG_GLOBAL") {
-        if !global_override.is_empty()
-            && let Some(found) = read_core_key_from_path(Path::new(&global_override), target_key)
-        {
-            val = Some(found);
-        }
-    } else {
-        let xdg_cfg = env_var_path("XDG_CONFIG_HOME")
-            .map(|x| x.join("git").join("config"))
-            .or_else(|| home_dir().map(|h| h.join(".config").join("git").join("config")));
-        if let Some(p) = xdg_cfg
-            && let Some(found) = read_core_key_from_path(&p, target_key)
-        {
-            val = Some(found);
-        }
-        if let Some(h) = home_dir()
-            && let Some(found) = read_core_key_from_path(&h.join(".gitconfig"), target_key)
-        {
-            val = Some(found);
-        }
-    }
-
-    // 2. Repository-local config (`$GIT_COMMON_DIR/config`, then optional worktree overlay).
-    if let Some(found) = read_core_key_from_path(&repo.common_dir().join("config"), target_key) {
-        val = Some(found);
-    }
-    let wt_cfg = repo.git_dir().join("config.worktree");
-    if wt_cfg.is_file()
-        && let Some(found) = read_core_key_from_path(&wt_cfg, target_key)
-    {
-        val = Some(found);
-    }
-
-    // 3. Environment config overrides (`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_i` / `GIT_CONFIG_VALUE_i`).
-    if let Some(count) = std::env::var("GIT_CONFIG_COUNT")
-        .ok()
-        .and_then(|c| c.trim().parse::<usize>().ok())
-    {
-        let full_key = format!("core.{target_key}");
-        for i in 0..count {
-            let Ok(k) = std::env::var(format!("GIT_CONFIG_KEY_{i}")) else {
-                continue;
-            };
-            if k.trim().eq_ignore_ascii_case(&full_key)
-                && let Ok(v) = std::env::var(format!("GIT_CONFIG_VALUE_{i}"))
-            {
-                val = Some(v);
-            }
-        }
-    }
-
-    val
-}
-
-fn read_core_key_from_path(path: &Path, target_key: &str) -> Option<String> {
-    let text = fs::read_to_string(path).ok()?;
-    parse_core_key_from_text(&text, target_key)
-}
-
-#[cfg(test)]
-pub(super) fn parse_core_excludes_file_from_text(text: &str) -> Option<String> {
-    parse_core_key_from_text(text, "excludesfile")
-}
-
-pub(super) fn parse_core_key_from_text(text: &str, target_key: &str) -> Option<String> {
-    let mut in_core = false;
-    let mut found: Option<String> = None;
-    let lines: Vec<&str> = text.lines().collect();
-    let mut i = 0;
-    while i < lines.len() {
-        let raw = lines[i].trim_start_matches('\u{feff}');
-        i += 1;
-        let mut rest = raw.trim_start();
-        if rest.is_empty() || rest.starts_with('#') || rest.starts_with(';') {
-            continue;
-        }
-        if let Some(after_open) = rest.strip_prefix('[') {
-            let Some(close_idx) = find_section_close(after_open) else {
-                in_core = false;
-                continue;
-            };
-            let header = after_open[..close_idx].trim();
-            in_core = header.eq_ignore_ascii_case("core");
-            rest = after_open[close_idx + 1..].trim_start();
-            if rest.is_empty() || rest.starts_with('#') || rest.starts_with(';') {
-                continue;
-            }
-        }
-        if !in_core {
-            continue;
-        }
-        let name_end = rest
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
-            .unwrap_or(rest.len());
-        let name = &rest[..name_end];
-        if !name.eq_ignore_ascii_case(target_key) {
-            continue;
-        }
-        let after_name = rest[name_end..].trim_start();
-        let Some(val_src) = after_name.strip_prefix('=') else {
-            continue;
-        };
-        let mut logical = val_src.trim_end_matches('\r').to_string();
-        while ends_with_unescaped_backslash(&logical) && i < lines.len() {
-            logical.pop();
-            logical.push_str(lines[i].trim_end_matches('\r'));
-            i += 1;
-        }
-        if let Some(parsed) = parse_git_config_value(&logical) {
-            found = Some(parsed);
-        }
-    }
-    found
-}
-
-fn find_section_close(after_open: &str) -> Option<usize> {
-    let mut in_quote = false;
-    let mut escaped = false;
-    for (idx, ch) in after_open.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_quote => escaped = true,
-            '"' => in_quote = !in_quote,
-            ']' if !in_quote => return Some(idx),
-            _ => {}
-        }
-    }
-    None
-}
-
-fn ends_with_unescaped_backslash(s: &str) -> bool {
-    s.bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 1
-}
-
-fn parse_git_config_value(src: &str) -> Option<String> {
-    let mut out = String::new();
-    let mut in_quote = false;
-    let mut pending_ws = String::new();
-    let mut started = false;
-    let mut chars = src.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => {
-                out.push_str(&pending_ws);
-                pending_ws.clear();
-                in_quote = !in_quote;
-                started = true;
-            }
-            '\\' => {
-                out.push_str(&pending_ws);
-                pending_ws.clear();
-                started = true;
-                match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some('b') => {
-                        out.pop();
-                    }
-                    Some('\\') => out.push('\\'),
-                    Some('"') => out.push('"'),
-                    Some('\n') => {}
-                    Some(_) => return None,
-                    None => {}
-                }
-            }
-            '#' | ';' if !in_quote => break,
-            c if c.is_whitespace() && !in_quote => {
-                if started {
-                    pending_ws.push(c);
-                }
-            }
-            c => {
-                out.push_str(&pending_ws);
-                pending_ws.clear();
-                out.push(c);
-                started = true;
-            }
-        }
-    }
-    if in_quote {
-        return None;
-    }
-    Some(out)
+    ConfigSet::load(Some(repo.git_dir()))
+        .get_bool("core.symlinks")
+        .unwrap_or(true)
 }
 
 pub(crate) fn append_ignore_file(path: &Path, base_dir: &str, out: &mut Vec<IgnoreRule>) {
