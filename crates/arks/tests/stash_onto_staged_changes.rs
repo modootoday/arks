@@ -142,6 +142,35 @@ fn a_staged_change_in_the_same_line_is_a_conflict() {
     }
 }
 
+/// A path that keeps its staged state is not touched, so an edit in it is no obstacle.
+#[test]
+fn an_edit_where_the_staged_state_stays_is_no_obstacle() {
+    let of_a_path = [
+        "write n a",
+        "add n",
+        "commit -qm n",
+        "edit 9 staged",
+        "add f",
+        "edit 9 edit",
+        "write n b",
+        "stash push -q -- n",
+    ];
+    both(&of_a_path, 0);
+    let staged = ["edit 9 staged", "stash push -q", "edit 9 staged"];
+    both(&[&staged[..], &["add f", "edit 9 edit"]].concat(), 0);
+    let more = ["edit 1 staged", "add f", "edit 5 edit"];
+    both(&[&staged[..], &more].concat(), 0);
+    let gone = [
+        "write n a",
+        "add n",
+        "commit -qm n",
+        "rm -q --cached f",
+        "write n b",
+        "stash push -q -- n",
+    ];
+    both(&gone, 0);
+}
+
 #[test]
 fn an_edit_that_is_not_staged_is_kept() {
     let edit = ["edit 9 edit", "stash push -q"];
