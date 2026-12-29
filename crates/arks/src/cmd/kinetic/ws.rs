@@ -6,7 +6,7 @@
 
 use crate::cmd::kinetic::{
     colocated, default_actor, default_signature, load_view_and_dag, resolve_single_rev,
-    wants_help_flag, ws_changes,
+    wants_help_flag, ws_changes, ws_directory,
     ws_submodules::{self, SubmoduleSpawnMode, SubmoduleSpawnOutcome},
 };
 use crate::error::{CliError, CliResult};
@@ -896,42 +896,8 @@ fn cmd_ws_exec(args: &[String]) -> CliResult<()> {
             .map_err(|e| CliError::Msg(e.to_string()))?;
         let _ = kstore.pin_gc_keep_ref(&mut repo, &new_oid);
         if let Some(ref root) = rec.root_path {
-            let admin = colocated::linked_worktree_admin_dir(&repo, &ws_id);
-            if admin.is_dir() {
-                let profile = rec.profile.as_deref().and_then(|pname| {
-                    SparseProfile::load_resolved_from_tree(&repo, &new_oid, pname)
-                        .or_else(|_| SparseProfile::load_resolved_from_dir(Path::new(root), pname))
-                        .or_else(|_| {
-                            work_tree(&repo)
-                                .map_err(|e| {
-                                    arks_kinetic::KineticError::InvalidFormat(e.to_string())
-                                })
-                                .and_then(|wt| SparseProfile::load_resolved_from_dir(&wt, pname))
-                        })
-                        .ok()
-                });
-                let head_path = admin.join("HEAD");
-                if let Some(ref sym_ref) = linked_sym_ref {
-                    repo.refs_mut()
-                        .update(sym_ref, &new_oid, Some(&expected_base_oid))?;
-                } else if let Some(mut linked_repo) = ws_commit_hook_repo(&repo, &ws_id) {
-                    linked_repo
-                        .refs_mut()
-                        .update("HEAD", &new_oid, Some(&expected_base_oid))?;
-                } else {
-                    arks_refs::write_ref_locked(
-                        &head_path,
-                        format!("{}\n", new_oid.to_hex()).as_bytes(),
-                    )?;
-                }
-                colocated::sync_index_to_tree_at(
-                    &repo,
-                    Some(Path::new(root)),
-                    &admin.join("index"),
-                    &new_oid,
-                    profile.as_ref(),
-                )?;
-            }
+            let step = [&expected_base_oid, &new_oid];
+            ws_directory::advance(&mut repo, &rec, Path::new(root), step)?;
         }
         rec.current_commit_oid = new_oid.to_hex();
         rec.in_memory = Some(mem);
@@ -1009,7 +975,7 @@ fn ensure_within_workspace_root(root: &Path, norm_rel: &str) -> CliResult<PathBu
 /// The repository view hooks of a workspace commit run in: the workspace's linked
 /// worktree when it has one and it belongs to this repository, otherwise `None`
 /// (the caller then uses the repository the command runs in).
-fn ws_commit_hook_repo(repo: &Repository, ws_id: &str) -> Option<Repository> {
+pub(super) fn ws_commit_hook_repo(repo: &Repository, ws_id: &str) -> Option<Repository> {
     let info = colocated::linked_worktree_info_for_workspace(repo, ws_id)?;
     let linked = Repository::discover(&info.worktree_path).ok()?;
     let same_repo =

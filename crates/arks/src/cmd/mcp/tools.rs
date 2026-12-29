@@ -779,21 +779,25 @@ fn tool_sandbox_write(ctx: &McpContext, args: &Map<String, Value>) -> Result<Val
     let mut rec = load_workspace_record(kstore.common_dir(), name)
         .map_err(|_| ToolError::Exec(format!("sandbox `{name}` not found")))?;
     let _ = repo;
+    let place = match rec.directory() {
+        Some(root) => Some(resolve_confined_path(root, &norm, true)?),
+        None if rec.in_memory.is_some() => None,
+        None => {
+            return Err(ToolError::Exec(format!(
+                "sandbox `{name}` has no storage backing"
+            )));
+        }
+    };
     if let Some(ref mut mem) = rec.in_memory {
         mem.write_file(&norm, content.as_bytes().to_vec(), TreeMode::File)
             .map_err(exec_err)?;
         save_workspace_record(kstore.common_dir(), &rec).map_err(exec_err)?;
-    } else if let Some(ref root) = rec.root_path {
-        let root_path = PathBuf::from(root);
-        let full = resolve_confined_path(&root_path, &norm, true)?;
+    }
+    if let Some(full) = place {
         if let Some(p) = full.parent() {
             fs::create_dir_all(p).map_err(exec_err)?;
         }
         fs::write(&full, content.as_bytes()).map_err(exec_err)?;
-    } else {
-        return Err(ToolError::Exec(format!(
-            "sandbox `{name}` has no storage backing"
-        )));
     }
     Ok(json!({
         "ok": true,

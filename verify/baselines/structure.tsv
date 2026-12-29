@@ -221,7 +221,7 @@ file	crates/arks/src/cmd/kinetic/split_fold.rs	1600
 file	crates/arks/src/cmd/kinetic/stack/mod.rs	1650
 file	crates/arks/src/cmd/kinetic/swarm.rs	1650
 file	crates/arks/src/cmd/kinetic/undo_op.rs	1250
-file	crates/arks/src/cmd/kinetic/ws.rs	1900
+file	crates/arks/src/cmd/kinetic/ws.rs	1850
 file	crates/arks/src/cmd/lease.rs	2100
 file	crates/arks/src/cmd/maint.rs	1050
 file	crates/arks/src/cmd/mcp/tools.rs	1200
@@ -407,7 +407,7 @@ function	crates/arks/src/cmd/kinetic/stack/mod.rs::cmd_stack_sync	300
 function	crates/arks/src/cmd/kinetic/stack/mod.rs::reconcile_rewritten_stack_commits	200
 function	crates/arks/src/cmd/kinetic/swarm.rs::cmd_swarm_integrate	1100
 function	crates/arks/src/cmd/kinetic/undo_op.rs::cmd_undo	200
-function	crates/arks/src/cmd/kinetic/ws.rs::cmd_ws_exec	350
+function	crates/arks/src/cmd/kinetic/ws.rs::cmd_ws_exec	300
 function	crates/arks/src/cmd/kinetic/ws.rs::cmd_ws_mount	250
 function	crates/arks/src/cmd/kinetic/ws.rs::cmd_ws_spawn	500
 function	crates/arks/src/cmd/lease.rs::intent_acquire	350
