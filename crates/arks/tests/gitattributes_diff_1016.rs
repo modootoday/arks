@@ -161,6 +161,14 @@ fn textconv_converts_the_patch_of_porcelain_commands() {
     let mail = out(&root, &["format-patch", "-1", "--stdout", "--", "d/t.txt"]);
     assert!(mail.contains("\n hello\n+more\n"), "{mail}");
     assert!(!mail.contains("+MORE"), "{mail}");
+
+    // `stash show` converts only when it is asked to.
+    append(&root, "d/t.txt", "new\n");
+    out(&root, &["stash", "-q"]);
+    let stored = out(&root, &["stash", "show", "-p"]);
+    assert!(stored.ends_with(" hello\n more\n+new\n"), "{stored}");
+    let converted = out(&root, &["stash", "show", "-p", "--textconv"]);
+    assert!(converted.ends_with(" HELLO\n MORE\n+NEW\n"), "{converted}");
 }
 
 /// The program can choose by the extension: the last part of the name that it gets is the last

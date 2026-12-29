@@ -746,6 +746,8 @@ fn stash_show(args: &[String]) -> CliResult<()> {
             a.push("-p".into());
         }
     }
+    // Other than `diff`, git converts nothing here without `--textconv`.
+    a.insert(0, "--no-textconv".into());
     a.push(from.to_hex());
     a.push(to.to_hex());
     crate::cmd::cmd_diff(&a)
