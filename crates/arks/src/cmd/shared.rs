@@ -1058,7 +1058,7 @@ pub(crate) fn trust_filemode(repo: &Repository) -> bool {
 }
 
 /// Which parts of the mode of a file in the work tree count for the index.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct TrustedModes {
     pub(crate) execute: bool,
     pub(crate) links: bool,
@@ -1066,13 +1066,13 @@ pub(crate) struct TrustedModes {
 
 impl TrustedModes {
     pub(crate) fn of(repo: &Repository) -> Self {
-        let shared = arks_config::ConfigSet::load(Some(repo.git_dir()));
+        Self::by(&crate::util::settings(repo))
+    }
+
+    pub(crate) fn by(settings: &arks_config::ConfigSet) -> Self {
         Self {
-            execute: cfg!(unix)
-                && crate::util::settings(repo)
-                    .get_bool("core.filemode")
-                    .unwrap_or(true),
-            links: shared.get_bool("core.symlinks").unwrap_or(true),
+            execute: cfg!(unix) && settings.get_bool("core.filemode").unwrap_or(true),
+            links: settings.get_bool("core.symlinks").unwrap_or(true),
         }
     }
 }

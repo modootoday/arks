@@ -96,10 +96,8 @@ pub(crate) fn touched(
     e: &IndexEntry,
     files: FileRecords,
 ) -> CliResult<bool> {
-    let current = fs::symlink_metadata(work.join(&e.path)).is_ok_and(|m| {
-        let same_mode = !mode_counts(repo) || crate::cmd::shared::file_mode(&m) == e.mode;
-        m.is_file() && same_mode && files.hold(e, &m)
-    });
+    let current = fs::symlink_metadata(work.join(&e.path))
+        .is_ok_and(|m| m.is_file() && files.same_mode(e, &m) && files.hold(e, &m));
     Ok(!current && edited(repo, work, e)?)
 }
 
