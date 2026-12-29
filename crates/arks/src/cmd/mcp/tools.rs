@@ -830,6 +830,7 @@ fn tool_sandbox_promote(ctx: &McpContext, args: &Map<String, Value>) -> Result<V
     let cur_ws = colocated::workspace_id_for_repo(&repo);
     let rec = load_workspace_record(kstore.common_dir(), name)
         .map_err(|_| ToolError::Exec(format!("sandbox `{name}` not found")))?;
+    ws_directory::refuse_promote(&repo, &rec, false).map_err(exec_err)?;
     let base_commit_oid = Oid::from_hex(&rec.current_commit_oid).map_err(exec_err)?;
     let base_c = Commit::decode(&repo.get_object(&base_commit_oid).map_err(exec_err)?.payload)
         .map_err(exec_err)?;

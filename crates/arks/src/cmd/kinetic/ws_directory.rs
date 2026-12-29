@@ -1,7 +1,7 @@
-//! The commit of a workspace whose files are in a directory.
+//! A workspace whose files are in a directory: its commit, and what `sandbox promote` keeps.
 
-use super::colocated;
 use super::ws::ensure_within_workspace_root;
+use super::{colocated, ws_changes};
 use crate::cmd::shared::is_ancestor;
 use crate::error::{CliError, CliResult};
 use crate::util::work_tree;
@@ -114,6 +114,61 @@ pub(super) fn prepare(
     }
     outside.retain(|path| mem.overlay.get(path) != Some(&OverlayEdit::Delete));
     Ok((parent, outside))
+}
+
+/// Refuse to promote a workspace whose directory has something that the promoted commit does not
+/// have: it would be deleted with the directory.
+pub(crate) fn refuse_promote(
+    repo: &Repository,
+    rec: &WorkspaceRecord,
+    can_force: bool,
+) -> CliResult<()> {
+    let id = &rec.workspace_id;
+    let or_force = |what: &str| match can_force {
+        true => format!(", or use --force to {what}"),
+        false => String::new(),
+    };
+    let commit = format!("run `arks sandbox commit {id} -m <message>` first");
+    let way = ws_changes::Way {
+        changed: format!("{commit}{}", or_force("delete them")),
+        unknown: format!("look at its directory first{}", or_force("delete it")),
+    };
+    ws_changes::refuse(repo, id, rec.root_path.as_deref().map(Path::new), &way)?;
+    let Some(root) = rec.directory() else {
+        return Ok(());
+    };
+    let changed = &way.changed;
+    let unsaved = rec.in_memory.as_ref().map(|mem| unsaved(mem, root));
+    if let Some([(path, _), ..]) = unsaved.as_deref() {
+        return Err(CliError::Msg(format!(
+            "workspace `{id}` has edits that are not committed, {changed}:\n  {path}"
+        )));
+    }
+    let promoted = Oid::from_hex(&rec.current_commit_oid)?;
+    if let Some(head) = head(repo, id)
+        && head != promoted
+        && !is_ancestor(repo, &head, &promoted)?
+    {
+        let head = head.to_hex();
+        return Err(CliError::Msg(format!(
+            "the commit {head} in the directory of workspace `{id}` would not be promoted, {changed}"
+        )));
+    }
+    Ok(())
+}
+
+/// The paths that the index marks as not in the directory: outside of a sparse profile or
+/// checkout. A commit of the directory does not delete them.
+fn outside(repo: &Repository, id: &str) -> CliResult<BTreeSet<String>> {
+    let index = colocated::linked_worktree_admin_dir(repo, id).join("index");
+    if !index.exists() {
+        return Ok(BTreeSet::new());
+    }
+    let (_lock, index) = arks_kinetic::lock_and_read_index(&index, repo.oid_kind())?;
+    let is_marked = |flags: Option<u16>| flags.is_some_and(|f| f & CE_SKIP_WORKTREE != 0);
+    let entries = index.into_iter().flat_map(|index| index.entries);
+    let marked = entries.filter(|entry| is_marked(entry.flags_extended));
+    Ok(marked.map(|entry| entry.path).collect())
 }
 
 /// Move the branch or the `HEAD` of the workspace from the commit `from` to `to`, and its index

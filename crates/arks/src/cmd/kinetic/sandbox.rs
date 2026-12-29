@@ -5,7 +5,7 @@
 //! - `arks sandbox write <id> <path> --content <text> [--json]`
 //! - `arks sandbox commit <id> -m <msg> [--intent <txt>] [--task <id>] [--actor <id>] [--json]`
 //! - `arks sandbox eval <id> [--policy <id>] [--actor <id>] [--overlay-ignored <paths>] [--confinement <auto|strict|none>] [--allow-network] [--pass-env <NAME>] [--timeout-secs <N>] [--max-memory-mb <N>] [--log <file>] [--json] -- <cmd...>`
-//! - `arks sandbox promote <id> [--onto <branch> | --detach] [--actor <id>] [--json]`
+//! - `arks sandbox promote <id> [--onto <branch> | --detach] [--force|-f] [--actor <id>] [--json]`
 //! - `arks sandbox discard <id> [--all] [--json]`
 //! - `arks sandbox list [--json]`
 //!
@@ -213,7 +213,7 @@ pub fn cmd_sandbox(args: &[String]) -> CliResult<()> {
         "promote" => {
             if wants_help_flag(rest) {
                 println!(
-                    "Usage: arks sandbox promote <id> [--onto <branch>] [--actor <id>] [--json]"
+                    "Usage: arks sandbox promote <id> [--onto <branch>] [--force|-f] [--actor <id>] [--json]"
                 );
                 return Ok(());
             }
@@ -1340,7 +1340,7 @@ fn cmd_sandbox_eval(args: &[String]) -> CliResult<()> {
 fn cmd_sandbox_promote(args: &[String]) -> CliResult<()> {
     if wants_help_flag(args) {
         println!(
-            "Usage: arks sandbox promote <id> [--onto <branch> | --detach] [--actor <id>] [--json]"
+            "Usage: arks sandbox promote <id> [--onto <branch> | --detach] [--force|-f] [--actor <id>] [--json]"
         );
         return Ok(());
     }
@@ -1351,6 +1351,7 @@ fn cmd_sandbox_promote(args: &[String]) -> CliResult<()> {
     })?;
     let mut onto_branch: Option<String> = None;
     let mut detach = false;
+    let mut force = false;
     let mut actor_arg: Option<String> = None;
     let mut json_out = false;
 
@@ -1367,6 +1368,10 @@ fn cmd_sandbox_promote(args: &[String]) -> CliResult<()> {
             }
             "--detach" => {
                 detach = true;
+                i += 1;
+            }
+            "--force" | "-f" => {
+                force = true;
                 i += 1;
             }
             "--actor" if i + 1 < args.len() => {
@@ -1396,6 +1401,9 @@ fn cmd_sandbox_promote(args: &[String]) -> CliResult<()> {
         .map_err(|_| CliError::Msg(format!("sandbox `{id}` not found")))?;
     let commit_oid = Oid::from_hex(&rec.current_commit_oid)
         .map_err(|e| CliError::Msg(format!("corrupt sandbox commit oid: {e}")))?;
+    if !force {
+        ws_directory::refuse_promote(&repo, &rec, true)?;
+    }
     let env = kstore
         .get_or_synth_envelope(&repo, &commit_oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;

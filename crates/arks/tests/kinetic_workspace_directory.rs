@@ -1,9 +1,10 @@
 //! `sandbox commit` of a workspace with a directory commits the files of the directory, also
-//! after `ws exec` has worked in it.
+//! after `ws exec` has worked in it, and `sandbox promote` deletes no edit that is not committed.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 fn arks(dir: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_arks"));
@@ -147,6 +148,48 @@ fn a_workspace_in_memory_commits_its_own_files() {
     assert_eq!(ok(&repo, &["show", &format!("{commit}:s")]), "s");
 }
 
+#[test]
+fn promote_keeps_a_directory_with_edits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("a");
+    repository(&repo);
+    let tree = workspace(&repo);
+    let main = ["log", "-1", "--format=%s", "main"];
+    fs::write(tree.join("g"), "3\n").unwrap();
+    fs::write(tree.join("new"), "n\n").unwrap();
+    let error = refused(&repo, &["sandbox", "promote", "w"]);
+    for part in ["sandbox commit w", "--force", "\n  g\n  new"] {
+        assert!(error.contains(part), "{part}: {error}");
+    }
+    assert_eq!(fs::read_to_string(tree.join("g")).unwrap(), "3\n");
+    assert!(tree.join("new").exists());
+    assert_eq!(ok(&repo, &main), "one\n");
+
+    // A commit made in the directory by hand is not deleted either.
+    ok(&tree, &["add", "."]);
+    ok(&tree, &["commit", "-q", "-m", "by hand"]);
+    let error = refused(&repo, &["sandbox", "promote", "w"]);
+    assert!(error.contains("would not be promoted"), "{error}");
+    assert!(tree.join("new").exists());
+    ok(&repo, &["sandbox", "commit", "w", "-m", "y"]);
+    ok(&repo, &["sandbox", "promote", "w"]);
+    assert_eq!(ok(&repo, &["show", "main:g"]), "3\n");
+    assert!(repo.join("new").exists());
+    assert!(!tree.exists());
+}
+
+#[test]
+fn promote_with_force_deletes_the_edits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("a");
+    repository(&repo);
+    let tree = workspace(&repo);
+    fs::write(tree.join("g"), "3\n").unwrap();
+    ok(&repo, &["sandbox", "promote", "w", "--force"]);
+    assert_eq!(ok(&repo, &["show", "main:g"]), "2\n");
+    assert!(!tree.exists());
+}
+
 /// Give the workspace `w` the record of 2.2.5 after `sandbox write`: `edits` are in the overlay
 /// alone.
 fn overlay_of_2_2_5(repo: &Path, edits: serde_json::Value) {
@@ -189,6 +232,8 @@ fn an_edit_in_the_overlay_alone_does_not_replace_one_in_the_directory() {
     let tree = workspace(&repo);
     let edits = serde_json::json!({ "g": put("3\n"), "new": put("n\n") });
     overlay_of_2_2_5(&repo, edits);
+    let error = refused(&repo, &["sandbox", "promote", "w"]);
+    assert!(error.contains("\n  g"), "{error}");
     fs::write(tree.join("g"), "4\n").unwrap();
     let error = refused(&repo, &["sandbox", "commit", "w", "-m", "y"]);
     assert!(error.contains("\n  g\n"), "{error}");
@@ -221,4 +266,44 @@ fn a_commit_that_is_not_in_the_directory_is_not_dropped() {
     ok(&repo, &["sandbox", "commit", "w", "-m", "y"]);
     assert_eq!(ok(&tree, &["log", "-3", "--format=%s"]), "y\nx\none\n");
     assert_eq!(ok(&tree, &["show", "HEAD:new"]), "n\n");
+}
+
+/// Call a tool of `arks mcp serve` and give its reply.
+fn tool(repo: &Path, name: &str, arguments: serde_json::Value) -> serde_json::Value {
+    let request = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": name, "arguments": arguments },
+    });
+    let mut server = arks(repo, &["mcp", "serve", "--stdio", "--allow-write"]);
+    server.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut child = server.spawn().unwrap();
+    writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    serde_json::from_str(text.lines().next().unwrap()).unwrap()
+}
+
+#[test]
+fn promote_over_mcp_keeps_what_was_written_last() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("a");
+    repository(&repo);
+    let tree = workspace(&repo);
+    ok(&repo, &["sandbox", "commit", "w", "-m", "y"]);
+    let write = serde_json::json!({ "name": "w", "path": "g", "content": "3\n" });
+    let reply = tool(&repo, "arks_sandbox_write", write);
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let promote = serde_json::json!({ "name": "w" });
+    let reply = tool(&repo, "arks_sandbox_promote", promote.clone());
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let text = reply["result"].to_string();
+    assert!(text.contains("sandbox commit w"), "{text}");
+    assert!(!text.contains("--force"), "{text}");
+    assert_eq!(fs::read_to_string(tree.join("g")).unwrap(), "3\n");
+
+    ok(&repo, &["sandbox", "commit", "w", "-m", "z"]);
+    let reply = tool(&repo, "arks_sandbox_promote", promote);
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(fs::read_to_string(repo.join("g")).unwrap(), "3\n");
+    assert!(!tree.exists());
 }

@@ -1198,8 +1198,6 @@ fn cmd_ws_remove(args: &[String]) -> CliResult<()> {
         .and_then(|r| r.root_path)
         .map(PathBuf::from);
     let has_record = load_workspace_record(repo.common_dir(), &ws_id).is_ok();
-    let linked_dir =
-        colocated::linked_worktree_info_for_workspace(&repo, &ws_id).map(|i| i.worktree_path);
     let has_admin = colocated::linked_worktree_admin_dir(&repo, &ws_id).exists();
     let has_view = KineticStore::open_readonly(repo.common_dir())
         .ok()
@@ -1210,11 +1208,11 @@ fn cmd_ws_remove(args: &[String]) -> CliResult<()> {
         return Err(CliError::NotFound(format!("workspace `{ws_id}` not found")));
     }
     if !keep_files && !force {
-        // `worktree move` changes the linked place only, so both are asked.
-        let linked_dir = linked_dir.filter(|dir| Some(dir) != rec_dir.as_ref());
-        for ws_dir in rec_dir.into_iter().chain(linked_dir) {
-            ws_changes::refuse(&repo, &ws_id, &ws_dir)?;
-        }
+        let way = ws_changes::Way {
+            changed: "use --force to delete it".into(),
+            unknown: "use --keep-files to keep its directory or --force to delete it".into(),
+        };
+        ws_changes::refuse(&repo, &ws_id, rec_dir.as_deref(), &way)?;
     }
     ws_submodules::cleanup_workspace_submodule_keeps(&repo, &ws_id);
     colocated::unregister_linked_worktree_for_workspace(&repo, &ws_id)?;
