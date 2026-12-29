@@ -1,311 +1,319 @@
-//! Bisect start (with custom terms, --no-checkout, --first-parent) / bad /
-//! good / new / old / <term> / terms / skip / reset / run.
+//! `bisect start | bad | good | new | old | <term> | terms | next | skip |
+//! reset | run`.
 //!
-//! Cite: <https://git-scm.com/docs/git-bisect/2.39.0>
-//! `run <cmd>`: exit 0 → good; 1–127 (except 125) → bad; 125 → skip; ≥128 → abort.
+//! Cite: <https://git-scm.com/docs/git-bisect>. Messages, exit codes and the
+//! order of the checks were measured with git 2.43.0.
 
 use crate::cmd::bisect_range::{Candidate, commits_to_test, count, estimate_steps, midpoint};
+use crate::cmd::bisect_replay::{bisect_log, bisect_replay, bisect_visualize};
+use crate::cmd::bisect_state::{self as state, Marks, State, decide_terms, described, quoted};
 use crate::cmd::replay::{read_commit, resolve_commit};
+use crate::cmd::shared::{commit_tree_fast, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
 use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::{Component, Path};
+
+const USAGE: &str = "usage: git bisect start [--term-(new|bad)=<term> --term-(old|good)=<term>]    [--no-checkout] [--first-parent] [<bad> [<good>...]] [--]    [<pathspec>...]
+   or: git bisect (good|bad) [<rev>...]
+   or: git bisect terms [--term-good | --term-bad]
+   or: git bisect skip [(<rev>|<range>)...]
+   or: git bisect next
+   or: git bisect reset [<commit>]
+   or: git bisect visualize
+   or: git bisect replay <logfile>
+   or: git bisect log
+   or: git bisect run <cmd> [<arg>...]
+";
+
 pub fn cmd_bisect(args: &[String]) -> CliResult<()> {
     open_repo()?;
-    let sub = args
-        .first()
-        .ok_or_else(|| CliError::Usage("bisect start|bad|good|reset|run".into()))?;
-    if sub == "start" {
-        return bisect_start_opts(&args[1..]);
-    }
-    if sub == "terms" {
-        return bisect_terms(&args[1..]);
-    }
-    // `run` takes a shell command that may start with `-`; allow after the verb.
-    if sub.as_str() != "run" && args.iter().any(|a| a.starts_with('-')) {
-        return Err(CliError::NotImplemented(
-            "bisect options are not claimed".into(),
-        ));
-    }
-    if let Some(kind) = kind_of_mark(sub)? {
-        return bisect_mark(kind, &args[1..]);
-    }
-    match sub.as_str() {
-        "log" if !bisect_dir(&open_repo()?).is_dir() => {
-            Err(CliError::Msg("We are not bisecting.".into()))
-        }
-        "skip" => bisect_skip(&args[1..]),
-        "reset" => bisect_reset(&args[1..]),
-        "run" => bisect_run(&args[1..]),
-        "next" => bisect_next(&args[1..]),
-        "log" | "replay" | "visualize" | "view" => Err(CliError::NotImplemented(format!(
-            "bisect {sub} is not claimed (Sy-5: start/bad/good/skip/reset/run; visualize N/A)"
-        ))),
-        other => Err(unknown_command(other)?),
-    }
-}
-
-/// `start [--term-{new,bad}=<t>] [--term-{old,good}=<t>] [--no-checkout]
-/// [--first-parent] [<bad> [<good>...]] [-- <pathspec>...]`.
-fn bisect_start_opts(args: &[String]) -> CliResult<()> {
-    use crate::cmd::opt_parse::{Mode, parse};
-    let p = parse(
-        "bisect start",
-        args,
-        crate::cmd::porcelain_opts::BISECT__START,
-        Mode::default(),
-    )?;
-    let work = work_tree(&open_repo()?)?;
-    let pathspecs = p
-        .after_dashdash()
-        .iter()
-        .map(|spec| path_to_record(&work, spec))
-        .collect::<CliResult<Vec<String>>>()?;
-    let new = p.value("term-new").or_else(|| p.value("term-bad"));
-    let old = p.value("term-old").or_else(|| p.value("term-good"));
-    for t in [&new, &old].into_iter().flatten() {
-        if matches!(
-            t.as_str(),
-            "help"
-                | "start"
-                | "skip"
-                | "next"
-                | "reset"
-                | "visualize"
-                | "view"
-                | "replay"
-                | "log"
-                | "run"
-                | "terms"
-        ) {
-            return Err(CliError::Exit(
-                1,
-                format!("error: can't use the builtin command '{t}' as a term"),
-            ));
-        }
-    }
-    if new.as_deref().unwrap_or("bad") == old.as_deref().unwrap_or("good") {
+    let Some((sub, rest)) = args.split_first() else {
         return Err(CliError::Exit(
-            1,
-            "error: please use two different terms".into(),
+            129,
+            format!("fatal: need a command\n\n{USAGE}"),
         ));
-    }
-    let repo = open_repo()?;
-    let words = p.args();
-    let known = |word: &String| resolve_commit(&repo, word).ok().map(|oid| oid.to_hex());
-    let revs: Vec<String> = words.iter().map_while(known).collect();
-    let mut paths = pathspecs;
-    if let Some(first) = words.get(revs.len()) {
-        if args.iter().any(|a| a == "--") {
-            return Err(CliError::fatal(format!(
-                "'{first}' does not appear to be a valid revision"
-            )));
-        }
-        // Without `--` the words from the first unknown one on are paths. As
-        // in Git, a single one does not limit anything.
-        let rest = &words[revs.len()..];
-        if rest.len() > 1 {
-            for word in rest {
-                paths.push(path_to_record(&work, word)?);
-            }
-        }
-    }
-    let start = Start {
-        terms: (new, old),
-        no_checkout: p.on("no-checkout"),
-        first_parent: p.on("first-parent"),
-        paths,
     };
-    bisect_start_with(&revs, start)
+    match sub.as_str() {
+        "start" => bisect_start(&mut open_repo()?, rest).map(|_| ()),
+        "terms" => bisect_terms(rest),
+        "skip" => ended(skip(rest)?),
+        "reset" => bisect_reset(rest),
+        "run" => crate::cmd::bisect_run::bisect_run(rest),
+        "next" => bisect_next(rest),
+        "log" => bisect_log(),
+        "replay" => bisect_replay(rest),
+        "visualize" | "view" => bisect_visualize(rest),
+        word => match word.strip_prefix('-') {
+            Some(letter) => Err(CliError::Exit(129, unknown_option(letter))),
+            None => ended(mark(word, rest)?),
+        },
+    }
 }
 
-/// What `bisect start` was asked for, besides the commits.
-struct Start {
-    terms: (Option<String>, Option<String>),
-    no_checkout: bool,
-    first_parent: bool,
-    paths: Vec<String>,
-}
-
-/// Whether `word` marks a commit in this bisect, and as what. The first mark
-/// decides between `bad`/`good` and `new`/`old`.
-fn kind_of_mark(word: &str) -> CliResult<Option<&'static str>> {
-    let dir = bisect_dir(&open_repo()?);
-    let pair = match word {
-        "bad" | "good" => Some(("bad", "good")),
-        "new" | "old" => Some(("new", "old")),
-        _ => None,
+fn unknown_option(rest: &str) -> String {
+    let what = match rest.strip_prefix('-') {
+        Some(name) => format!("option `{name}'"),
+        None => format!("switch `{}'", rest.chars().take(1).collect::<String>()),
     };
-    if !dir.is_dir() {
-        return Ok(pair.map(|_| "bad"));
-    }
-    if let Some((bad, good)) = pair
-        && !dir.join("terms").exists()
-    {
-        fs::write(dir.join("terms"), format!("{bad}\n{good}\n"))?;
-    }
-    let (bad, good) = read_terms(&dir);
-    if word == bad {
-        Ok(Some("bad"))
-    } else if word == good {
-        Ok(Some("good"))
-    } else if pair.is_some() {
-        Err(unknown_command(word)?)
-    } else {
-        Ok(None)
-    }
+    format!("error: unknown {what}\n{USAGE}")
 }
 
-fn read_terms(dir: &Path) -> (String, String) {
-    let text = fs::read_to_string(dir.join("terms")).unwrap_or_default();
-    let mut l = text.lines();
-    (
-        l.next().unwrap_or("bad").to_string(),
-        l.next().unwrap_or("good").to_string(),
-    )
-}
-
-/// `terms [--term-good | --term-bad]`.
-fn bisect_terms(args: &[String]) -> CliResult<()> {
-    use crate::cmd::opt_parse::{Mode, parse};
-    let p = parse(
-        "bisect terms",
-        args,
-        crate::cmd::porcelain_opts::BISECT__TERMS,
-        Mode::default(),
-    )?;
-    let repo = open_repo()?;
-    let dir = bisect_dir(&repo);
-    if !dir.join("terms").is_file() {
-        return Err(CliError::Exit(1, "error: no terms defined".into()));
-    }
-    let (bad, good) = read_terms(&dir);
-    if p.on("term-good") || p.on("term-old") {
-        println!("{good}");
-    } else if p.on("term-bad") || p.on("term-new") {
-        println!("{bad}");
-    } else {
-        println!("Your current terms are {good} for the old state\nand {bad} for the new state.");
-    }
-    Ok(())
-}
-
-fn bisect_dir(repo: &Repository) -> PathBuf {
-    repo.git_dir().join("arks-bisect")
-}
-
-fn bisect_start_with(args: &[String], start: Start) -> CliResult<()> {
-    let mut repo = open_repo()?;
-    let dir = bisect_dir(&repo);
-    // BISECT-001: as in Git, a start during a bisect begins again from where
-    // that one was started.
-    if let Some(from) = started_from(&repo) {
-        if !start.no_checkout && !dir.join("no-checkout").exists() {
-            go_back(&mut repo, &from).map_err(|e| {
-                let name = from.trim_start_matches("refs/heads/");
-                CliError::Exit(
-                    1,
-                    format!(
-                        "{}\nerror: checking out '{name}' failed. Try 'git bisect start <valid-branch>'.",
-                        printed(&e)
-                    ),
-                )
-            })?;
-        }
-        clear_state(&mut repo, &dir)?;
-    }
-    let dir = bisect_dir(&repo);
-    // A start that fails (unknown revision, good not an ancestor of bad, a
-    // checkout that would overwrite local changes) leaves no bisect behind,
-    // as git-bisect(1) cleans its state: HEAD has not moved at that point.
-    let started = bisect_start_state(&mut repo, &dir, args, start);
-    if started.is_err() {
-        let _ = clear_state(&mut repo, &dir);
-    }
-    started
-}
-
-fn bisect_start_state(
-    repo: &mut Repository,
-    dir: &Path,
-    args: &[String],
-    start: Start,
-) -> CliResult<()> {
-    fs::create_dir_all(dir)?;
-    let named = start.terms.0.is_some() || start.terms.1.is_some();
-    if named || !args.is_empty() {
-        let bad = start.terms.0.as_deref().unwrap_or("bad");
-        let good = start.terms.1.as_deref().unwrap_or("good");
-        fs::write(dir.join("terms"), format!("{bad}\n{good}\n"))?;
-    }
-    if start.no_checkout {
-        fs::write(dir.join("no-checkout"), "")?;
-    }
-    if start.first_parent {
-        fs::write(dir.join("first-parent"), "")?;
-    }
-    if !start.paths.is_empty() {
-        fs::write(dir.join("paths"), format!("{}\n", start.paths.join("\n")))?;
-    }
-    match repo.head_target()? {
-        RefTarget::Symbolic(name) => fs::write(dir.join("start"), format!("{name}\n"))?,
-        RefTarget::Direct(oid) => fs::write(dir.join("start"), format!("{}\n", oid.to_hex()))?,
-    }
-    if let Some((bad, goods)) = args.split_first() {
-        let bad = resolve_commit(repo, bad)?;
-        let goods = goods
-            .iter()
-            .map(|good| resolve_commit(repo, good))
-            .collect::<CliResult<Vec<Oid>>>()?;
-        record_mark(repo, "bad", &[bad])?;
-        if !goods.is_empty() {
-            record_mark(repo, "good", &goods)?;
-        }
-    }
-    bisect_step(repo).map(|_| ())
-}
-
-/// The error for a word that is neither a term nor a subcommand.
-fn unknown_command(word: &str) -> CliResult<CliError> {
-    let dir = bisect_dir(&open_repo()?);
-    if !dir.is_dir() {
-        return Ok(not_started());
-    }
-    let (bad, good) = read_terms(&dir);
-    Ok(CliError::Exit(
-        129,
-        format!(
-            "error: Invalid command: you're currently in a {bad}/{good} bisect\nfatal: unknown command: '{word}'"
-        ),
-    ))
-}
-
-fn not_started() -> CliError {
-    CliError::Exit(1, "You need to start by \"git bisect start\"\n".into())
-}
-
-fn bisect_mark(kind: &str, args: &[String]) -> CliResult<()> {
-    match mark(kind, args)? {
+/// The exit status for where a mark leads.
+fn ended(step: Step) -> CliResult<()> {
+    match step {
         Step::OnlySkipped => Err(CliError::silent(2)),
         _ => Ok(()),
     }
 }
 
-fn mark(kind: &str, args: &[String]) -> CliResult<Step> {
-    let mut repo = open_repo()?;
-    let dir = bisect_dir(&repo);
-    if !dir.is_dir() {
-        return Err(not_started());
+/// What `bisect start` was asked for.
+struct Start {
+    new: Option<String>,
+    old: Option<String>,
+    no_checkout: bool,
+    first_parent: bool,
+    /// The bad commit, then the good ones.
+    revs: Vec<Oid>,
+    /// The words from the first one on that is not a commit.
+    paths: Vec<String>,
+}
+
+impl Start {
+    fn parse(repo: &Repository, args: &[String]) -> CliResult<Self> {
+        let mut start = Self {
+            new: None,
+            old: None,
+            no_checkout: false,
+            first_parent: false,
+            revs: Vec::new(),
+            paths: Vec::new(),
+        };
+        let separated = args.iter().any(|arg| arg == "--");
+        let mut words = args.iter();
+        while let Some(word) = words.next() {
+            let (name, value) = match word.split_once('=') {
+                Some((name, value)) => (name, Some(value.to_string())),
+                None => (word.as_str(), None),
+            };
+            let mut term = || value.clone().or_else(|| words.next().cloned());
+            match name {
+                "--term-new" | "--term-bad" => start.new = Some(term().unwrap_or_default()),
+                "--term-old" | "--term-good" => start.old = Some(term().unwrap_or_default()),
+                "--no-checkout" if value.is_none() => start.no_checkout = true,
+                "--first-parent" if value.is_none() => start.first_parent = true,
+                "--" => {
+                    start.paths = std::iter::once(word).chain(words).cloned().collect();
+                    break;
+                }
+                _ if word.starts_with("--") => {
+                    return Err(CliError::Exit(
+                        1,
+                        format!("error: unrecognized option: '{word}'"),
+                    ));
+                }
+                _ => match peeled(repo, word) {
+                    Ok(oid) => start.revs.push(oid),
+                    Err(_) if separated => {
+                        return Err(CliError::fatal(format!(
+                            "'{word}' does not appear to be a valid revision"
+                        )));
+                    }
+                    Err(_) => {
+                        start.paths = std::iter::once(word).chain(words).cloned().collect();
+                        break;
+                    }
+                },
+            }
+        }
+        // A single word does not limit anything.
+        if start.paths.len() == 1 {
+            start.paths.clear();
+        }
+        Ok(start)
     }
-    if kind == "bad" && args.len() > 1 {
-        let (bad, _) = read_terms(&dir);
+}
+
+/// `start [--term-{new,bad}=<t>] [--term-{old,good}=<t>] [--no-checkout]
+/// [--first-parent] [<bad> [<good>...]] [--] [<pathspec>...]`.
+pub(crate) fn bisect_start(repo: &mut Repository, args: &[String]) -> CliResult<Step> {
+    let mut start = Start::parse(repo, args)?;
+    start.no_checkout |= work_tree(repo).is_err();
+    let from = match started_from(repo) {
+        // BISECT-001: a start during a bisect begins again from where that
+        // one was started.
+        Some(from) => {
+            if !start.no_checkout {
+                go_back(repo, &from, short(&from)).map_err(|e| {
+                    let hint = "Try 'git bisect start <valid-branch>'.";
+                    CliError::Exit(
+                        1,
+                        format!(
+                            "{}\nerror: checking out '{}' failed. {hint}",
+                            printed(&e),
+                            short(&from)
+                        ),
+                    )
+                })?;
+            }
+            from
+        }
+        None => match repo.head_target()? {
+            RefTarget::Direct(oid) => oid.to_hex(),
+            RefTarget::Symbolic(name)
+                if name.starts_with("refs/heads/") && repo.refs().resolve(&name).is_ok() =>
+            {
+                name
+            }
+            RefTarget::Symbolic(_) => {
+                return Err(CliError::Exit(
+                    1,
+                    "error: bad HEAD - strange symbolic ref".into(),
+                ));
+            }
+        },
+    };
+    let state = State::of(repo);
+    state.clear(repo)?;
+    state.write(state::START, short(&from))?;
+    if start.no_checkout {
+        let head = repo.head_oid()?;
+        repo.refs_mut().update(state::HEAD, &head, None)?;
+    }
+    if start.first_parent {
+        state.write(state::FIRST_PARENT, "")?;
+    }
+    let paths: String = start
+        .paths
+        .iter()
+        .map(|p| format!(" {}", quoted(p)))
+        .collect();
+    state.write(state::NAMES, &paths)?;
+    let new = start.new.as_deref().unwrap_or("bad");
+    let old = start.old.as_deref().unwrap_or("good");
+    for (i, oid) in start.revs.iter().enumerate() {
+        let term = if i == 0 { new } else { old };
+        state::mark(repo, term, term == new, oid, &oid.to_hex())?;
+    }
+    if start.new.is_some() || start.old.is_some() || !start.revs.is_empty() {
+        decide_terms(&state, new, old)?;
+    }
+    let words: String = args.iter().map(|arg| format!(" {}", quoted(arg))).collect();
+    state.log(&format!("git bisect start{words}"))?;
+    let step = bisect_step(repo);
+    // Without a commit to test there is no bisect. git leaves the state only
+    // when the paths cannot be read.
+    if matches!(&step, Err(e) if !matches!(e, CliError::Exit(128, _))) {
+        let _ = state.clear(repo);
+    }
+    step
+}
+
+/// Whether `word` marks a commit as bad or as good in this bisect. The first
+/// mark decides between `bad`/`good` and `new`/`old`. `None`: it is no mark.
+pub(crate) fn kind_of_mark(state: &State, word: &str) -> CliResult<Option<bool>> {
+    let pair = match word {
+        "bad" | "good" => Some(("bad", "good")),
+        "new" | "old" => Some(("new", "old")),
+        _ => None,
+    };
+    if state.decided_terms().is_none() {
+        let Some((new, old)) = pair else {
+            return Ok(None);
+        };
+        decide_terms(state, new, old)?;
+    }
+    let (new, old) = state.terms();
+    if word == new || word == old {
+        return Ok(Some(word == new));
+    }
+    if pair.is_none() {
+        return Ok(None);
+    }
+    Err(CliError::Exit(
+        1,
+        format!("error: Invalid command: you're currently in a {new}/{old} bisect"),
+    ))
+}
+
+/// `terms [--term-good | --term-bad]`.
+fn bisect_terms(args: &[String]) -> CliResult<()> {
+    let refuse = |message: String| Err(CliError::Exit(1, format!("error: {message}")));
+    if args.len() > 1 {
+        return refuse("'git bisect terms' requires 0 or 1 argument".into());
+    }
+    show_terms(&State::of(&open_repo()?), args.first().map(String::as_str))
+}
+
+pub(crate) fn show_terms(state: &State, which: Option<&str>) -> CliResult<()> {
+    let Some((new, old)) = state.decided_terms() else {
+        return Err(CliError::Exit(1, "error: no terms defined".into()));
+    };
+    match which {
+        None => {
+            println!(
+                "Your current terms are '{old}' for the old state\nand '{new}' for the new state."
+            )
+        }
+        Some("--term-good" | "--term-old") => println!("{old}"),
+        Some("--term-bad" | "--term-new") => println!("{new}"),
+        Some(other) => {
+            return Err(CliError::Exit(
+                1,
+                format!(
+                    "error: invalid argument {other} for 'git bisect terms'.\nSupported options are: --term-good|--term-old and --term-bad|--term-new."
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse when no bisect is under way.
+fn require_started(state: &State) -> CliResult<()> {
+    if state.started() {
+        return Ok(());
+    }
+    let hint = if state.older().is_some() {
+        "An older arks began the bisect here. End it with \"arks bisect reset\"."
+    } else {
+        "You need to start by \"git bisect start\""
+    };
+    Err(CliError::Exit(1, format!("{hint}\n")))
+}
+
+/// Mark commits, or the one under test, with the word of either state.
+pub(crate) fn mark(word: &str, args: &[String]) -> CliResult<Step> {
+    let mut repo = open_repo()?;
+    let state = State::of(&repo);
+    let unknown = |e: String| {
+        CliError::Exit(
+            129,
+            format!("{e}\nfatal: unknown command: '{word}'\n\n{USAGE}"),
+        )
+    };
+    let is_bad = match kind_of_mark(&state, word) {
+        Ok(Some(is_bad)) => is_bad,
+        Ok(None) => {
+            let Some((new, old)) = state.decided_terms() else {
+                require_started(&state)?;
+                return Err(CliError::silent(1));
+            };
+            return Err(unknown(format!(
+                "error: Invalid command: you're currently in a {new}/{old} bisect"
+            )));
+        }
+        Err(CliError::Exit(_, message)) => return Err(unknown(message)),
+        Err(other) => return Err(other),
+    };
+    require_started(&state)?;
+    if is_bad && args.len() > 1 {
         return Err(CliError::Exit(
             1,
-            format!("error: 'git bisect {bad}' can take only one argument."),
+            format!("error: 'git bisect {word}' can take only one argument."),
         ));
     }
     let oids = if args.is_empty() {
@@ -315,12 +323,37 @@ fn mark(kind: &str, args: &[String]) -> CliResult<Step> {
             .map(|rev| resolve_mark(&repo, rev))
             .collect::<CliResult<Vec<Oid>>>()?
     };
-    record_mark(&mut repo, kind, &oids)?;
+    mark_all(&mut repo, word, is_bad, &oids)?;
     bisect_step(&mut repo)
 }
 
+/// Mark commits in the refs and in the log.
+fn mark_all(repo: &mut Repository, term: &str, is_bad: bool, oids: &[Oid]) -> CliResult<()> {
+    let state = State::of(repo);
+    let expected = state.read(state::EXPECTED);
+    for oid in oids {
+        let hex = oid.to_hex();
+        state::mark(repo, term, is_bad, oid, &hex)?;
+        state.log(&format!("git bisect {term} {hex}"))?;
+        // Another commit than the one under test: look at the ends again.
+        if expected.as_ref() != Some(&hex) {
+            state.remove(state::ANCESTORS_OK)?;
+            state.remove(state::EXPECTED)?;
+        }
+    }
+    Ok(())
+}
+
+/// The commit that `rev` names, also through a tag.
+pub(crate) fn peeled(repo: &Repository, rev: &str) -> CliResult<Oid> {
+    resolve_commit(repo, &format!("{rev}^{{commit}}"))
+}
+
 fn resolve_mark(repo: &Repository, rev: &str) -> CliResult<Oid> {
-    resolve_commit(repo, rev).map_err(|_| CliError::Exit(1, format!("error: Bad rev input: {rev}")))
+    peeled(repo, rev).map_err(|_| match resolve_rev(repo, rev) {
+        Ok(_) => CliError::fatal(format!("Bad rev input (not a commit): {rev}")),
+        Err(_) => CliError::Exit(1, format!("error: Bad rev input: {rev}")),
+    })
 }
 
 /// `bisect next`: check the commit to test out again.
@@ -332,30 +365,45 @@ fn bisect_next(args: &[String]) -> CliResult<()> {
         ));
     }
     let mut repo = open_repo()?;
-    let dir = bisect_dir(&repo);
-    if !dir.is_dir() {
-        return Err(not_started());
+    require_started(&State::of(&repo))?;
+    let marks = Marks::read(&repo)?;
+    match (marks.bad.is_some(), !marks.goods.is_empty()) {
+        (true, true) => {}
+        (true, false) => ask_for_only_a_bad_one()?,
+        (false, false) => return Err(CliError::silent(1)),
+        (false, true) => {
+            return Err(CliError::Exit(
+                1,
+                "error: You need to give me at least one bad|new and good|old revision.\nYou can use \"git bisect bad|new\" and \"git bisect good|old\" for that.".into(),
+            ));
+        }
     }
-    let marked = |kind: &str| dir.join(kind).is_file();
-    if !marked("bad") && !marked("good") {
+    ended(test_middle(&mut repo, &marks)?)
+}
+
+/// Everything before the bad commit is a candidate then: ask on a terminal.
+fn ask_for_only_a_bad_one() -> CliResult<()> {
+    use std::io::{IsTerminal, Write};
+    eprintln!("warning: bisecting only with a bad commit");
+    if !std::io::stdin().is_terminal() {
+        return Ok(());
+    }
+    print!("Are you sure [Y/n]? ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    if std::io::stdin().read_line(&mut answer)? == 0 {
+        return Err(CliError::fatal("could not read an answer"));
+    }
+    if answer.to_lowercase().starts_with('n') {
         return Err(CliError::silent(1));
     }
-    if !marked("bad") || !marked("good") {
-        return Err(CliError::Exit(
-            1,
-            "error: You need to give me at least one bad|new and good|old revision.\nYou can use \"git bisect bad|new\" and \"git bisect good|old\" for that.".into(),
-        ));
-    }
-    match bisect_step(&mut repo)? {
-        Step::OnlySkipped => Err(CliError::silent(2)),
-        _ => Ok(()),
-    }
+    Ok(())
 }
 
 /// The commit a mark without a revision is about.
-fn commit_under_test(repo: &Repository) -> CliResult<Oid> {
-    let oid = if bisect_dir(repo).join("no-checkout").exists() {
-        repo.refs().resolve("BISECT_HEAD")?
+pub(crate) fn commit_under_test(repo: &Repository) -> CliResult<Oid> {
+    let oid = if State::of(repo).has(state::HEAD) {
+        repo.refs().resolve(state::HEAD)?
     } else {
         repo.head_oid()?
     };
@@ -363,18 +411,10 @@ fn commit_under_test(repo: &Repository) -> CliResult<Oid> {
     Ok(oid)
 }
 
-fn bisect_skip(args: &[String]) -> CliResult<()> {
-    match skip(args)? {
-        Step::OnlySkipped => Err(CliError::silent(2)),
-        _ => Ok(()),
-    }
-}
-
-fn skip(args: &[String]) -> CliResult<Step> {
+pub(crate) fn skip(args: &[String]) -> CliResult<Step> {
     let mut repo = open_repo()?;
-    if !bisect_dir(&repo).is_dir() {
-        return Err(not_started());
-    }
+    let state = State::of(&repo);
+    require_started(&state)?;
     let mut oids = Vec::new();
     if args.is_empty() {
         oids.push(commit_under_test(&repo)?);
@@ -390,140 +430,105 @@ fn skip(args: &[String]) -> CliResult<Step> {
             oids.push(resolve_mark(&repo, rev)?);
         }
     }
-    record_mark(&mut repo, "skip", &oids)?;
+    mark_all(&mut repo, "skip", false, &oids)?;
     bisect_step(&mut repo)
-}
-
-/// The commits in a file of the bisect state, one on each line.
-fn read_oids(path: &Path) -> Vec<Oid> {
-    fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| Oid::from_hex(l.trim()).ok())
-        .collect()
-}
-
-fn may_lead_out(path: &str) -> bool {
-    Path::new(path).is_absolute() || path.split('/').any(|part| part == "..")
-}
-
-/// `path` from the top of the work tree, or as given where it leads out: git refuses that one
-/// when it looks for the next commit, not before.
-fn path_to_record(work: &Path, path: &str) -> CliResult<String> {
-    let found = crate::cmd::core::pathspec_rel(work, path);
-    if found.is_err() && may_lead_out(path) {
-        return Ok(path.to_string());
-    }
-    found
-}
-
-/// Refuse a path that [`path_to_record`] recorded as given.
-fn refuse_paths_that_lead_out(repo: &Repository, paths: &[String]) -> CliResult<()> {
-    for path in paths.iter().filter(|path| may_lead_out(path)) {
-        crate::cmd::core::pathspec_rel(&work_tree(repo)?, path)?;
-    }
-    Ok(())
-}
-
-fn read_pathspecs(dir: &Path) -> Vec<String> {
-    fs::read_to_string(dir.join("paths"))
-        .unwrap_or_default()
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(String::from)
-        .collect()
 }
 
 fn bisect_reset(args: &[String]) -> CliResult<()> {
     if args.len() > 1 {
-        return Err(CliError::Usage("bisect reset [<commit>]".into()));
+        return Err(CliError::Exit(
+            1,
+            "error: 'git bisect reset' requires either no argument or a commit".into(),
+        ));
     }
-    let mut repo = open_repo()?;
-    let dir = bisect_dir(&repo);
-    if !dir.is_dir() {
-        println!("We are not bisecting.");
-        return Ok(());
-    }
-    let target_spec = if let Some(explicit) = args.first() {
-        let branch_ref = format!("refs/heads/{explicit}");
-        if repo.refs().resolve(&branch_ref).is_ok() {
-            branch_ref
-        } else {
-            resolve_commit(&repo, explicit)?.to_hex()
+    reset(&mut open_repo()?, args.first().map(String::as_str))
+}
+
+/// Go back to `to`, or to where the bisect was started, and end the bisect.
+pub(crate) fn reset(repo: &mut Repository, to: Option<&str>) -> CliResult<()> {
+    let state = State::of(repo);
+    let start = match to {
+        Some(rev) => {
+            let branch = format!("refs/heads/{rev}");
+            if repo.refs().resolve(&branch).is_ok() {
+                branch
+            } else {
+                let oid = peeled(repo, rev).map_err(|_| {
+                    CliError::Exit(1, format!("error: '{rev}' is not a valid commit"))
+                })?;
+                oid.to_hex()
+            }
         }
-    } else {
-        fs::read_to_string(dir.join("start"))?.trim().to_string()
+        None => match started_from(repo) {
+            Some(start) => start,
+            None => {
+                println!("We are not bisecting.");
+                return Ok(());
+            }
+        },
     };
-    let start = target_spec.as_str();
-    if !dir.join("no-checkout").exists() {
-        go_back(&mut repo, start).map_err(|e| {
-            let name = start.trim_start_matches("refs/heads/");
+    let stayed = |dir: std::path::PathBuf| dir.join("no-checkout").exists();
+    if !state.has(state::HEAD) && !state.older().is_some_and(stayed) {
+        go_back(repo, &start, to.unwrap_or(short(&start))).map_err(|e| {
             CliError::Exit(
                 1,
                 format!(
-                    "{}\nerror: could not check out original HEAD '{name}'. Try 'git bisect reset <commit>'.",
-                    printed(&e)
+                    "{}\nerror: could not check out original HEAD '{}'. Try 'git bisect reset <commit>'.",
+                    printed(&e),
+                    short(&start)
                 ),
             )
         })?;
     }
-    clear_state(&mut repo, &dir)
+    state.clear(repo)
 }
 
 /// An error as it is printed.
-fn printed(e: &CliError) -> String {
+pub(crate) fn printed(e: &CliError) -> String {
     match e {
-        CliError::Exit(_, message) => message.clone(),
+        CliError::Exit(_, message) => message.trim_end().to_string(),
         other => format!("error: {other}"),
     }
 }
 
-/// The branch ref or the commit that the bisect in this worktree goes back to,
-/// also of one that Git began.
-fn started_from(repo: &Repository) -> Option<String> {
-    if let Ok(start) = fs::read_to_string(bisect_dir(repo).join("start")) {
-        return Some(start.trim().to_string());
-    }
-    // Git keeps the short name of the branch, or a commit.
-    let name = fs::read_to_string(repo.git_dir().join("BISECT_START")).ok()?;
-    let branch = format!("refs/heads/{}", name.trim());
-    if repo.refs().resolve(&branch).is_ok() {
-        Some(branch)
-    } else {
-        Some(name.trim().to_string())
-    }
+/// A branch by its name, a commit by its id.
+fn short(start: &str) -> &str {
+    start.strip_prefix("refs/heads/").unwrap_or(start)
 }
 
-/// Remove `refs/bisect/*`, `BISECT_HEAD` and the state directory, and the
-/// `BISECT_*` files of a bisect that Git began.
-fn clear_state(repo: &mut Repository, dir: &Path) -> CliResult<()> {
-    for (name, oid) in repo.refs().list_refs("refs/bisect/")? {
-        let _ = repo.refs_mut().delete(&name, Some(&oid));
-    }
-    if let Ok(oid) = repo.refs().resolve("BISECT_HEAD") {
-        let _ = repo.refs_mut().delete("BISECT_HEAD", Some(&oid));
-    }
-    if dir.exists() {
-        fs::remove_dir_all(dir)?;
-    }
-    for entry in fs::read_dir(repo.git_dir())?.flatten() {
-        if entry.file_name().to_string_lossy().starts_with("BISECT_") {
-            fs::remove_file(entry.path())?;
-        }
-    }
-    Ok(())
+/// The branch ref or the commit that the bisect in this work tree goes back to.
+fn started_from(repo: &Repository) -> Option<String> {
+    let state = State::of(repo);
+    let started = state.read(state::START).filter(|start| !start.is_empty());
+    let Some(name) = started else {
+        let start = fs::read_to_string(state.older()?.join("start")).ok()?;
+        return Some(start.trim().to_string());
+    };
+    let branch = format!("refs/heads/{name}");
+    let is_commit = repo.refs().resolve(&branch).is_err() && Oid::from_hex(&name).is_ok();
+    Some(if is_commit { name } else { branch })
+}
+
+/// What `branch` names as the start of the bisect that runs here.
+pub(crate) fn shown_start(repo: &Repository) -> Option<String> {
+    let start = started_from(repo)?;
+    Some(match Oid::from_hex(&start) {
+        Ok(oid) => crate::cmd::shared::abbrev_hex(repo, &oid, 7),
+        Err(_) => short(&start).to_string(),
+    })
 }
 
 /// Switch to `start`, a branch ref or a commit, with local changes carried
-/// over, and report it as Git does. A refused switch changes nothing.
-fn go_back(repo: &mut Repository, start: &str) -> CliResult<()> {
+/// over, and report it as Git does; `asked` is its name in the reflog. A refused switch changes nothing.
+fn go_back(repo: &mut Repository, start: &str, asked: &str) -> CliResult<()> {
     let target = if start.starts_with("refs/") {
-        repo.refs().resolve(start)?
+        let missing = |_| CliError::fatal(format!("invalid reference: {}", short(start)));
+        repo.refs().resolve(start).map_err(missing)?
     } else {
         Oid::from_hex(start)?
     };
     let before = repo.head_target()?;
+    let from = crate::reflog::head_label(repo);
     let at = repo.head_oid().ok();
     let describe = |repo: &Repository, oid: &Oid| {
         let subject = read_commit(repo, oid)
@@ -531,13 +536,16 @@ fn go_back(repo: &mut Repository, start: &str) -> CliResult<()> {
             .unwrap_or_default();
         format!("{} {subject}", crate::cmd::shared::abbrev_hex(repo, oid, 7))
     };
-    switch_tree_keeping_local_edits(repo, &target)?;
+    for change in switch_tree_keeping_local_edits(repo, &target)? {
+        println!("{change}");
+    }
     let name = start.trim_start_matches("refs/heads/");
     if start.starts_with("refs/") {
         repo.refs_mut().set_symbolic("HEAD", start)?;
     } else {
         repo.refs_mut().update("HEAD", &target, None)?;
     }
+    note_move(repo, at.as_ref(), &target, &from, asked);
     if matches!(&before, RefTarget::Symbolic(b) if b == start) {
         eprintln!("Already on '{name}'");
         return Ok(());
@@ -556,7 +564,7 @@ fn go_back(repo: &mut Repository, start: &str) -> CliResult<()> {
 }
 
 /// Where a bisect stands after a mark.
-enum Step {
+pub(crate) enum Step {
     /// A good or a bad commit is missing.
     Waiting,
     /// The commit to test is checked out.
@@ -565,48 +573,50 @@ enum Step {
     OnlySkipped,
 }
 
-fn bisect_step(repo: &mut Repository) -> CliResult<Step> {
-    let dir = bisect_dir(repo);
-    let mut goods = read_oids(&dir.join("good"));
-    goods.sort_by_key(Oid::to_hex);
-    let (term_bad, term_good) = read_terms(&dir);
-    let bad = match (read_oids(&dir.join("bad")).first(), goods.len()) {
-        (Some(bad), 1..) => *bad,
-        (Some(_), 0) => {
-            println!("status: waiting for good commit(s), bad commit known");
-            return Ok(Step::Waiting);
-        }
-        (None, 0) => {
-            println!("status: waiting for both good and bad commits");
-            return Ok(Step::Waiting);
-        }
-        (None, n) => {
-            let s = if n == 1 { "" } else { "s" };
-            println!("status: waiting for bad commit, {n} good commit{s} known");
-            return Ok(Step::Waiting);
-        }
+/// Look at the marks: print what is missing, the next commit or the result.
+pub(crate) fn bisect_step(repo: &mut Repository) -> CliResult<Step> {
+    let marks = Marks::read(repo)?;
+    let (bad, good) = State::of(repo).terms();
+    let status = match (marks.bad.is_some(), marks.goods.len()) {
+        (true, 1..) => return test_middle(repo, &marks),
+        (true, 0) => format!("waiting for '{good}' commit(s), '{bad}' commit known"),
+        (false, 0) => format!("waiting for both '{good}' and '{bad}' commits"),
+        (false, 1) => format!("waiting for '{bad}' commit, 1 '{good}' commit known"),
+        (false, n) => format!("waiting for '{bad}' commit, {n} '{good}' commits known"),
     };
-    let skipped = read_oids(&dir.join("skipped"));
-    let related = dir.join("goods-related");
-    if !related.exists() {
-        if let Some(base) = merge_base_to_test(repo, &bad, &goods, &skipped)? {
+    println!("status: {status}");
+    State::of(repo).log(&format!("# status: {status}"))?;
+    Ok(Step::Waiting)
+}
+
+/// Find the commit to test between the marks and check it out.
+fn test_middle(repo: &mut Repository, marks: &Marks) -> CliResult<Step> {
+    let state = State::of(repo);
+    let Marks { goods, skipped, .. } = marks;
+    let Some(bad) = marks.bad else {
+        return Ok(Step::Waiting);
+    };
+    let (term_bad, term_good) = state.terms();
+    if !state.has(state::ANCESTORS_OK) {
+        if let Some(base) = merge_base_to_test(repo, &bad, goods, skipped)? {
             println!("Bisecting: a merge base must be tested");
             test_next(repo, &base)?;
             return Ok(Step::Test);
         }
-        fs::write(related, "")?;
+        if !goods.is_empty() {
+            state.mark_ancestors_ok()?;
+        }
     }
-    let first_parent = dir.join("first-parent").exists();
-    let paths = read_pathspecs(&dir);
-    refuse_paths_that_lead_out(repo, &paths)?;
-    let range = commits_to_test(repo, &bad, &goods, first_parent, &paths)?;
+    let first_parent = state.has(state::FIRST_PARENT);
+    let paths = path_specs(repo, &state.path_words()?)?;
+    let range = commits_to_test(repo, &bad, goods, first_parent, &paths)?;
     if range.is_empty() {
         return Err(CliError::Exit(
             1,
             format!("{} was both {term_good} and {term_bad}", bad.to_hex()),
         ));
     }
-    let Some((middle, next)) = next_to_test(&range, &skipped) else {
+    let Some((middle, next)) = next_to_test(&range, skipped) else {
         return Err(CliError::Exit(
             4,
             "No testable commit found.\nMaybe you started with bad path arguments?".into(),
@@ -619,22 +629,24 @@ fn bisect_step(repo: &mut Repository) -> CliResult<Step> {
             .collect();
         if !left.is_empty() {
             println!("There are only 'skip'ped commits left to test.");
-            println!("The first {term_bad} commit could be any of:");
-            for c in left {
+            println!("The first '{term_bad}' commit could be any of:");
+            for c in left.iter().filter(|c| c.oid != bad) {
                 println!("{}", c.oid.to_hex());
             }
             println!("{}\nWe cannot bisect more!", bad.to_hex());
+            state.log("# only skipped commits left to test")?;
+            for c in range.iter().filter(|c| c.counts) {
+                let commit = described(repo, &c.oid);
+                state.log(&format!("# possible first '{term_bad}' commit: {commit}"))?;
+            }
             return Ok(Step::OnlySkipped);
         }
-        println!("{} is the first {term_bad} commit", bad.to_hex());
+        println!("{} is the first '{term_bad}' commit", bad.to_hex());
+        let commit = described(repo, &bad);
+        state.log(&format!("# first '{term_bad}' commit: {commit}"))?;
         use std::io::Write;
         std::io::stdout().flush()?;
-        // A first commit, and one that changes nothing, are not shown.
-        let commit = read_commit(repo, &bad)?;
-        let before = commit.parents.first().map(|p| read_commit(repo, p));
-        if commit.parents.len() > 1 || before.transpose()?.is_some_and(|p| p.tree != commit.tree) {
-            crate::cmd::cmd_show(&["--stat".to_string(), "--summary".to_string(), bad.to_hex()])?;
-        }
+        crate::cmd::cmd_show(&["--stat".to_string(), "--summary".to_string(), bad.to_hex()])?;
         return Ok(Step::Found);
     }
     // As in Git, the count is that of the middle, also when it is skipped.
@@ -658,7 +670,9 @@ fn by_distance(range: &[Candidate]) -> Vec<&Candidate> {
 }
 
 /// The middle of the range and the commit to test. Those differ when the
-/// middle is skipped: then it is the best commit that is not.
+/// middle is skipped. The neighbours of a commit that cannot be tested often
+/// cannot be tested either, so the next one is drawn by chance then, more
+/// likely one near the middle (git-bisect-lk2009, "Skip algorithm").
 fn next_to_test<'a>(
     range: &'a [Candidate],
     skipped: &[Oid],
@@ -668,23 +682,77 @@ fn next_to_test<'a>(
         return Some((middle, middle));
     }
     let sorted = by_distance(range);
-    let next = sorted.iter().find(|c| !skipped.contains(&c.oid))?;
-    Some((*sorted.first()?, *next))
+    let middle = *sorted.first()?;
+    let left: Vec<&Candidate> = sorted
+        .iter()
+        .filter(|c| !skipped.contains(&c.oid))
+        .copied()
+        .collect();
+    // The bad commit is the last one: it is no test, but the result.
+    let tests = left.len().saturating_sub(1);
+    if !skipped.contains(&middle.oid) || tests == 0 {
+        return Some((middle, left.first().or(sorted.last())?));
+    }
+    let chance = drawn(skipped);
+    let place = (chance * chance.sqrt() * tests as f64) as usize;
+    Some((middle, *left.get(place)?))
+}
+
+/// A number from 0 to below 1 that depends on the skipped commits only, so
+/// that `bisect next` and `bisect replay` come to the same commit.
+fn drawn(skipped: &[Oid]) -> f64 {
+    let bits = |oid: &Oid| u32::from_str_radix(&oid.to_hex()[..8], 16).unwrap_or(0);
+    let mixed = skipped.iter().fold(0, |all, oid| all ^ bits(oid));
+    f64::from(mixed) / (f64::from(u32::MAX) + 1.0)
 }
 
 /// Check `oid` out as the commit to test.
 fn test_next(repo: &mut Repository, oid: &Oid) -> CliResult<()> {
-    let expected = bisect_dir(repo).join("expected");
-    fs::write(expected, format!("{}\n", oid.to_hex()))?;
+    State::of(repo).write(state::EXPECTED, &oid.to_hex())?;
     check_out(repo, oid)
 }
 
-fn check_out(repo: &mut Repository, oid: &Oid) -> CliResult<()> {
+/// The path words as paths from the top of the work tree. git counts them
+/// from there also when the bisect is started below it.
+fn path_specs(repo: &Repository, words: &[String]) -> CliResult<Vec<String>> {
+    let top = work_tree(repo).unwrap_or_default();
+    let mut paths = Vec::new();
+    for word in words {
+        if word.is_empty() {
+            return Err(CliError::fatal(
+                "empty string is not a valid pathspec. please use . instead if you meant to match all paths",
+            ));
+        }
+        let path = Path::new(word.strip_prefix(":/").unwrap_or(word));
+        let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+        let mut inside = true;
+        for part in path.strip_prefix(&top).unwrap_or(path).components() {
+            match part {
+                Component::Normal(name) => parts.push(name),
+                Component::CurDir => {}
+                Component::ParentDir => inside &= parts.pop().is_some(),
+                Component::RootDir | Component::Prefix(_) => inside = false,
+            }
+        }
+        if !inside {
+            return Err(CliError::fatal(format!(
+                "{word}: '{word}' is outside repository at '{}'",
+                top.display()
+            )));
+        }
+        let parts: Vec<_> = parts.iter().map(|part| part.to_string_lossy()).collect();
+        paths.push(parts.join("/"));
+    }
+    // The top itself limits nothing.
+    if paths.iter().any(String::is_empty) {
+        paths.clear();
+    }
+    Ok(paths)
+}
+
+pub(crate) fn check_out(repo: &mut Repository, oid: &Oid) -> CliResult<()> {
     detach_at(repo, oid)?;
-    let subj = read_commit(repo, oid)
-        .map(|c| crate::cmd::log_format::subject_line(&c.message))
-        .unwrap_or_default();
-    println!("[{}] {subj}", oid.to_hex());
+    println!("{}", described(repo, oid));
     Ok(())
 }
 
@@ -696,7 +764,7 @@ fn merge_base_to_test(
     goods: &[Oid],
     skipped: &[Oid],
 ) -> CliResult<Option<Oid>> {
-    let dir = bisect_dir(repo);
+    let state = State::of(repo);
     let in_bad = arks_repo::ancestor_set(repo, *bad)?;
     if goods.iter().all(|good| in_bad.contains(good)) {
         return Ok(None);
@@ -721,16 +789,16 @@ fn merge_base_to_test(
         let commit = read_commit(repo, base);
         std::cmp::Reverse(commit.map_or(0, |c| c.committer.timestamp))
     });
-    let (term_bad, term_good) = read_terms(&dir);
+    let (term_bad, term_good) = state.terms();
     let hex: Vec<String> = goods.iter().map(Oid::to_hex).collect();
     let all_goods = hex.join(" ");
     for base in bases {
         if base == *bad {
-            if read_oids(&dir.join("expected")) != [*bad] {
+            if state.read(state::EXPECTED) != Some(bad.to_hex()) {
                 return Err(CliError::Exit(
                     1,
                     format!(
-                        "Some {term_good} revs are not ancestors of the {term_bad} rev.\ngit bisect cannot work properly in this case.\nMaybe you mistook {term_good} and {term_bad} revs?\n"
+                        "Some '{term_good}' revs are not ancestors of the '{term_bad}' rev.\ngit bisect cannot work properly in this case.\nMaybe you mistook '{term_good}' and '{term_bad}' revs?"
                     ),
                 ));
             }
@@ -740,17 +808,21 @@ fn merge_base_to_test(
                 ("new", "old") => "The property has changed".to_string(),
                 _ => format!("This means the first '{term_good}' commit is"),
             };
+            let found = match term_bad.as_str() {
+                "bad" | "new" => term_bad.clone(),
+                _ => format!("'{term_bad}'"),
+            };
             return Err(CliError::Exit(
                 3,
                 format!(
-                    "The merge base {base} is {term_bad}.\n{what} between {base} and [{all_goods}].\n"
+                    "The merge base {base} is {found}.\n{what} between {base} and [{all_goods}]."
                 ),
             ));
         }
         if skipped.contains(&base) {
             let (bad, base) = (bad.to_hex(), base.to_hex());
             eprintln!(
-                "warning: the merge base between {bad} and [{all_goods}] must be skipped.\nSo we cannot be sure the first {term_bad} commit is between {base} and {bad}.\nWe continue anyway."
+                "warning: the merge base between {bad} and [{all_goods}] must be skipped.\nSo we cannot be sure the first '{term_bad}' commit is between {base} and {bad}.\nWe continue anyway."
             );
         } else if !goods.contains(&base) {
             return Ok(Some(base));
@@ -759,220 +831,67 @@ fn merge_base_to_test(
     Ok(None)
 }
 
-/// Record marked commits in the bisect state and as `refs/bisect/<bad>`,
-/// `refs/bisect/<good>-<oid>` and `refs/bisect/skip-<oid>`, with the terms of
-/// this bisect.
-fn record_mark(repo: &mut Repository, kind: &str, oids: &[Oid]) -> CliResult<()> {
-    let dir = bisect_dir(repo);
-    let (term_bad, term_good) = read_terms(&dir);
-    let (file, term) = match kind {
-        "bad" => ("bad", term_bad),
-        "good" => ("good", term_good),
-        _ => ("skipped", "skip".to_string()),
-    };
-    let mut all = if kind == "bad" {
-        Vec::new()
-    } else {
-        read_oids(&dir.join(file))
-    };
-    // A mark on another commit than the one to test: look at the ends again.
-    let expected = read_oids(&dir.join("expected"));
-    if oids.iter().any(|oid| !expected.contains(oid)) {
-        let _ = fs::remove_file(dir.join("goods-related"));
-    }
-    for oid in oids {
-        let name = if kind == "bad" {
-            format!("refs/bisect/{term}")
-        } else {
-            format!("refs/bisect/{term}-{}", oid.to_hex())
-        };
-        let old = repo.refs().resolve(&name).ok();
-        repo.refs_mut().update(&name, oid, old.as_ref())?;
-        if !all.contains(oid) {
-            all.push(*oid);
-        }
-    }
-    let text: String = all.iter().map(|o| format!("{}\n", o.to_hex())).collect();
-    fs::write(dir.join(file), text)?;
-    Ok(())
-}
-
-/// `bisect run <cmd> [args...]`: mark by the exit status of the command until
-/// the first bad commit is known.
-fn bisect_run(args: &[String]) -> CliResult<()> {
-    if args.is_empty() {
-        return Err(CliError::Exit(
-            1,
-            "error: 'git bisect run' failed: no command provided.".into(),
-        ));
-    }
-    let dir = bisect_dir(&open_repo()?);
-    if !dir.is_dir() {
-        return Err(not_started());
-    }
-    if !dir.join("bad").is_file() || !dir.join("good").is_file() {
-        return Err(CliError::Msg(
-            "bisect run: need both good and bad marked".into(),
-        ));
-    }
-    let quoted: Vec<String> = args
-        .iter()
-        .map(|a| format!("'{}'", a.replace('\'', r"'\''").replace('!', r"'\!'")))
-        .collect();
-    let command = quoted.join(" ");
-    let mut first = true;
-    loop {
-        let code = run_once(args, &command)?;
-        if first && matches!(code, 126 | 127) {
-            check_command_on_good(args, &command)?;
-        }
-        first = false;
-        let (term_bad, term_good) = read_terms(&dir);
-        let (term, marked) = match code {
-            0 => (term_good, mark("good", &[])),
-            125 => ("skip".to_string(), skip(&[])),
-            1..=127 => (term_bad, mark("bad", &[])),
-            _ => {
-                return Err(CliError::Exit(
-                    code.wrapping_neg().to_le_bytes()[0],
-                    format!(
-                        "error: bisect run failed: exit code {code} from {command} is < 0 or >= 128"
-                    ),
-                ));
-            }
-        };
-        let step = marked.map_err(|e| match e {
-            CliError::Exit(n, m) => CliError::Exit(
-                n,
-                format!(
-                    "{}
-error: bisect run failed: 'git bisect {term}' exited with error code -{n}",
-                    m.trim_end()
-                ),
-            ),
-            other => other,
-        })?;
-        match step {
-            Step::Test => {}
-            Step::Found => {
-                println!("bisect found first bad commit");
-                return Ok(());
-            }
-            Step::OnlySkipped => {
-                return Err(CliError::Exit(
-                    2,
-                    "error: bisect run cannot continue any more".into(),
-                ));
-            }
-            Step::Waiting => return Err(CliError::silent(1)),
-        }
-    }
-}
-
-fn run_once(args: &[String], command: &str) -> CliResult<i32> {
-    println!("running {command}");
-    let status = match run_bisect_command(args) {
-        Ok(status) => status,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("{}: not found", args[0]);
-            return Ok(127);
-        }
-        Err(e) => {
-            return Err(CliError::Msg(format!(
-                "bisect run: failed to spawn {}: {e}",
-                args[0]
-            )));
-        }
-    };
-    #[cfg(unix)]
-    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
-        return Ok(128 + signal);
-    }
-    Ok(status.code().unwrap_or(128))
-}
-
-/// A first exit code of 126 or 127 may mean that the command itself is wrong.
-/// It is run once more on a good commit: the same code there ends the run.
-fn check_command_on_good(args: &[String], command: &str) -> CliResult<()> {
-    let mut repo = open_repo()?;
-    let tested = commit_under_test(&repo)?;
-    let mut goods = read_oids(&bisect_dir(&repo).join("good"));
-    goods.sort_by_key(Oid::to_hex);
-    let Some(good) = goods.first() else {
-        return Ok(());
-    };
-    check_out(&mut repo, good)?;
-    let code = run_once(args, command)?;
-    let bogus = matches!(code, 126 | 127);
-    if bogus {
-        eprintln!("error: bogus exit code {code} for good revision");
-    }
-    check_out(&mut repo, &tested)?;
-    if bogus {
-        return Err(CliError::silent(1));
-    }
-    Ok(())
-}
-
 fn detach_at(repo: &mut Repository, oid: &Oid) -> CliResult<()> {
-    if bisect_dir(repo).join("no-checkout").exists() {
+    if State::of(repo).has(state::HEAD) {
         // --no-checkout: record the commit to test without touching HEAD.
-        repo.refs_mut().update("BISECT_HEAD", oid, None)?;
+        repo.refs_mut().update(state::HEAD, oid, None)?;
         return Ok(());
     }
     switch_tree_keeping_local_edits(repo, oid)?;
+    let from = crate::reflog::head_label(repo);
+    let at = repo.head_oid().ok();
     repo.refs_mut().update("HEAD", oid, None)?;
+    let to = oid.to_hex();
+    if from != to {
+        note_move(repo, at.as_ref(), oid, &from, &to);
+    }
     Ok(())
+}
+
+/// The reflog entry of `HEAD` for a checkout.
+fn note_move(repo: &Repository, old: Option<&Oid>, new: &Oid, from: &str, to: &str) {
+    let what = format!("checkout: moving from {from} to {to}");
+    let _ = crate::reflog::append_reflog(repo, "HEAD", old, new, &what);
+}
+
+/// The first tree in `tree`, or `tree` itself, that the repository does not have.
+fn missing_tree(repo: &Repository, tree: Oid) -> Option<Oid> {
+    let object = match repo.store().get_shared(&tree) {
+        Ok(object) => object,
+        Err(arks_store::StoreError::NotFound(_)) => return Some(tree),
+        Err(_) => return None,
+    };
+    let entries = arks_object::Tree::decode(&object.payload, repo.oid_kind()).ok()?;
+    let below = entries.entries.into_iter();
+    below
+        .filter(|e| e.mode == arks_object::TreeMode::Tree)
+        .find_map(|e| missing_tree(repo, e.oid))
 }
 
 /// Move the index and working tree from `HEAD` to `oid` the way a branch
 /// switch does: local changes are carried over, and the move is refused before
 /// anything changes when it would overwrite one (#997; git-bisect(1) checks
 /// out each candidate with `git checkout`). Call before `HEAD` is moved.
-fn switch_tree_keeping_local_edits(repo: &Repository, oid: &Oid) -> CliResult<()> {
+/// Returns the changes that were carried over.
+fn switch_tree_keeping_local_edits(repo: &Repository, oid: &Oid) -> CliResult<Vec<String>> {
     let work = work_tree(repo)?;
     match repo.head_oid().ok() {
         Some(head) => {
             let _lock =
                 crate::index_lock::hold(repo).map_err(|e| CliError::Exit(1, e.to_string()))?;
-            crate::cmd::switch_tree::two_way_switch(repo, &work, Some(&head), oid)?;
+            crate::cmd::switch_tree::two_way_switch(repo, &work, Some(&head), oid).map_err(|e| {
+                match commit_tree_fast(repo, oid).map(|tree| missing_tree(repo, tree)) {
+                    Ok(Some(tree)) => {
+                        let said = format!("fatal: unable to read tree {}", tree.to_hex());
+                        CliError::Exit(1, said)
+                    }
+                    _ => e,
+                }
+            })
         }
-        None => arks_remote::checkout_commit(repo, &work, oid)?,
-    }
-    Ok(())
-}
-
-fn run_bisect_command(args: &[String]) -> std::io::Result<std::process::ExitStatus> {
-    arks_index::forget_seen_indexes();
-    let prog = &args[0];
-    if cfg!(windows) && matches!(prog.as_str(), "sh" | "sh.exe" | "/bin/sh") {
-        return crate::cmd::hooks::shell_command().args(&args[1..]).status();
-    }
-    let mut cmd = Command::new(prog);
-    cmd.args(&args[1..]);
-    crate::util::export_named_repository(&mut cmd);
-    crate::cmd::hooks::apply_windows_shell_path(&mut cmd);
-    match cmd.status() {
-        Ok(st) => Ok(st),
-        #[cfg(windows)]
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if !prog.contains('/')
-                && !prog.contains('\\')
-                && let Some(resolved) = crate::cmd::hooks::resolve_windows_program(prog)
-            {
-                let mut c = Command::new(resolved);
-                c.args(&args[1..]);
-                crate::util::export_named_repository(&mut c);
-                crate::cmd::hooks::apply_windows_shell_path(&mut c);
-                return c.status();
-            }
-            Err(e)
+        None => {
+            arks_remote::checkout_commit(repo, &work, oid)?;
+            Ok(Vec::new())
         }
-        #[cfg(windows)]
-        Err(e) if e.raw_os_error() == Some(193) => crate::cmd::hooks::shell_command()
-            .arg(crate::cmd::hooks::shell_path_arg(Path::new(prog)))
-            .args(&args[1..])
-            .status(),
-        Err(e) => Err(e),
     }
 }

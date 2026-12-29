@@ -88,14 +88,18 @@ fn the_notes_are_no_part_of_the_message() {
         (":", &["commit", "-q", "-e", "-m", "x"], 0, "x\n\n"),
         (":", &["commit", "-q"], 1, "base\n\n"),
     ] {
-        let args = [args, &["--cleanup=scissors"]].concat();
-        let arks = after(env!("CARGO_BIN_EXE_arks"), editor, &args);
-        assert_eq!(arks, after("git", editor, &args), "{args:?} with {editor}");
-        assert_eq!(
-            (arks.0, &*arks.1),
-            (code, message),
-            "{args:?} with {editor}"
-        );
-        assert_eq!(arks.2.len(), if editor == ":" { 0 } else { 3 }, "{args:?}");
+        for args in [
+            [args, &["--cleanup=scissors"]].concat(),
+            [&["-c", "commit.cleanup=scissors"], args].concat(),
+        ] {
+            let arks = after(env!("CARGO_BIN_EXE_arks"), editor, &args);
+            assert_eq!(arks, after("git", editor, &args), "{args:?} with {editor}");
+            assert_eq!(
+                (arks.0, &*arks.1),
+                (code, message),
+                "{args:?} with {editor}"
+            );
+            assert_eq!(arks.2.len(), if editor == ":" { 0 } else { 3 }, "{args:?}");
+        }
     }
 }

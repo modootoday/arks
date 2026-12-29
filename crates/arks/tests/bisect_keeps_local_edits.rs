@@ -166,3 +166,20 @@ fn a_mark_stops_before_it_overwrites_an_edit() {
     ok(&run_arks(&root, &["bisect", "bad"]), "bisect bad");
     assert_eq!(subject(&root), "c2");
 }
+
+/// What the checkout says about a file does not depend on the name of the file.
+#[cfg(unix)]
+#[test]
+fn a_file_with_the_words_of_an_error_is_named_as_any_other() {
+    let (_dir, root) = five_commits();
+    let name = "object not found: 1";
+    ok(&run_arks(&root, &["mv", "f4", name]), "mv");
+    ok(&run_arks(&root, &["commit", "-m", "c6"]), "commit");
+    fs::write(root.join(name), "wip\n").unwrap();
+    let out = run_arks(&root, &["bisect", "start", "HEAD", "HEAD~5"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let said = format!("would be overwritten by checkout:\n\t{name}\n");
+    assert!(stderr.contains(&said), "{stderr}");
+    assert_eq!(read(&root, name), "wip\n");
+}

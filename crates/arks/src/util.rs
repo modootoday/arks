@@ -522,7 +522,7 @@ pub fn read_index_to_replace(repo: &Repository) -> CliResult<Index> {
         Err(_) if is_replaceable(repo) => {
             Index::count_as_empty(&repo.index_path());
             let mut index = read_index(repo)?;
-            index.entries = crate::cmd::sparse_checkout::left_out(repo)?;
+            index.entries = crate::cmd::marked::left_out(repo)?;
             Ok(index)
         }
         index => index,

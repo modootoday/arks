@@ -152,13 +152,17 @@ pub fn read_line_stdin() -> Option<String> {
 /// The editor git-var(1) documents for `GIT_EDITOR`: `$GIT_EDITOR`,
 /// `core.editor`, `$VISUAL` (not on a dumb terminal), `$EDITOR`, then `vi`.
 pub fn editor(cfg: &arks_config::ConfigSet) -> String {
+    named_editor(cfg).unwrap_or_else(|| "vi".into())
+}
+
+/// The [`editor`] that the user names, if any.
+pub(crate) fn named_editor(cfg: &arks_config::ConfigSet) -> Option<String> {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let dumb = env("TERM").is_none_or(|t| t == "dumb");
     env("GIT_EDITOR")
         .or_else(|| cfg.get("core.editor").filter(|v| !v.is_empty()))
         .or_else(|| if dumb { None } else { env("VISUAL") })
         .or_else(|| env("EDITOR"))
-        .unwrap_or_else(|| "vi".into())
 }
 
 /// Run `editor` on `path` through the shell.

@@ -1,5 +1,6 @@
 //! Index staging (`git add`) and pathspec helpers.
 
+use super::add_outside::{Outside, named};
 use super::apply_clean_filter;
 use crate::cmd::entry_mode::mode_before;
 use crate::cmd::shared::{TrustedModes, effective_file_mode, file_times};
@@ -134,6 +135,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     let _lock = crate::index_lock::hold(&repo)?;
     let records = crate::cmd::file_record::FileRecords::load(&repo)?;
     let mut index = read_index(&repo)?;
+    let mut outside = Outside::of(&repo, p.on("sparse"));
     let mut tracked_idxs: Vec<usize> = Vec::new();
     let mut new_paths: Vec<String> = Vec::new();
     let mut select_all_tracked = false;
@@ -298,7 +300,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         } else if !has_exact_stage0 {
             if !force && ignore.is_ignored(&rel, false) {
                 ignored_named.push(rel.clone());
-            } else if !update {
+            } else if !update && fs::symlink_metadata(&abs).is_ok() {
                 new_paths.push(rel.clone());
             }
         }
@@ -306,13 +308,9 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     ignore.check()?;
     crate::cmd::other_names::refuse(&work, &new_paths)?;
     if select_all_tracked {
-        tracked_idxs.clear();
-        tracked_idxs.reserve(index.entries.len());
-        for (idx, e) in index.entries.iter().enumerate() {
-            if e.stage() == 0 {
-                tracked_idxs.push(idx);
-            }
-        }
+        let all = index.entries.iter().enumerate();
+        let stage0 = all.filter(|(_, e)| e.stage() == 0);
+        tracked_idxs = stage0.map(|(idx, _)| idx).collect();
     } else {
         tracked_idxs.sort_unstable();
         tracked_idxs.dedup();
@@ -324,16 +322,14 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     }
 
     if !ignored_named.is_empty() {
-        let mut msg =
-            String::from("The following paths are ignored by one of your .gitignore files:\n");
-        for r in &ignored_named {
-            msg.push_str(r);
-            msg.push('\n');
-        }
-        msg.push_str("hint: Use -f if you really want to add them.");
-        return Err(CliError::Exit(1, msg));
+        return Err(ignored(&ignored_named));
     }
 
+    let mut specs = Vec::with_capacity(positional.len());
+    for spec in &positional {
+        specs.push(named(spec, pathspec_rel(&work, spec)?));
+    }
+    outside.leave_out(&index.entries, &specs, &mut tracked_idxs, &mut new_paths);
     let mut repositories = {
         let warn = p.flag("warn-embedded-repo") != Some(false);
         super::add_repository::entries(&repo, &work, &mut new_paths, warn, intent)?
@@ -357,18 +353,24 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     if !tracked_idxs.is_empty() {
         let entries = &index.entries;
         let workers = parallel_workers(tracked_idxs.len());
+        let present = p.on("sparse") || crate::cmd::marked::are_present_files_looked_at(&repo);
         let classify_slice = |slice: &[usize]| -> (Vec<String>, Vec<String>) {
             let mut local_dirty = Vec::new();
             let mut local_removals = Vec::new();
             for &idx in slice {
                 let existing = &entries[idx];
+                // Neither staged nor removed.
+                if crate::cmd::marked::is_passed_over(existing, present) {
+                    continue;
+                }
                 let meta_res = if cwd_is_work {
                     fs::symlink_metadata(Path::new(&existing.path))
                 } else {
                     fs::symlink_metadata(work.join(&existing.path))
                 };
                 let Ok(meta) = meta_res else {
-                    if !no_removal {
+                    // Outside a sparse checkout no file is there: that is no deletion.
+                    if !no_removal && !existing.is_skip_worktree() {
                         local_removals.push(existing.path.clone());
                     }
                     continue;
@@ -492,7 +494,8 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         return super::add_repository::refuse(without_commit.as_deref(), true);
     }
     if dry_run {
-        return super::add_repository::refuse(without_commit.as_deref(), false);
+        super::add_repository::refuse(without_commit.as_deref(), false)?;
+        return outside.refuse();
     }
     if intent {
         // The content and the mode of a tracked file are not staged with `-N`.
@@ -502,7 +505,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     if !dirty.is_empty() {
         let objects_dir = repo.store().objects_dir().to_path_buf();
         let common_dir = repo.common_dir().to_path_buf();
-        let eol_cfg = crate::cmd::attr::EolConfig::load(&common_dir);
+        let eol_cfg = crate::cmd::attr::EolConfig::load_for_add(&common_dir, renormalize);
         let format = repo.object_format();
         let entry_meta_of = |rel: &str| -> (Option<arks_oid::Oid>, Option<u32>) {
             let idx = stage0_exact(&index.entries, rel);
@@ -608,7 +611,19 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         }
         write_index(&repo, &index)?;
     }
-    super::add_repository::refuse(without_commit.as_deref(), false)
+    super::add_repository::refuse(without_commit.as_deref(), false)?;
+    outside.refuse()
+}
+
+fn ignored(names: &[String]) -> CliError {
+    let names = names.join("\n");
+    CliError::Exit(
+        1,
+        format!(
+            "The following paths are ignored by one of your .gitignore files:\n{names}\n\
+             hint: Use -f if you really want to add them."
+        ),
+    )
 }
 
 /// On-disk extended flag of an intent-to-add entry (gitformat-index).
@@ -686,9 +701,21 @@ fn stage_blob_entry(
         }
         // Apply gitattributes(5) checkin EOL normalization (CRLF -> LF for text files),
         // honoring has_cr_in_index unless `--renormalize` cleared `existing_oid`.
-        if let std::borrow::Cow::Owned(norm) =
-            eol_cfg.normalize_checkin_for_entry(repo, work, rel, existing_oid, &payload)
+        let norm = eol_cfg.normalize_checkin_for_entry(repo, work, rel, existing_oid, &payload);
+        // `core.safecrlf=true`: an irreversible conversion is refused.
+        if let Some((mode, from, to)) =
+            eol_cfg.safecrlf_violation(work, repo.common_dir(), rel, &payload, norm.as_ref())
         {
+            if mode == crate::cmd::attr::SafeCrlf::Fail {
+                return Err(CliError::fatal(format!(
+                    "{from} would be replaced by {to} in {rel}"
+                )));
+            }
+            eprintln!(
+                "warning: in the working copy of '{rel}', {from} will be replaced by {to} the next time Git touches it"
+            );
+        }
+        if let std::borrow::Cow::Owned(norm) = norm {
             payload = norm;
         }
         (

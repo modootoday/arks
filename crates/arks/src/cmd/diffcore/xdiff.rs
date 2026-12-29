@@ -81,6 +81,17 @@ impl LineOpts {
             && !self.ignore_cr_at_eol
     }
 
+    /// Returns true when neither whitespace normalization nor blank-line/regex filtering is active,
+    /// and a common beginning and end may be left out before the lines are counted.
+    #[inline]
+    pub(crate) fn is_plain_raw(&self) -> bool {
+        self.is_raw_identity()
+            && !self.ignore_blank_lines
+            && self.ignore_regex.is_empty()
+            && self.anchors.is_empty()
+            && matches!(self.algo, Algo::Myers | Algo::Minimal)
+    }
+
     /// Whether lines that differ may count as the same (`-w` and the like, `-I`).
     pub(crate) fn compares_lines_loosely(&self) -> bool {
         !self.is_raw_identity() || !self.ignore_regex.is_empty()
@@ -795,6 +806,99 @@ mod tests {
         };
         let ops = run("x\nu\ny\n", "y\nu\nx\n", &o);
         assert_eq!(count(&ops), (2, 2));
+    }
+
+    #[test]
+    fn single_line_edit_short_circuit_parity_across_algorithms() {
+        let cases = [
+            ("only-a\n", "only-b\n", vec![Op::Del, Op::Ins]),
+            (
+                "a\nb\nc\n",
+                "x\nb\nc\n",
+                vec![Op::Del, Op::Ins, Op::Eq, Op::Eq],
+            ),
+            (
+                "a\nb\nc\nd\n",
+                "a\nb\nX\nd\n",
+                vec![Op::Eq, Op::Eq, Op::Del, Op::Ins, Op::Eq],
+            ),
+            (
+                "a\nb\nc\n",
+                "a\nb\nz\n",
+                vec![Op::Eq, Op::Eq, Op::Del, Op::Ins],
+            ),
+            ("no-nl-a", "no-nl-b", vec![Op::Del, Op::Ins]),
+        ];
+        for algo in [Algo::Myers, Algo::Minimal, Algo::Patience, Algo::Histogram] {
+            let o = LineOpts {
+                algo,
+                ..Default::default()
+            };
+            for (a, b, expected) in &cases {
+                let got = run(a, b, &o);
+                assert_eq!(&got, expected, "algo={algo:?} a={a:?} b={b:?}");
+                // Verify exact parity with direct Myers on interned IDs.
+                let al = split_lines(a.as_bytes());
+                let bl = split_lines(b.as_bytes());
+                let mut ids: HashMap<&[u8], u32> = HashMap::new();
+                let ai: Vec<u32> = al
+                    .iter()
+                    .map(|l| {
+                        let n = ids.len() as u32;
+                        *ids.entry(*l).or_insert(n)
+                    })
+                    .collect();
+                let bi: Vec<u32> = bl
+                    .iter()
+                    .map(|l| {
+                        let n = ids.len() as u32;
+                        *ids.entry(*l).or_insert(n)
+                    })
+                    .collect();
+                assert_eq!(got, myers(&ai, &bi, &[], usize::MAX));
+            }
+        }
+    }
+
+    #[test]
+    fn single_line_edit_respects_whitespace_options() {
+        let ws_opts = [
+            (
+                LineOpts {
+                    ignore_all_space: true,
+                    ..Default::default()
+                },
+                "a\nfoo  bar\nc\n",
+                "a\nfoobar\nc\n",
+            ),
+            (
+                LineOpts {
+                    ignore_space_change: true,
+                    ..Default::default()
+                },
+                "a\nfoo   bar\nc\n",
+                "a\nfoo bar\nc\n",
+            ),
+            (
+                LineOpts {
+                    ignore_space_at_eol: true,
+                    ..Default::default()
+                },
+                "a\nfoo   \nc\n",
+                "a\nfoo\nc\n",
+            ),
+            (
+                LineOpts {
+                    ignore_cr_at_eol: true,
+                    ..Default::default()
+                },
+                "a\nfoo\r\nc\n",
+                "a\nfoo\nc\n",
+            ),
+        ];
+        for (o, a, b) in ws_opts {
+            assert_eq!(run(a, b, &o), vec![Op::Eq, Op::Eq, Op::Eq]);
+        }
     }
 
     /// Files of very different length with common lines at both ends: some of the lines

@@ -3,7 +3,9 @@
 use crate::cmd::branch::restore_paths_mode;
 use crate::cmd::file_record::FileRecords;
 use crate::cmd::marked::{self, Refusal};
-use crate::cmd::merge_reset::{keep_or_merge_check, merge_reset_tree, prepare_keep, reset_failed};
+use crate::cmd::merge_reset::{
+    Asks, keep_or_merge_check, merge_reset_tree, prepare_keep, reset_failed,
+};
 use crate::cmd::mv_target;
 use crate::cmd::reset_args;
 use crate::cmd::reset_head::{self, move_head, on_unborn_branch};
@@ -90,7 +92,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
     // `[<tree-ish>] [--] <pathspec>...`; every option of `git reset -h`.
     // Cloud drop-in §O: pathspec form, detached HEAD, tree modes, git output lines.
     // Cite: https://git-scm.com/docs/git-reset
-    use crate::cmd::opt_parse::{Item, Mode, parse, read_pathspec_file};
+    use crate::cmd::opt_parse::{Mode, parse, read_pathspec_file};
     let p = parse(
         "reset",
         args,
@@ -98,16 +100,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         Mode::default(),
     )?;
     let quiet = p.on("quiet");
-    let mut mode = "mixed";
-    for it in &p.items {
-        if let Item::Opt {
-            key, neg: false, ..
-        } = it
-            && matches!(*key, "soft" | "mixed" | "hard" | "merge" | "keep")
-        {
-            mode = key;
-        }
-    }
+    let mode = crate::cmd::reset_head::mode_of_reset(&p);
     let mut repo = open_repo()?;
     let unborn = on_unborn_branch(&repo)?;
     let dashdash = args.iter().any(|a| a == "--");
@@ -161,6 +154,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         if intent {
             kept.extend(intent_entries(&repo, &dropped, &target_files)?);
         }
+        marked::keep_marks(&dropped, &mut kept);
         sort_entries(&mut kept);
         index.entries = kept;
         index.extensions.clear();
@@ -175,7 +169,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         return Err(reset_head::nothing_to_keep(&rev));
     }
     if mode == "keep" {
-        keep_or_merge_check(&repo, &work, &target, true, &reset_failed(&rev))?;
+        keep_or_merge_check(&repo, &work, &target, Asks::Keep, &reset_failed(&rev))?;
     }
     let prior_index = index.entries;
     let old = repo.head_oid().ok();
@@ -188,9 +182,10 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         "keep" => {
             prepare_keep(&repo, &work, &target)?;
             crate::cmd::switch_tree::two_way_switch(&repo, &work, old.as_ref(), &target)?;
+            crate::cmd::switch_tree::enter_over_staged(&repo, &work, &target)?;
         }
         "merge" => {
-            merge_reset_tree(&repo, &work, &target, &reset_failed(&rev))?;
+            merge_reset_tree(&repo, &work, &target, Asks::Merge, &reset_failed(&rev))?;
         }
         "hard" => {
             reset_tree_paths(&repo, &work, &target, &prior_index, Refusal::Reset(&rev))?;
@@ -221,20 +216,10 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
     for (path, f) in &target_files {
         entries.push(index_entry_for(&repo, path, f.oid, f.mode)?);
     }
-    // A file that a sparse checkout has left out is not a deleted one.
-    let left_out: HashSet<&str> = prior_index
-        .iter()
-        .filter(|e| e.is_skip_worktree())
-        .map(|e| e.path.as_str())
-        .collect();
-    for e in &mut entries {
-        if left_out.contains(e.path.as_str()) && fs::symlink_metadata(work.join(&e.path)).is_err() {
-            crate::cmd::sparse_checkout::set_skip_worktree(e, true);
-        }
-    }
     if intent {
         entries.extend(intent_entries(&repo, &prior_index, &target_files)?);
     }
+    marked::keep_marks(&prior_index, &mut entries);
     sort_entries(&mut entries);
     let version = if entries.iter().any(|e| e.flags_extended.is_some()) {
         3
@@ -373,11 +358,18 @@ fn reset_tree_paths(
     refuse_links_above(work, &prior, &target_files)?;
     // Prior tracked paths absent from the target are removed (incl. staged new files).
     let links = crate::cmd::submodule_state::gitlink_paths(&prior);
+    let written = || {
+        target_files
+            .keys()
+            .filter(|p| !marks.leave.contains_key(*p))
+    };
     for p in prior_paths {
         if !target_files.contains_key(p) {
             if links.contains(p) {
-                let needed = crate::cmd::submodule_state::any_below(p, target_files.keys());
-                crate::cmd::submodule_state::remove_gitlink_dir(work, p, needed);
+                let needed = crate::cmd::submodule_state::any_below(p, written());
+                if crate::cmd::submodule_state::remove_gitlink_dir(work, p, needed) {
+                    start_directory::remove_empty_parents(work, &work.join(p));
+                }
                 continue;
             }
             let abs = work.join(p);
@@ -405,7 +397,8 @@ fn reset_tree_paths(
             extensions: Vec::new(),
         },
     )?;
-    let own = target_files.iter().filter(|(_, f)| f.mode == 0o160000);
+    let own = written().map(|path| (path, &target_files[path]));
+    let own = own.filter(|(_, f)| f.mode == 0o160000);
     crate::cmd::submodule_state::make_room(work, own.map(|(path, f)| (path, &f.oid)))?;
     // The empty tree of a branch without a commit is no object to read.
     if !target_files.is_empty() {

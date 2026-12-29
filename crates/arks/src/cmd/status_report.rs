@@ -105,19 +105,24 @@ struct WorktreeCheckCtx<'a> {
     records: crate::cmd::file_record::FileRecords,
     check_filemode: bool,
     check_symlinks: bool,
+    present: bool,
 }
 
 fn check_worktree_entry(
     ctx: WorktreeCheckCtx<'_>,
     e: &arks_index::IndexEntry,
 ) -> CliResult<Option<(String, char)>> {
+    if crate::cmd::marked::is_passed_over(e, ctx.present) {
+        return Ok(None);
+    }
     let meta = if ctx.cwd_is_work {
         fs::symlink_metadata(Path::new(&e.path))
     } else {
         fs::symlink_metadata(ctx.work.join(&e.path))
     };
     let Ok(meta) = meta else {
-        return Ok(Some((e.path.clone(), 'D')));
+        // Outside a sparse checkout no file is there: that is no deletion.
+        return Ok((!e.is_skip_worktree()).then(|| (e.path.clone(), 'D')));
     };
     let ft = meta.file_type();
     if e.mode == 0o160000 {
@@ -297,6 +302,7 @@ pub fn collect_for(repo: &Repository, mode: Untracked, amend: bool) -> CliResult
         records,
         check_filemode,
         check_symlinks,
+        present: crate::cmd::marked::are_present_files_looked_at(repo),
     };
     let mut untracked = Vec::new();
     let stage0: Vec<&arks_index::IndexEntry> =

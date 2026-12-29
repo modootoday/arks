@@ -764,7 +764,8 @@ pub fn cmd_ls_files(args: &[String]) -> CliResult<()> {
             if o.modified {
                 let changed = gone
                     || unmerged
-                    || e.mode != 0o160000
+                    || !assume
+                        && e.mode != 0o160000
                         && !worktree_clean(&repo, &work, &eol_cfg, records, &e.path, Some(e))?;
                 if changed && selected.entry(e) && show_name(&e.path, &mut last_shown) {
                     ctx.entry_line(&mut out, "C", e)?;

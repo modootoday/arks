@@ -173,6 +173,36 @@ impl Attributes {
         &self.order
     }
 
+    /// Attributes read from `.gitattributes` texts instead of the work
+    /// tree: `files` holds `(directory, text)` pairs (`""` for the root), as
+    /// found in a tree. `info` is `$GIT_DIR/info/attributes`, which wins.
+    pub fn from_texts(files: &[(String, String)], info: Option<&Path>) -> Self {
+        let mut a = Attributes {
+            lines: Vec::new(),
+            macros: BTreeMap::new(),
+            order: Vec::new(),
+        };
+        a.macros.insert(
+            "binary".into(),
+            vec![
+                ("diff".into(), AttrValue::Unset),
+                ("merge".into(), AttrValue::Unset),
+                ("text".into(), AttrValue::Unset),
+            ],
+        );
+        let mut files: Vec<&(String, String)> = files.iter().collect();
+        // Shallower directories first, so deeper files take precedence.
+        files
+            .sort_by_key(|(dir, _)| (dir.matches('/').count() + usize::from(!dir.is_empty()), dir));
+        for (dir, text) in files {
+            a.add_text(text, dir, dir.is_empty());
+        }
+        if let Some(info) = info {
+            a.add_file(info, "", true);
+        }
+        a
+    }
+
     fn add_file(&mut self, path: &Path, base: &str, macros_ok: bool) {
         let Ok(text) = fs::read_to_string(path) else {
             return;
@@ -203,7 +233,7 @@ impl Attributes {
         }
     }
 
-    fn matches(line: &Line, rel: &str) -> bool {
+    fn matches(line: &Line, rel: &str, is_directory: bool) -> bool {
         let sub = if line.base.is_empty() {
             rel
         } else {
@@ -212,8 +242,14 @@ impl Attributes {
                 None => return false,
             }
         };
-        let pat = line.pattern.strip_prefix('/').unwrap_or(&line.pattern);
-        if line.pattern.contains('/') {
+        // `name/` is for directories, and is found at any depth as `name` is.
+        let pattern = match line.pattern.strip_suffix('/') {
+            Some(_) if !is_directory => return false,
+            Some(pattern) => pattern,
+            None => &line.pattern,
+        };
+        let pat = pattern.strip_prefix('/').unwrap_or(pattern);
+        if pattern.contains('/') {
             crate::cmd::ignore::wildmatch(pat.as_bytes(), sub.as_bytes())
         } else {
             let base = sub.rsplit('/').next().unwrap_or(sub);
@@ -223,8 +259,18 @@ impl Attributes {
 
     /// Every attribute state for `rel` (macros expanded; unspecified kept).
     pub fn for_path(&self, rel: &str) -> BTreeMap<String, AttrValue> {
+        self.states(rel, false)
+    }
+
+    /// [`Self::for_path`] of the directory `rel`: patterns that end with a slash count too.
+    pub(crate) fn for_directory(&self, rel: &str) -> BTreeMap<String, AttrValue> {
+        self.states(rel, true)
+    }
+
+    fn states(&self, rel: &str, is_directory: bool) -> BTreeMap<String, AttrValue> {
         let mut out = BTreeMap::new();
-        for line in self.lines.iter().filter(|l| Self::matches(l, rel)) {
+        let applies = |line: &&Line| Self::matches(line, rel, is_directory);
+        for line in self.lines.iter().filter(applies) {
             for (k, v) in &line.assigns {
                 if let (Some(expansion), AttrValue::Set) = (self.macros.get(k), v) {
                     for (mk, mv) in expansion {
@@ -289,15 +335,85 @@ pub(crate) fn has_filter(repo: &arks_repo::Repository, work: &Path, rel: &str) -
 pub struct EolConfig {
     autocrlf: Option<String>,
     core_eol: Option<String>,
+    /// `core.safecrlf`: what to do about a line-ending conversion on
+    /// check-in that a checkout would not undo.
+    safecrlf: SafeCrlf,
+}
+
+/// `core.safecrlf`: `true` refuses, `warn` (the default) warns, `false`
+/// says nothing (git-config(1)).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SafeCrlf {
+    Off,
+    Warn,
+    Fail,
 }
 
 impl EolConfig {
     pub fn load(git_dir: &Path) -> Self {
-        let cfg = arks_config::ConfigSet::load(Some(git_dir));
+        Self::from_config(&arks_config::ConfigSet::load(Some(git_dir)))
+    }
+
+    /// The settings from a configuration already loaded.
+    pub fn from_config(cfg: &arks_config::ConfigSet) -> Self {
         Self {
             autocrlf: cfg.get("core.autocrlf").map(|s| s.to_ascii_lowercase()),
             core_eol: cfg.get("core.eol").map(|s| s.to_ascii_lowercase()),
+            safecrlf: match cfg.get("core.safecrlf").as_deref() {
+                Some(v) if v.eq_ignore_ascii_case("warn") => SafeCrlf::Warn,
+                Some(_) => match cfg.get_bool("core.safecrlf") {
+                    Some(true) => SafeCrlf::Fail,
+                    Some(false) => SafeCrlf::Off,
+                    None => SafeCrlf::Warn,
+                },
+                None => SafeCrlf::Warn,
+            },
         }
+    }
+
+    /// The settings of `add`. With `renormalize` nothing is refused or said for `core.safecrlf`:
+    /// git stages such a file whatever that says.
+    pub fn load_for_add(common_dir: &Path, renormalize: bool) -> Self {
+        let mut settings = Self::load(common_dir);
+        if renormalize {
+            settings.safecrlf = SafeCrlf::Off;
+        }
+        settings
+    }
+
+    /// `core.safecrlf`: checking `raw` in (giving `stored`) and out again
+    /// would not give `raw` back. Returns the mode and the line endings that
+    /// get replaced (`("CRLF", "LF")` or `("LF", "CRLF")`); `None` when the
+    /// conversion is reversible or the check is off.
+    ///
+    /// In `warn` mode the round trip is only worked out when check-in
+    /// converted the file or `core.autocrlf` is `true`; a file that only an
+    /// `eol=crlf` attribute would change on checkout is not reported.
+    pub fn safecrlf_violation(
+        &self,
+        work: &Path,
+        git_dir: &Path,
+        rel: &str,
+        raw: &[u8],
+        stored: &[u8],
+    ) -> Option<(SafeCrlf, &'static str, &'static str)> {
+        match self.safecrlf {
+            SafeCrlf::Off => return None,
+            SafeCrlf::Warn if stored == raw && self.autocrlf.as_deref() != Some("true") => {
+                return None;
+            }
+            _ => {}
+        }
+        let back = self.normalize_checkout(work, git_dir, rel, stored);
+        if back.as_ref() == raw {
+            return None;
+        }
+        let crlf = |b: &[u8]| b.windows(2).filter(|w| *w == b"\r\n").count();
+        Some(if crlf(raw) > crlf(&back) {
+            (self.safecrlf, "CRLF", "LF")
+        } else {
+            (self.safecrlf, "LF", "CRLF")
+        })
     }
 
     /// Normalize worktree bytes into Git's canonical LF blob representation on checkin
@@ -401,6 +517,18 @@ impl EolConfig {
         std::borrow::Cow::Owned(out)
     }
 
+    /// Write `content` into the file `rel` of the work tree as a checkout does.
+    pub(crate) fn write_file(
+        &self,
+        repo: &arks_repo::Repository,
+        work: &Path,
+        rel: &str,
+        content: &[u8],
+    ) -> std::io::Result<()> {
+        let content = self.normalize_checkout(work, repo.common_dir(), rel, content);
+        std::fs::write(work.join(rel), content)
+    }
+
     /// Convert canonical LF blob bytes into worktree EOL representation on checkout
     /// per gitattributes(5) (`-text`/`binary`, `eol=crlf|lf`, `text`/`text=auto`, `core.autocrlf`, `core.eol`).
     pub fn normalize_checkout<'a>(
@@ -474,6 +602,7 @@ mod tests {
         let eol = EolConfig {
             autocrlf: Some("false".into()),
             core_eol: None,
+            safecrlf: SafeCrlf::Off,
         };
 
         assert_eq!(
@@ -524,6 +653,7 @@ mod tests {
         let eol = EolConfig {
             autocrlf: Some("true".into()),
             core_eol: None,
+            safecrlf: SafeCrlf::Off,
         };
 
         let bare_cr = b"Updating files:  25%\rUpdating files: 100%\nline\r\n";
