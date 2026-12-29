@@ -951,10 +951,9 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
     let spec = super::pathspec_args::read(&work, &paths, everything)?;
     let attributes = super::pathspec_args::attributes(&repo, &work, &index);
     // With `-x` only the `-e` patterns still protect a file.
-    let rules = if p.on("-x") {
-        Ignore::explicit(&work)
-    } else {
-        Ignore::new(&work)
+    let rules = match p.on("-x") {
+        true => Ignore::explicit(&work),
+        false => Ignore::new(&work),
     };
     let selected = Selection {
         work: &work,
@@ -962,6 +961,7 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
         only_ignored,
         directories,
         nested_repositories: force > 1,
+        ignore_case: cfg.get_bool("core.ignorecase").unwrap_or(false),
         paths: Some((&spec, &attributes)),
     }
     .entries(&index.entries)?;
