@@ -180,6 +180,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         "keep" => {
             prepare_keep(&repo, &work, &target)?;
             crate::cmd::switch_tree::two_way_switch(&repo, &work, old.as_ref(), &target)?;
+            crate::cmd::switch_tree::enter_over_staged(&repo, &work, &target)?;
         }
         "merge" => {
             merge_reset_tree(&repo, &work, &target, &reset_failed(&rev))?;
@@ -355,10 +356,15 @@ fn reset_tree_paths(
     refuse_links_above(work, &prior, &target_files)?;
     // Prior tracked paths absent from the target are removed (incl. staged new files).
     let links = crate::cmd::submodule_state::gitlink_paths(&prior);
+    let written = || {
+        target_files
+            .keys()
+            .filter(|p| !marks.leave.contains_key(*p))
+    };
     for p in prior_paths {
         if !target_files.contains_key(p) {
             if links.contains(p) {
-                let needed = crate::cmd::submodule_state::any_below(p, target_files.keys());
+                let needed = crate::cmd::submodule_state::any_below(p, written());
                 crate::cmd::submodule_state::remove_gitlink_dir(work, p, needed);
                 continue;
             }
@@ -387,7 +393,8 @@ fn reset_tree_paths(
             extensions: Vec::new(),
         },
     )?;
-    let own = target_files.iter().filter(|(_, f)| f.mode == 0o160000);
+    let own = written().map(|path| (path, &target_files[path]));
+    let own = own.filter(|(_, f)| f.mode == 0o160000);
     crate::cmd::submodule_state::make_room(work, own.map(|(path, f)| (path, &f.oid)))?;
     // The empty tree of a branch without a commit is no object to read.
     if !target_files.is_empty() {

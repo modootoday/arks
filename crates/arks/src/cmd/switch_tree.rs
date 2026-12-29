@@ -19,7 +19,7 @@ use arks_index::{Index, IndexEntry, sort_entries};
 use arks_object::{Commit, ObjectKind, RawObject, Tree, TreeMode};
 use arks_oid::{Oid, OidKind};
 use arks_repo::Repository;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -380,6 +380,9 @@ pub(crate) fn two_way_switch(
         let at = |e: &IndexEntry| e.path.as_bytes().cmp(path.as_bytes());
         index.entries.binary_search_by(at).is_ok()
     };
+    // Nothing is written outside of the sparse patterns, whatever stands there.
+    let mut inserts = enter_outside(repo, work, [&mut updates, &mut gitlinks], &index.entries)?;
+    let entered: Vec<String> = inserts.iter().map(|e| format!("M\t{}", e.path)).collect();
     let gone: std::collections::HashSet<&str> = updates
         .iter()
         .filter(|(_, to)| to.is_none())
@@ -431,7 +434,6 @@ pub(crate) fn two_way_switch(
     }
 
     let sparse = crate::cmd::sparse_checkout::is_sparse(repo);
-    let mut inserts: Vec<IndexEntry> = Vec::new();
     for (p, f) in writes {
         let abs = work.join(&p);
         ensure_safe_parent_dir(work, &p)?;
@@ -492,7 +494,7 @@ pub(crate) fn two_way_switch(
     }
 
     let cwd_is_work = crate::util::cwd().ok().as_deref() == Some(work);
-    let (carried, write_cache_tree) = if index_matches_to {
+    let (mut carried, write_cache_tree) = if index_matches_to {
         // Index entries are guaranteed to equal `to_tree`. When `-q` is active,
         // carried-change summary lines are suppressed (matches stock git checkout -q).
         let carried = if crate::util::quiet() {
@@ -525,6 +527,8 @@ pub(crate) fn two_way_switch(
         (carried, ct)
     };
 
+    // What stands in the place of a new file outside is not a change of it, as in git.
+    carried.retain(|line| !entered.contains(line));
     let out_index = Index {
         version: index.version,
         entries: index.entries,
@@ -536,6 +540,70 @@ pub(crate) fn two_way_switch(
         write_index(repo, &out_index)?;
     }
     Ok(carried)
+}
+
+/// Take the new files and submodules outside of the sparse patterns out of `changes`, and give
+/// their entries. One with entries of the index below it that `changes` do not take away gets
+/// none: they stay (measured, git 2.43.0 and 2.56.1; not with [`enter_over_staged`]).
+fn enter_outside(
+    repo: &Repository,
+    work: &Path,
+    mut changes: [&mut Vec<(String, Option<TreeFile>)>; 2],
+    index: &[IndexEntry],
+) -> CliResult<Vec<IndexEntry>> {
+    if !crate::cmd::sparse_checkout::is_sparse(repo) {
+        return Ok(Vec::new());
+    }
+    let is_known = |path: &str| {
+        let at = index.partition_point(|e| e.path.as_str() < path);
+        index.get(at).is_some_and(|e| e.path == path)
+    };
+    let all = || changes.iter().flat_map(|list| list.iter());
+    let new = all()
+        .filter(|(p, _)| !is_known(p))
+        .filter_map(|(p, to)| Some((p.clone(), (*to)?)))
+        .collect();
+    let mut outside = crate::cmd::marked::new_outside(repo, work, std::iter::empty(), &new)?;
+    let gone = all().filter(|(_, to)| to.is_none());
+    let gone: HashSet<String> = gone.map(|(p, _)| p.clone()).collect();
+    for list in &mut changes {
+        list.retain(|(p, _)| !outside.contains_key(p));
+    }
+    outside.retain(|path, _| !has_entries_below(index, path, |p| !gone.contains(p)));
+    Ok(outside.into_values().collect())
+}
+
+/// Whether the index has an entry below `path` that `stays`.
+fn has_entries_below(index: &[IndexEntry], path: &str, stays: impl Fn(&str) -> bool) -> bool {
+    let dir = format!("{path}/");
+    let next = index.partition_point(|e| e.path < dir);
+    let mut below = index[next..]
+        .iter()
+        .take_while(|e| e.path.starts_with(&dir));
+    below.any(|e| stays(&e.path))
+}
+
+/// After `reset --keep` to `to`: a file outside of the sparse patterns gets its entry also where
+/// others were staged below it, and those go (measured, git 2.43.0 and 2.56.1).
+pub(crate) fn enter_over_staged(repo: &Repository, work: &Path, to: &Oid) -> CliResult<()> {
+    if !crate::cmd::sparse_checkout::is_sparse(repo) {
+        return Ok(());
+    }
+    let mut index = read_index(repo)?;
+    let mut over = commit_files(repo, to)?;
+    over.retain(|path, _| has_entries_below(&index.entries, path, |_| true));
+    let entries = crate::cmd::marked::new_outside(repo, work, std::iter::empty(), &over)?;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let is_below = |path: &str| {
+        path.match_indices('/')
+            .any(|(end, _)| entries.contains_key(&path[..end]))
+    };
+    index.entries.retain(|e| !is_below(&e.path));
+    index.entries.extend(entries.into_values());
+    sort_entries(&mut index.entries);
+    write_index(repo, &index)
 }
 
 /// Refuse to write below a symbolic link before anything is changed. One above a new file gives

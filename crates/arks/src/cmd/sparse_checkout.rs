@@ -262,11 +262,15 @@ fn sparse_write(pats: Option<&[String]>, cone: bool, sparse_index: Option<bool>)
     Ok(())
 }
 
-fn restore_sparsity(files: bool, before: &Before) -> CliResult<()> {
+fn restore_sparsity(
+    files: bool,
+    before: &Before,
+    stays: impl Fn(&IndexEntry) -> bool,
+) -> CliResult<()> {
     let Ok(repo) = open_repo() else {
         return Ok(());
     };
-    restore_sparsity_in(&repo, files, before)
+    restore_sparsity_in(&repo, files, before, stays)
 }
 
 /// A new workspace of a sparse checkout follows its sparse patterns (#981), as
@@ -288,18 +292,20 @@ pub(crate) fn inherit_sparsity(src: &arks_repo::Repository, new_work_tree: &Path
         settings::set(&new_repo, "core.sparseCheckoutCone", is_cone(src))?;
         settings::set(&new_repo, "core.sparseCheckout", true)?;
     }
-    restore_sparsity_in(&new_repo, true, &Before::of(&new_repo)?)
+    restore_sparsity_in(&new_repo, true, &Before::of(&new_repo)?, |_| false)
 }
 
 /// Put the sparsity back after a command that rebuilt the index or wrote files: an entry
 /// outside the patterns is marked again and, with `files`, its unchanged file goes. An entry
 /// whose file stays loses the mark, and an unmerged path stays as it is
 /// (git-sparse-checkout(1), "reapply"). Without patterns that can be read, only the entries that
-/// were marked before the command and have no file get the mark back.
+/// were marked before the command and have no file get the mark back. A file whose entry `stays`
+/// is left as it is.
 fn restore_sparsity_in(
     repo: &arks_repo::Repository,
     files: bool,
     before: &Before,
+    stays: impl Fn(&IndexEntry) -> bool,
 ) -> CliResult<()> {
     if !is_sparse(repo) || !repo.index_path().is_file() {
         return Ok(());
@@ -334,6 +340,7 @@ fn restore_sparsity_in(
                 let is_new = entry.is_skip_worktree() && !was_marked;
                 let goes = files
                     && !is_new
+                    && !stays(entry)
                     && rules.is_some()
                     && !before.unmerged.contains(&entry.path)
                     && !is_announced(entry)
@@ -407,6 +414,12 @@ impl Before {
         })
     }
 
+    /// Whether the index had an entry `path`.
+    fn has(&self, path: &str) -> bool {
+        let entries = &self.position.3;
+        entries.binary_search_by(|e| e.0.as_str().cmp(path)).is_ok()
+    }
+
     /// Whether another branch or commit is checked out.
     fn has_left_head(&self) -> bool {
         let head = |repo: arks_repo::Repository| fs::read(repo.git_dir().join("HEAD")).ok();
@@ -430,7 +443,7 @@ fn keeping_sparsity(verb: fn(&[String]) -> CliResult<()>, args: &[String]) -> Cl
     if !before.has_moved() {
         return result;
     }
-    result.and(restore_sparsity(true, &before))
+    result.and(restore_sparsity(true, &before, |_| false))
 }
 
 /// `am` rewrites the whole tree here, so the sparsity is put back in full.
@@ -456,11 +469,28 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
     if !files && !moved {
         return result;
     }
-    result.and(restore_sparsity(files, &before))
+    result.and(restore_sparsity(files, &before, |_| false))
 }
 
 pub fn cmd_stash(args: &[String]) -> CliResult<()> {
-    keeping_sparsity(crate::cmd::cmd_stash, args)
+    let is_apply = matches!(args.first().map(String::as_str), Some("pop" | "apply"));
+    if !is_apply
+        || args
+            .iter()
+            .any(|a| a.starts_with("--i") && "--index".starts_with(a.as_str()))
+    {
+        return keeping_sparsity(crate::cmd::cmd_stash, args);
+    }
+    let Some(before) = Before::of_sparse() else {
+        return crate::cmd::cmd_stash(args);
+    };
+    let result = crate::cmd::cmd_stash(args);
+    if !before.has_moved() {
+        return result;
+    }
+    // A new file of the stash is in the work tree, also outside of the patterns (measured, git
+    // 2.43.0 and 2.56.1).
+    result.and(restore_sparsity(true, &before, |e| !before.has(&e.path)))
 }
 
 pub fn cmd_cherry_pick(args: &[String]) -> CliResult<()> {
@@ -511,7 +541,7 @@ fn switching(
     if stays(&before) || result.is_err() && !before.has_moved() {
         return result;
     }
-    result.and(restore_sparsity(true, &before))
+    result.and(restore_sparsity(true, &before, |_| false))
 }
 
 /// Whether `checkout` is called with paths.

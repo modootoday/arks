@@ -209,7 +209,12 @@ pub(crate) fn merge_trees_worktree(
     let keep = ours_checked_out;
     let eol = EolConfig::load(repo.common_dir());
     let merged_eol = (!labels.merged_as_stored).then_some(&eol);
-    let plan = plan_trees(repo, base_tree, ours_tree, theirs_tree, labels)?;
+    let mut plan = plan_trees(repo, base_tree, ours_tree, theirs_tree, labels)?;
+    untracked::refuse_outside(repo, work, &plan.ops, keep, labels.writes_outside)?;
+    let (outside, texts) = match labels.writes_outside {
+        true => Default::default(),
+        false => untracked::leave_outside(repo, work, &mut plan.ops, keep)?,
+    };
     let mut entries = plan.entries;
     let conflicts = plan.conflicts;
     let auto_merged = plan.auto_merged;
@@ -217,7 +222,7 @@ pub(crate) fn merge_trees_worktree(
     let binary = plan.binary;
     edited::refuse_edited(repo, work, &plan.ops, keep)?;
     untracked::refuse_untracked(repo, work, &plan.ops, keep)?;
-    for text in plan.made.into_values() {
+    for text in plan.made.into_values().chain(texts) {
         let format = repo.object_format();
         repo.store_mut()
             .put(format, &RawObject::new(ObjectKind::Blob, text))?;
@@ -285,6 +290,9 @@ pub(crate) fn merge_trees_worktree(
     records.keep(&mut entries);
     record_written(&mut entries, fresh);
     let version = crate::cmd::marked::keep(repo, before.entries, &mut entries);
+    for e in entries.iter_mut().filter(|e| outside.contains(&e.path)) {
+        crate::cmd::sparse_checkout::set_skip_worktree(e, true);
+    }
     sort_entries(&mut entries);
     let index = Index {
         version,
@@ -762,6 +770,8 @@ pub(crate) struct MergeLabels {
     pub marker: usize,
     /// `-s resolve`: merged contents go into the work tree with the line ends that are stored.
     pub merged_as_stored: bool,
+    /// `stash`: new files outside of the sparse patterns are written, too.
+    pub writes_outside: bool,
 }
 
 /// Side taken for conflicting hunks of a content merge.
@@ -785,6 +795,7 @@ impl Default for MergeLabels {
             renames: Renames::default(),
             marker: MARKER,
             merged_as_stored: false,
+            writes_outside: false,
         }
     }
 }
